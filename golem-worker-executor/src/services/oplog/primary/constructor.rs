@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::services::oplog::OplogArchiveError;
 use crate::storage::indexed::AgentObservationSink;
 
 impl CreateOplogConstructor {
@@ -120,7 +121,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             &observations,
                         )
                         .await
-                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                        .map_err(|error| OplogArchiveError::of_indexed(&error, error.to_string()))?
                     } else {
                         let claim = record_owning_epoch(
                             &*self.indexed_storage,
@@ -135,7 +136,9 @@ impl OplogConstructor for CreateOplogConstructor {
                         let (last_id, claim) = claim
                             .last_id_observed(&api, &observations)
                             .await
-                            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                            .map_err(|error| {
+                                OplogArchiveError::of_indexed(&error, error.to_string())
+                            })?;
                         held_claim = Some(claim);
                         last_id
                     };
@@ -150,8 +153,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             || attempt.is_absent()
                             || !service
                                 .validate_read_attempt(&self.owned_agent_id, attempt)
-                                .await
-                                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                                .await?
                         {
                             return Err(super::super::OplogReadAttempt::invalidated());
                         }
@@ -171,8 +173,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         } else {
                             service
                                 .record_in_mode(&self.owned_agent_id, self.agent_mode)
-                                .await
-                                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                                .await?
                         }
                         .ok_or_else(|| {
                             if lifecycle.read_attempt().is_some() {
@@ -256,17 +257,22 @@ impl OplogConstructor for CreateOplogConstructor {
                         attempt.assert_id(&self.owned_agent_id);
                         if !attempt.is_present() {
                             close();
-                            return Err(WorkerExecutorError::ShardingNotReady);
+                            return Err(WorkerExecutorError::OplogUnavailable {
+                                details: "Oplog authority changed before opening without ownership"
+                                    .into(),
+                            });
                         }
                     } else {
                         match service.state(&self.owned_agent_id).await {
                             Ok(super::super::seal::AgentSealState::Sealed(_)) => {
                                 close();
-                                return Err(WorkerExecutorError::ShardingNotReady);
+                                return Err(WorkerExecutorError::OplogUnavailable {
+                                    details: "Sealed durable oplog requires an owning open".into(),
+                                });
                             }
                             Err(error) => {
                                 close();
-                                return Err(WorkerExecutorError::runtime(error.to_string()));
+                                return Err(error.into());
                             }
                             Ok(_) => {}
                         }

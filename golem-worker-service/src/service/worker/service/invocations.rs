@@ -900,12 +900,15 @@ mod tests {
             ))
             .is_some()
         );
-        assert!(
-            recorded_failure(&WorkerServiceError::GolemError(
-                WorkerExecutorError::ShardingNotReady
-            ))
-            .is_none()
-        );
+        for infrastructure in [
+            WorkerExecutorError::ShardingNotReady,
+            WorkerExecutorError::OplogUnavailable {
+                details: "archive unavailable".to_string(),
+            },
+            WorkerExecutorError::OplogReadInvalidated,
+        ] {
+            assert!(recorded_failure(&WorkerServiceError::GolemError(infrastructure)).is_none());
+        }
         assert!(
             recorded_failure(&WorkerServiceError::Internal("unreachable".to_string())).is_none()
         );

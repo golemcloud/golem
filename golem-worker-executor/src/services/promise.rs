@@ -776,7 +776,7 @@ impl<Ctx: WorkerCtx> PromiseWorkerAccess for DefaultPromiseWorkerAccess<Ctx> {
         if let Some(seal) = self.oplog_service.seal_service()
             && seal.enabled()
             && matches!(
-                seal.state(&owned_agent_id).await.map_err(|error| WorkerExecutorError::runtime(error.to_string()))?,
+                seal.state(&owned_agent_id).await?,
                 oplog::seal::AgentSealState::Sealed(record) if record.agent_mode == golem_common::model::agent::AgentMode::Ephemeral
             )
         {

@@ -461,7 +461,8 @@ impl From<OplogError> for StreamStoreError {
         match error {
             OplogError::Fenced(fence) => Self::Fenced(fence),
             OplogError::Unreadable(unreadable) => Self::Unreadable(unreadable),
-            error @ (OplogError::Payload(_)
+            error @ (OplogError::ReadOnly { .. }
+            | OplogError::Payload(_)
             | OplogError::Maintenance(_)
             | OplogError::Unavailable(_)
             | OplogError::ArchiveWrite(_)) => Self::Oplog(error.to_string()),
@@ -569,7 +570,8 @@ impl From<OplogError> for SessionError {
         match error {
             OplogError::Fenced(fence) => Self::Fenced(fence),
             OplogError::Unreadable(unreadable) => Self::Unreadable(unreadable),
-            error @ (OplogError::Payload(_)
+            error @ (OplogError::ReadOnly { .. }
+            | OplogError::Payload(_)
             | OplogError::Maintenance(_)
             | OplogError::Unavailable(_)
             | OplogError::ArchiveWrite(_)) => Self::Failed(error.to_string()),

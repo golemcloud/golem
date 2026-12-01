@@ -90,6 +90,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
 use tracing::{debug, warn};
 
+fn seal_eviction_error() -> WorkerExecutorError {
+    WorkerExecutorError::OplogUnavailable {
+        details: "Worker generation was evicted for oplog sealing".into(),
+    }
+}
+
 /// Handle to the worker-state actor's two job queues. Dropping it requests ordered shutdown.
 pub(super) struct WorkerStateActor<Ctx: WorkerCtx> {
     commit: Arc<OwnerCommitController>,
@@ -526,7 +532,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                         let mut publication_failed = false;
                         let result = async {
                             if status_retired_for_seal.load(Ordering::Acquire) {
-                                return Err(WorkerExecutorError::ShardingNotReady);
+                                return Err(seal_eviction_error());
                             }
                             if let Some(wallet) = &wallet_commit {
                                 wallet.validate_before_append()?;
@@ -577,7 +583,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
                         complete_status_job(
                             async {
                                 if status_retired_for_seal.load(Ordering::Acquire) {
-                                    return Err(WorkerExecutorError::ShardingNotReady);
+                                    return Err(seal_eviction_error());
                                 }
                                 // A detached status is not a fold of the oplog, so the key is
                                 // checked only against a repaired one.
@@ -845,7 +851,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
 
     fn missing_reply<T>(&self) -> Result<T, WorkerExecutorError> {
         if self.retired_for_seal() {
-            Err(WorkerExecutorError::ShardingNotReady)
+            Err(seal_eviction_error())
         } else {
             panic!(
                 "Worker state actor for {} stopped without replying",
@@ -921,7 +927,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         card_event_boundary_guard: Option<OwnedMutexGuard<()>>,
     ) -> Result<(), WorkerExecutorError> {
         if self.retired_for_seal() {
-            return Err(WorkerExecutorError::ShardingNotReady);
+            return Err(seal_eviction_error());
         }
         let worker_keepalive: Arc<dyn Any + Send + Sync> = worker;
         self.commit
@@ -944,7 +950,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         wallet_commit: WalletCommit,
     ) -> Result<(), WorkerExecutorError> {
         if self.retired_for_seal() {
-            return Err(WorkerExecutorError::ShardingNotReady);
+            return Err(seal_eviction_error());
         }
         let recovery_worker = worker.clone();
         let lifecycle_jobs = self.lifecycle_jobs.clone();
@@ -998,7 +1004,7 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
         instance_guard: OwnedMutexGuard<WorkerLifecycle>,
     ) -> Result<InvocationAppendOutcome, WorkerExecutorError> {
         if self.retired_for_seal() {
-            return Err(WorkerExecutorError::ShardingNotReady);
+            return Err(seal_eviction_error());
         }
         self.commit
             .try_run_status_job(|done| StatusJob::AppendInvocationIfVersion {
@@ -1086,11 +1092,13 @@ impl<Ctx: WorkerCtx> WorkerStateActor<Ctx> {
 
     pub async fn try_status(&self) -> Result<Arc<AgentStatusRecord>, WorkerExecutorError> {
         if self.retired_for_seal() {
-            return Err(WorkerExecutorError::ShardingNotReady);
+            return Err(seal_eviction_error());
         }
-        self.observe_status()
-            .await?
-            .ok_or_else(|| WorkerExecutorError::runtime("Worker status actor stopped"))
+        match self.observe_status().await? {
+            Some(status) => Ok(status),
+            None if self.retired_for_seal() => Err(seal_eviction_error()),
+            None => Err(WorkerExecutorError::runtime("Worker status actor stopped")),
+        }
     }
 
     pub fn owner_commit_controller(&self) -> Arc<OwnerCommitController> {
@@ -1814,6 +1822,7 @@ mod tests {
     use golem_common::model::{
         AgentId, AgentStatusRecord, InvocationId, OwnedAgentId, PendingInvocationRef, Timestamp,
     };
+    use golem_service_base::error::worker_executor::WorkerExecutorError;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use test_r::{test, timeout};
@@ -2235,11 +2244,12 @@ mod tests {
     #[timeout("10s")]
     async fn a_generation_retired_for_seal_refuses_admission_after_its_actor_stops() {
         let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 4));
-        let (status_jobs, status_rx) = mpsc::unbounded_channel();
+        let (status_jobs, mut status_rx) = mpsc::unbounded_channel();
         let (lifecycle_jobs, _lifecycle_rx) = mpsc::unbounded_channel();
+        let (finish_lifecycle, lifecycle_finished) = oneshot::channel::<()>();
         let stop = WorkerStateActorStop::new(
             || {},
-            tokio::spawn(async {}),
+            tokio::spawn(async { lifecycle_finished.await.unwrap() }),
             status_jobs.clone(),
             tokio::spawn(async {}),
             async {},
@@ -2257,7 +2267,26 @@ mod tests {
                 AgentStatusRecord::default(),
             )),
         };
-        actor.retire_for_seal();
+        for retire_before_reply in [false, true] {
+            let (result, ()) = tokio::join!(actor.try_status(), async {
+                let Some(StatusJob::Status { done }) = status_rx.recv().await else {
+                    panic!("expected a status observation");
+                };
+                if retire_before_reply {
+                    actor.retire_for_seal();
+                }
+                drop(done);
+            });
+            if retire_before_reply {
+                assert!(matches!(
+                    result,
+                    Err(WorkerExecutorError::OplogUnavailable { .. })
+                ));
+            } else {
+                assert!(matches!(result, Err(WorkerExecutorError::Runtime { .. })));
+            }
+        }
+        finish_lifecycle.send(()).unwrap();
         drop(status_rx);
         actor.stop_handle().stop_and_wait().await.unwrap();
         let guard = Arc::new(tokio::sync::Mutex::new(super::WorkerLifecycle::unresolved()))
@@ -2275,11 +2304,11 @@ mod tests {
             .await;
         assert!(matches!(
             result,
-            Err(golem_service_base::error::worker_executor::WorkerExecutorError::ShardingNotReady)
+            Err(WorkerExecutorError::OplogUnavailable { .. })
         ));
         assert!(matches!(
             actor.try_status().await,
-            Err(golem_service_base::error::worker_executor::WorkerExecutorError::ShardingNotReady)
+            Err(WorkerExecutorError::OplogUnavailable { .. })
         ));
         assert_eq!(actor.status().await.as_ref(), &AgentStatusRecord::default());
     }

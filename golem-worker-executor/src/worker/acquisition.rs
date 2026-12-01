@@ -1012,9 +1012,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             if archive
                                 && let Some(seal) = worker.oplog_service().seal_service()
                                 && !matches!(
-                                    seal.state(&worker.owned_agent_id).await.map_err(|error| {
-                                        WorkerExecutorError::runtime(error.to_string())
-                                    })?,
+                                    seal.state(&worker.owned_agent_id)
+                                        .await
+                                        .map_err(WorkerExecutorError::from)?,
                                     crate::services::oplog::seal::AgentSealState::Present
                                 )
                             {
@@ -1584,10 +1584,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         for _ in 0..this.config().indexed_storage_retry.max_attempts.max(1) {
             lifecycle.set_read_attempt(None);
             if let Some(seal) = &seal {
-                let attempt = seal
-                    .begin_read_attempt(owned_agent_id, None)
-                    .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                let attempt = seal.begin_read_attempt(owned_agent_id, None).await?;
                 lifecycle.set_read_attempt(Some(Arc::new(attempt)));
             }
             let attempt = lifecycle.read_attempt().cloned();
@@ -1642,11 +1639,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             if !matches!(result, Ok(Some(_)))
                 && let (Some(seal), Some(attempt)) = (&seal, &attempt)
             {
-                if !seal
-                    .validate_read_attempt(owned_agent_id, attempt)
-                    .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-                {
+                if !seal.validate_read_attempt(owned_agent_id, attempt).await? {
                     continue;
                 }
                 if let Err(error) = &result
@@ -1719,8 +1712,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     initial_worker_metadata.fingerprint,
                     attempt,
                 )
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?,
+                .await?,
             )
         } else {
             None
@@ -1796,10 +1788,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }));
         if let Some(attempt) = lifecycle.read_attempt()
             && let Some(seal) = this.oplog_service().seal_service()
-            && !seal
-                .validate_read_attempt(owned_agent_id, attempt)
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+            && !seal.validate_read_attempt(owned_agent_id, attempt).await?
         {
             return Err(crate::services::oplog::OplogReadAttempt::invalidated());
         }
@@ -1890,7 +1879,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     )
                     .await
                 }
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                .map_err(WorkerExecutorError::from)?;
                 lifecycle.set_read_attempt(Some(Arc::new(attempt)));
             }
             let attempt = lifecycle.read_attempt().cloned();
@@ -1977,8 +1966,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 }
                 before_hydration.clone().map_err(ConstructionError::RequestRejected)?;
                 if let (Some(seal), Some(attempt)) = (&seal, &attempt)
-                    && !seal.validate_read_attempt(owned_agent_id, attempt).await
-                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                    && !seal.validate_read_attempt(owned_agent_id, attempt).await.map_err(WorkerExecutorError::from)?
                 {
                     return Err(crate::services::oplog::OplogReadAttempt::invalidated().into());
                 }
@@ -2032,7 +2020,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 if !seal
                     .validate_read_attempt(owned_agent_id, attempt)
                     .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                    .map_err(WorkerExecutorError::from)?
                 {
                     if let Some(pin) = attempt.reusable() {
                         pin.retire();

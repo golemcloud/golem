@@ -293,6 +293,12 @@ pub fn error_to_status(error: AgentError) -> Status {
                 worker_execution_error::Error::ShardingNotReady(_) => {
                     "Sharding Not Ready".to_string()
                 }
+                worker_execution_error::Error::OplogUnavailable(err) => {
+                    format!("Oplog Unavailable: {}", err.details)
+                }
+                worker_execution_error::Error::OplogReadInvalidated(_) => {
+                    "Oplog Read Invalidated".to_string()
+                }
                 worker_execution_error::Error::InvocationCancelled(_) => {
                     "Invocation Cancelled".to_string()
                 }

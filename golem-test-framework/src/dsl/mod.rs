@@ -1383,6 +1383,8 @@ pub fn worker_error_message(error: &WorkerExecutorError) -> String {
         ),
         error @ (WorkerExecutorError::ComponentServiceUnavailable { .. }
         | WorkerExecutorError::ComponentServiceRefused { .. }
+        | WorkerExecutorError::OplogUnavailable { .. }
+        | WorkerExecutorError::OplogReadInvalidated
         | WorkerExecutorError::OplogFailed { .. }
         | WorkerExecutorError::StaleCursor { .. }) => error.to_string(),
         WorkerExecutorError::ComponentParseFailed {

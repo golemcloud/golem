@@ -243,7 +243,7 @@ impl SealService {
                         &observations,
                     )
                     .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                    .map_err(|error| Self::indexed_error(id, error))?;
                 let observation = observations
                     .first()
                     .ok_or_else(OplogReadAttempt::invalidated)?;
@@ -263,13 +263,10 @@ impl SealService {
                     .filter(|candidate| mode.is_none_or(|mode| mode == *candidate))
                 {
                     let records =
-                        list_records(self.blobs.as_ref(), id, candidate_mode, "moved_data")
-                            .await
-                            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                        list_records(self.blobs.as_ref(), id, candidate_mode, "moved_data").await?;
                     if let Some(record) = self
                         .record_for_fingerprint(id, candidate_mode, fingerprint, &records)
-                        .await
-                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                        .await?
                     {
                         return Ok(Some(record));
                     }
@@ -278,7 +275,7 @@ impl SealService {
             },
             |record| async move { Ok(Some(record)) },
             || Ok(None),
-            |error| WorkerExecutorError::runtime(error.to_string()),
+            WorkerExecutorError::from,
         )
         .await
     }
@@ -400,8 +397,7 @@ impl SealService {
                             .await?
                     }
                 };
-                let pinned = Self::pinned_fingerprint(identity, &observation)
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                let pinned = Self::pinned_fingerprint(identity, &observation)?;
                 let Some(pinned) = pinned else {
                     return Ok(None);
                 };
@@ -409,13 +405,11 @@ impl SealService {
                     .into_iter()
                     .filter(|mode| attempt.mode.is_none_or(|known| known == *mode))
                 {
-                    let records = list_records(self.blobs.as_ref(), id, mode, "read_attempt")
-                        .await
-                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                    let records =
+                        list_records(self.blobs.as_ref(), id, mode, "read_attempt").await?;
                     if let Some(record) = self
                         .record_for_fingerprint(id, mode, pinned, &records)
-                        .await
-                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                        .await?
                     {
                         return Ok(Some(record));
                     }
@@ -548,8 +542,7 @@ impl SealService {
                 &OwnedAgentId::new(environment_id, &promise_id.agent_id),
                 Some(AgentMode::Ephemeral),
             )
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+            .await?
             .is_some_and(|record| {
                 record.agent_mode == AgentMode::Ephemeral
                     && record.fingerprint == promise_id.fingerprint
@@ -566,10 +559,7 @@ impl SealService {
             return Ok(None);
         }
         let id = OwnedAgentId::new(environment_id, &promise_id.agent_id);
-        let record = self
-            .record_for_moved_data(&id, None)
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+        let record = self.record_for_moved_data(&id, None).await?;
         Ok(record
             .filter(|record| record.fingerprint == promise_id.fingerprint)
             .and_then(|record| {
@@ -593,7 +583,7 @@ impl SealService {
             1,
         )
         .await
-        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+        .map_err(OplogArchiveError::from)?
         .remove(&OplogIndex::INITIAL)
         .ok_or_else(|| WorkerExecutorError::runtime("Sealed oplog has no initial entry"))
     }
@@ -608,8 +598,7 @@ impl SealService {
         }
         Ok(self
             .record_for_moved_data(id, None)
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+            .await?
             .filter(|record| record.fingerprint == fingerprint)
             .map_or_else(BTreeSet::new, |record| record.rejected_periodic_snapshots))
     }
@@ -665,7 +654,7 @@ impl SealService {
             error @ IndexedStorageError::Fenced { .. } => {
                 OplogError::Fenced(OplogFence::refused(id.agent_id, error)).into()
             }
-            error => WorkerExecutorError::runtime(error.to_string()),
+            error => OplogArchiveError::of_indexed(&error, error.to_string()).into(),
         }
     }
 
@@ -752,11 +741,7 @@ impl SealService {
         id: &OwnedAgentId,
         epoch: ShardEpoch,
     ) -> Result<(), WorkerExecutorError> {
-        let Some(record) = self
-            .record_in_mode(id, AgentMode::Durable)
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-        else {
+        let Some(record) = self.record_in_mode(id, AgentMode::Durable).await? else {
             return Err(WorkerExecutorError::worker_not_found(id.agent_id));
         };
         self.unseal_record(id, epoch, &record, OplogOpenPurpose::Activation)
@@ -784,10 +769,7 @@ impl SealService {
             .await
             .map_err(|error| Self::indexed_error(id, error))?;
         let result = async {
-            let current = self
-                .record_in_mode(id, record.agent_mode)
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+            let current = self.record_in_mode(id, record.agent_mode).await?;
             if current.as_deref() != Some(record) {
                 return Err(OplogReadAttempt::invalidated());
             }
@@ -815,10 +797,12 @@ impl SealService {
         let deadline = self
             .deadline(id, epoch)
             .ok_or(WorkerExecutorError::ShardingNotReady)?;
-        let scheduler = self
-            .scheduler
-            .upgrade()
-            .ok_or(WorkerExecutorError::ShardingNotReady)?;
+        let scheduler =
+            self.scheduler
+                .upgrade()
+                .ok_or_else(|| WorkerExecutorError::OplogUnavailable {
+                    details: "Scheduler unavailable while restoring a sealed oplog".into(),
+                })?;
         scheduler
             .schedule(
                 jiff::Timestamp::now() + self.config.archive_interval,
@@ -919,10 +903,7 @@ impl SealService {
             }
         }
         let identity = self.indexed_identity(&id).await?;
-        let observation = self
-            .observe(&id)
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+        let observation = self.observe(&id).await?;
         let pinned = Self::pinned_fingerprint(identity, &observation)
             .map_err(|error| WorkerExecutorError::oplog_failed(id.agent_id, error.to_string()))?;
         if pinned.is_some_and(|fingerprint| fingerprint != metadata.fingerprint) {
@@ -931,14 +912,13 @@ impl SealService {
                 "Retired worker fingerprint differs from indexed authority",
             ));
         }
-        let mut records = list_records(self.blobs.as_ref(), &id, metadata.agent_mode, "prepare")
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+        let mut records =
+            list_records(self.blobs.as_ref(), &id, metadata.agent_mode, "prepare").await?;
         let previous = match pinned {
-            Some(fingerprint) => self
-                .record_for_fingerprint(&id, metadata.agent_mode, fingerprint, &records)
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?,
+            Some(fingerprint) => {
+                self.record_for_fingerprint(&id, metadata.agent_mode, fingerprint, &records)
+                    .await?
+            }
             None => None,
         };
         let superseded_marker = match metadata.agent_mode {
@@ -1076,10 +1056,9 @@ impl SealService {
                     self.config.seal_put_timeout,
                 )
                 .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-            records = list_records(self.blobs.as_ref(), &id, record.agent_mode, "verify_record")
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                .map_err(|error| OplogArchiveError::of_blob(&error, error.to_string()))?;
+            records =
+                list_records(self.blobs.as_ref(), &id, record.agent_mode, "verify_record").await?;
             let Some(listed) = records.iter().find(|listed| listed.key == key) else {
                 return Err(WorkerExecutorError::runtime(
                     "Written seal record is not listed",
@@ -1089,9 +1068,8 @@ impl SealService {
                 return Ok(None);
             }
             if outcome == PutIfAbsent::AlreadyExists {
-                let stored = read_record(self.blobs.as_ref(), &id, record.agent_mode, listed)
-                    .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                let stored =
+                    read_record(self.blobs.as_ref(), &id, record.agent_mode, listed).await?;
                 if !matches!(stored, SealRecordBody::Sealed(ref stored) if stored.writer_nonce == record.writer_nonce)
                 {
                     seq = records

@@ -47,10 +47,7 @@ impl SealService {
         id: &OwnedAgentId,
         mode: AgentMode,
     ) -> Result<bool, WorkerExecutorError> {
-        let observation = self
-            .observe(id)
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+        let observation = self.observe(id).await?;
         Ok(match mode {
             AgentMode::Durable => observation.durable_marker.is_some(),
             AgentMode::Ephemeral => observation.ephemeral_marker.is_some(),
@@ -109,7 +106,7 @@ impl SealService {
                 max_keys,
             )
             .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+            .map_err(|error| OplogArchiveError::of_blob(&error, error.to_string()))?;
         let full = page.len() == max_keys as usize;
         let examined_keys = page.len() as u64;
         let mut previous = after.map(Path::to_path_buf);

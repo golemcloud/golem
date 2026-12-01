@@ -4036,6 +4036,7 @@ enum DeletionRace {
     SealBeforeClaim,
     ClaimBeforeSeal,
     ActivationBeforePreparation,
+    StorageFailureDuringPreparation,
     ExhaustAcquisitions,
 }
 
@@ -4128,6 +4129,24 @@ async fn deletion_stops_after_three_seal_activation_races_and_can_retry(
         fixture,
         AgentMode::Durable,
         DeletionRace::ExhaustAcquisitions,
+    )
+    .await
+}
+
+#[test]
+#[timeout("4m")]
+async fn sealed_deletion_preparation_preserves_a_retryable_storage_failure(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    deletion_race(
+        last_unique_id,
+        deps,
+        fixture,
+        AgentMode::Durable,
+        DeletionRace::StorageFailureDuringPreparation,
     )
     .await
 }
@@ -4302,7 +4321,10 @@ async fn deletion_race(
             .has_data
     );
     install_sealable_lease(shard.get().unwrap().as_ref())?;
-    if race == DeletionRace::ActivationBeforePreparation {
+    if matches!(
+        race,
+        DeletionRace::ActivationBeforePreparation | DeletionRace::StorageFailureDuringPreparation
+    ) {
         seal_deletion_race_generation(&executor, &indexed, &owned, &history).await?;
     }
     let claim = Arc::new(DeletionClaimPause {
@@ -4333,8 +4355,11 @@ async fn deletion_race(
     } else {
         executor.set_worker_deletion_hook(stages.clone());
     }
-    let preparation = (race == DeletionRace::ActivationBeforePreparation)
-        .then(|| executor.gate_lifecycle_after_next_successful_open(&owned.agent_id));
+    let preparation = matches!(
+        race,
+        DeletionRace::ActivationBeforePreparation | DeletionRace::StorageFailureDuringPreparation
+    )
+    .then(|| executor.gate_lifecycle_after_next_successful_open(&owned.agent_id));
     let list_start = lists.lists.lock().unwrap().len();
     let deleting = tokio::spawn({
         let executor = executor.clone();
@@ -4379,6 +4404,33 @@ async fn deletion_race(
             history
         );
         assert!(!executor.worker_is_loaded(&owned).await);
+        if race == DeletionRace::StorageFailureDuringPreparation {
+            lists.fail_lists.store(true, Ordering::SeqCst);
+            release.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(30), deleting).await???;
+            assert!(matches!(
+                result,
+                Err(WorkerExecutorError::OplogUnavailable { .. })
+            ));
+            assert_eq!(stages.started_claims.load(Ordering::SeqCst), 0);
+            lists.fail_lists.store(false, Ordering::SeqCst);
+            assert!(
+                !indexed
+                    .observe_agent("test", "failed_delete_preparation", &owned)
+                    .await?
+                    .has_data
+            );
+            assert_eq!(
+                executor.get_oplog(&owned, OplogIndex::INITIAL).await?,
+                history
+            );
+            claim.enabled.store(false, Ordering::SeqCst);
+            executor.set_worker_deletion_hook(claim);
+            executor
+                .delete_worker_with_fingerprint(&owned, fingerprint)
+                .await?;
+            return Ok(());
+        }
         let frozen = executor.active_agents().try_get(&owned).await.unwrap();
         executor.retire_unloaded_worker(&owned).await?;
         executor.attached_agent_status(&owned.agent_id).await?;
@@ -4482,7 +4534,7 @@ async fn deletion_race(
     let result = tokio::time::timeout(Duration::from_secs(30), deleting).await???;
     if race == DeletionRace::ExhaustAcquisitions {
         assert!(
-            matches!(result, Err(WorkerExecutorError::ShardingNotReady)),
+            matches!(result, Err(WorkerExecutorError::OplogUnavailable { .. })),
             "{result:?}"
         );
         assert_eq!(claim.calls.load(Ordering::SeqCst), 3);
@@ -4529,7 +4581,14 @@ async fn sealed_cached_worker_is_reacquired_without_reusing_its_old_handle(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    sealed_cached_worker(last_unique_id, deps, host_api_tests, None, false).await
+    sealed_cached_worker(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        None,
+        CachedWorkerRace::SingleSeal,
+    )
+    .await
 }
 
 #[test]
@@ -4541,7 +4600,32 @@ async fn reacquisition_after_seal_does_not_retry_a_shard_refusal(
     #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    sealed_cached_worker(last_unique_id, deps, host_api_tests, None, true).await
+    sealed_cached_worker(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        None,
+        CachedWorkerRace::LostShard,
+    )
+    .await
+}
+
+#[test]
+#[timeout("4m")]
+async fn repeated_seal_eviction_is_bounded_without_reporting_shard_loss(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    sealed_cached_worker(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        None,
+        CachedWorkerRace::RepeatedSeals,
+    )
+    .await
 }
 
 #[test]
@@ -4569,7 +4653,21 @@ async fn postgres_seal_preserves_frozen_history_and_reacquires_worker(
         drop_prefix_delete_batch_size: 1024,
         max_concurrent_ops: None,
     };
-    sealed_cached_worker(last_unique_id, deps, host_api_tests, Some(config), false).await
+    sealed_cached_worker(
+        last_unique_id,
+        deps,
+        host_api_tests,
+        Some(config),
+        CachedWorkerRace::SingleSeal,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachedWorkerRace {
+    SingleSeal,
+    LostShard,
+    RepeatedSeals,
 }
 
 async fn sealed_cached_worker(
@@ -4577,7 +4675,7 @@ async fn sealed_cached_worker(
     deps: &WorkerExecutorTestDependencies,
     host_api_tests: &PrecompiledComponent,
     postgres: Option<IndexedStoragePostgresConfig>,
-    lose_shard: bool,
+    race: CachedWorkerRace,
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let shard = Arc::new(OnceLock::<Arc<dyn ShardService>>::new());
@@ -4689,13 +4787,15 @@ async fn sealed_cached_worker(
     let selected = Arc::new(tokio::sync::Notify::new());
     let resolve = Arc::new(tokio::sync::Notify::new());
     let acquisitions = Arc::new(AtomicUsize::new(0));
-    executor.set_existing_worker_acquisition_hook(Arc::new({
+    let hook: Arc<golem_worker_executor::workerctx::ExistingWorkerAcquisitionHook> = Arc::new({
         let owned = owned.clone();
         let selected = selected.clone();
         let resolve = resolve.clone();
         let acquisitions = acquisitions.clone();
         move |id| {
-            let pause = id == owned && acquisitions.fetch_add(1, Ordering::SeqCst) == 0;
+            let pause = id == owned
+                && (acquisitions.fetch_add(1, Ordering::SeqCst) == 0
+                    || race == CachedWorkerRace::RepeatedSeals);
             let selected = selected.clone();
             let resolve = resolve.clone();
             async move {
@@ -4706,7 +4806,8 @@ async fn sealed_cached_worker(
             }
             .boxed()
         }
-    }));
+    });
+    executor.set_existing_worker_acquisition_hook(hook.clone());
     let acquisition = tokio::spawn({
         let executor = executor.clone();
         let id = owned.agent_id;
@@ -4794,13 +4895,52 @@ async fn sealed_cached_worker(
             .has_data
     );
     shard.check_admission(&owned.agent_id)?;
-    if lose_shard {
+    if race == CachedWorkerRace::LostShard {
         shard.clear_assignment();
     }
     resolve.notify_one();
+    if race == CachedWorkerRace::RepeatedSeals {
+        for _ in 1..3 {
+            selected.notified().await;
+            executor.set_existing_worker_acquisition_hook(Arc::new(|_| async {}.boxed()));
+            executor.attached_agent_status(&owned.agent_id).await?;
+            executor.set_existing_worker_acquisition_hook(hook.clone());
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    match activator
+                        .archive_oplog(&owned, last, ArchiveWait::Finished)
+                        .await?
+                    {
+                        Some(true) => tokio::time::sleep(Duration::from_millis(10)).await,
+                        Some(false) => break,
+                        None => anyhow::bail!("the replacement generation was not archived"),
+                    }
+                }
+                anyhow::Ok(())
+            })
+            .await??;
+            resolve.notify_one();
+        }
+        let error = acquisition.await?.unwrap_err().to_string();
+        assert!(error.contains("OplogUnavailable"), "{error}");
+        assert!(!error.contains("ShardingNotReady"), "{error}");
+        assert_eq!(acquisitions.load(Ordering::SeqCst), 3);
+        shard.check_admission(&owned.agent_id)?;
+        executor.set_existing_worker_acquisition_hook(Arc::new(|_| async {}.boxed()));
+        assert_eq!(
+            executor
+                .attached_agent_status(&owned.agent_id)
+                .await?
+                .status,
+            AgentStatus::Idle
+        );
+        assert_eq!(executor.stored_oplog(&owned.agent_id).await, history);
+        executor.shutdown_and_wait_for_invocation_loops().await?;
+        return Ok(());
+    }
     let acquired = acquisition.await?;
     assert_eq!(acquisitions.load(Ordering::SeqCst), 2);
-    if lose_shard {
+    if race == CachedWorkerRace::LostShard {
         assert!(
             acquired
                 .unwrap_err()
@@ -4835,7 +4975,7 @@ async fn sealed_cached_worker(
     };
     assert!(matches!(
         old.clone().invoke(invocation()).await,
-        Err(WorkerExecutorError::ShardingNotReady)
+        Err(WorkerExecutorError::OplogUnavailable { .. })
     ));
     assert_eq!(executor.stored_oplog(&owned.agent_id).await, history);
 
@@ -4872,7 +5012,7 @@ async fn sealed_cached_worker(
 
     assert!(matches!(
         old.clone().invoke(invocation()).await,
-        Err(WorkerExecutorError::ShardingNotReady)
+        Err(WorkerExecutorError::OplogUnavailable { .. })
     ));
     assert!(
         std::panic::AssertUnwindSafe(async {

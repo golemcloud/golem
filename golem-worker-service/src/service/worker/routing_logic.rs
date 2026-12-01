@@ -376,6 +376,8 @@ pub enum ResponseMapResult {
         shard_ids: HashSet<ShardId>,
     },
     ShardingNotReady,
+    /// Retryable infrastructure failure that does not prove the dispatch had no effects.
+    OplogUnavailable(WorkerExecutorError),
     /// Error that is expected, not to be logged/counted as an error
     Expected(WorkerServiceError),
     /// Error that is unexpected, to be logged/counted as an error
@@ -393,6 +395,10 @@ impl From<WorkerExecutorError> for ResponseMapResult {
                 shard_ids: HashSet::from_iter(shard_ids),
             },
             WorkerExecutorError::ShardingNotReady => ResponseMapResult::ShardingNotReady,
+            error @ (WorkerExecutorError::OplogUnavailable { .. }
+            | WorkerExecutorError::OplogReadInvalidated) => {
+                ResponseMapResult::OplogUnavailable(error)
+            }
             WorkerExecutorError::AgentNotFound { .. }
             | WorkerExecutorError::AgentAlreadyExists { .. }
             | WorkerExecutorError::CreateIdempotencyKeyConflict { .. }
@@ -490,6 +496,15 @@ impl<T: HasRoutingTableService + HasWorkerExecutorClients + Send + Sync> Routing
                                     retry.not_retried(self, &error, &pod).await
                                 }
                             }
+                            Err(ResponseMapResult::OplogUnavailable(error)) => {
+                                if retried
+                                    && retry.attempt < u64::from(retry.retry_config.max_attempts)
+                                {
+                                    retry.retry(self, &error, &pod).await
+                                } else {
+                                    retry.non_retryable_error(error.into(), &pod)
+                                }
+                            }
                             Err(ResponseMapResult::Expected(error)) => {
                                 retry.non_retryable_expected_error(error, &pod)
                             }
@@ -504,6 +519,16 @@ impl<T: HasRoutingTableService + HasWorkerExecutorClients + Send + Sync> Routing
                         stale_pod,
                     }) => {
                         if retried && error.is_retriable() {
+                            if retry.attempt >= u64::from(retry.retry_config.max_attempts)
+                                && let CallWorkerExecutorError::FailedToConnectToPod(status) =
+                                    &error
+                                && let Some(
+                                    oplog_error @ (WorkerExecutorError::OplogUnavailable { .. }
+                                    | WorkerExecutorError::OplogReadInvalidated),
+                                ) = WorkerExecutorError::from_status_details(status)
+                            {
+                                return retry.non_retryable_error(oplog_error.into(), &pod);
+                            }
                             retry.retry(self, &error, &pod).await
                         } else {
                             if !retried && stale_pod {
@@ -801,5 +826,15 @@ mod tests {
         let status = not_replayed(Status::not_found("no agent"));
         assert_eq!(status.code(), Code::NotFound);
         assert_eq!(status.message(), "no agent");
+        for error in [
+            super::WorkerExecutorError::OplogUnavailable {
+                details: "archive unavailable".to_string(),
+            },
+            super::WorkerExecutorError::OplogReadInvalidated,
+        ] {
+            let status = not_replayed(error.into());
+            assert_eq!(status.code(), Code::FailedPrecondition);
+            assert!(!CallWorkerExecutorError::FailedToConnectToPod(status).is_retriable());
+        }
     }
 }

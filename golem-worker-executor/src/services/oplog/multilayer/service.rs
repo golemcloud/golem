@@ -170,11 +170,7 @@ impl MultiLayerOplogService {
             }
             let mut exists_in_lower = false;
             for lower_layer in &self.lower.iter().as_slice()[from..] {
-                if lower_layer
-                    .exists(&id, agent_mode)
-                    .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-                {
+                if lower_layer.exists(&id, agent_mode).await? {
                     exists_in_lower = true;
                     break;
                 }

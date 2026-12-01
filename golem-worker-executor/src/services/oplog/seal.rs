@@ -119,16 +119,16 @@ impl OplogReadAttempt {
     }
 
     pub(crate) fn invalidated() -> golem_service_base::error::worker_executor::WorkerExecutorError {
-        golem_service_base::error::worker_executor::WorkerExecutorError::recovery_required(
-            "oplog read attempt invalidated",
-        )
+        golem_service_base::error::worker_executor::WorkerExecutorError::OplogReadInvalidated
     }
 
     pub fn is_invalidated_error(
         error: &golem_service_base::error::worker_executor::WorkerExecutorError,
     ) -> bool {
-        matches!(error, golem_service_base::error::worker_executor::WorkerExecutorError::RecoveryRequired { details, .. }
-            if details == "oplog read attempt invalidated")
+        matches!(
+            error,
+            golem_service_base::error::worker_executor::WorkerExecutorError::OplogReadInvalidated
+        )
     }
 }
 

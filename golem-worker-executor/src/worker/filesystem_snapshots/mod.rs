@@ -550,7 +550,8 @@ pub(crate) async fn periodic_snapshot<Host: PeriodicSnapshotHost>(
                     "The periodic snapshot record was not written: the shard of the agent moved"
                 ),
                 PeriodicFailure::Write(
-                    error @ (OplogError::Payload(_)
+                    error @ (OplogError::ReadOnly { .. }
+                    | OplogError::Payload(_)
                     | OplogError::Maintenance(_)
                     | OplogError::Unavailable(_)
                     | OplogError::ArchiveWrite(_)

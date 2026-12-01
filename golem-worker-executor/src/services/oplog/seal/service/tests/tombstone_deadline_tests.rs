@@ -100,10 +100,10 @@ async fn delayed_tombstone_before_send_or_server_commit_never_deletes_indexed_st
         resume.send(()).unwrap();
         let error = deleting.await.unwrap().unwrap_err();
         assert!(matches!(error, OplogError::Unavailable(_)));
-        assert_eq!(
+        assert!(matches!(
             WorkerExecutorError::from(error),
-            WorkerExecutorError::ShardingNotReady
-        );
+            WorkerExecutorError::OplogUnavailable { .. }
+        ));
         assert_eq!(f.blobs.put_attempts(), attempts + 1);
         assert_eq!(f.scheduler.actions.lock().unwrap().len(), 1);
         assert!(
@@ -158,10 +158,10 @@ async fn unknown_tombstone_put_outcome_keeps_indexed_authority_and_collection_ob
         .await
         .unwrap_err();
     assert!(matches!(error, OplogError::Unavailable(_)));
-    assert_eq!(
+    assert!(matches!(
         WorkerExecutorError::from(error),
-        WorkerExecutorError::ShardingNotReady
-    );
+        WorkerExecutorError::OplogUnavailable { .. }
+    ));
     assert_eq!(f.blobs.put_attempts(), attempts + 1);
     assert_eq!(f.scheduler.actions.lock().unwrap().len(), 1);
     let records = list_records(f.blobs.as_ref(), &f.id(), AgentMode::Durable, "test")

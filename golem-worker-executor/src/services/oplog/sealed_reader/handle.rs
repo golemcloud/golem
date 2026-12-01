@@ -17,7 +17,6 @@ use crate::services::oplog::*;
 use crate::services::stream_session_index::StreamSessionIndexService;
 use async_trait::async_trait;
 use futures::FutureExt;
-use golem_common::model::ShardEpoch;
 use golem_common::model::oplog::{PayloadId, RawOplogPayload};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,7 +29,6 @@ pub(crate) struct SealedOplog {
     blobs: Arc<dyn BlobStorage + Send + Sync>,
     payloads: Arc<dyn OplogService>,
     stream_session_index: Arc<StreamSessionIndexService>,
-    fence: OplogFence,
     retired: AtomicBool,
     close: Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
 }
@@ -47,14 +45,8 @@ impl SealedOplog {
         record: Box<SealRecord>,
         blobs: Arc<dyn BlobStorage + Send + Sync>,
         payloads: Arc<dyn OplogService>,
-        epoch: Option<ShardEpoch>,
         close: Box<dyn FnOnce() + Send + Sync>,
     ) -> Arc<Self> {
-        let fence = OplogFence {
-            agent_id: id.agent_id,
-            expected_epoch: epoch.unwrap_or(record.writer_epoch),
-            actual_epoch: None,
-        };
         Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let open: std::sync::Weak<dyn Oplog> = weak.clone();
             let stream_session_index = Arc::new(StreamSessionIndexService::new_frozen(
@@ -70,7 +62,6 @@ impl SealedOplog {
                 blobs,
                 payloads,
                 stream_session_index,
-                fence,
                 retired: AtomicBool::new(false),
                 close: Mutex::new(Some(close)),
             }
@@ -82,7 +73,9 @@ impl SealedOplog {
     }
 
     fn refusal(&self) -> OplogError {
-        OplogError::Fenced(self.fence.clone())
+        OplogError::ReadOnly {
+            agent_id: self.id.agent_id,
+        }
     }
 }
 
@@ -104,7 +97,7 @@ impl Oplog for SealedOplog {
         self.retired.load(Ordering::Acquire)
     }
     fn fence(&self) -> Option<OplogFence> {
-        Some(self.fence.clone())
+        None
     }
 
     fn enqueue_add(&self, _entry: OplogEntry) -> OplogAddReceipt {

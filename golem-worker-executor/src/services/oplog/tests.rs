@@ -11349,7 +11349,24 @@ fn an_archive_error_is_transient_only_when_the_storage_did_not_answer() {
             transient,
             "{error:?}"
         );
+        let mapped =
+            WorkerExecutorError::from(OplogArchiveError::of_indexed(&error, error.to_string()));
+        assert_eq!(
+            matches!(mapped, WorkerExecutorError::OplogUnavailable { .. }),
+            transient,
+            "{mapped:?}"
+        );
     }
+    assert!(matches!(
+        WorkerExecutorError::from(OplogArchiveError::Corruption("invalid manifest".into())),
+        WorkerExecutorError::Runtime { .. }
+    ));
+    assert!(!OplogReadAttempt::is_invalidated_error(
+        &WorkerExecutorError::recovery_required("oplog read attempt invalidated")
+    ));
+    assert!(OplogReadAttempt::is_invalidated_error(
+        &OplogReadAttempt::invalidated()
+    ));
     assert!(
         OplogArchiveError::of_blob(&anyhow::anyhow!("connection reset"), "read").is_transient()
     );

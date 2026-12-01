@@ -585,11 +585,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
             .worker_service()
             .lock_deletion_preparation(&id.agent_id)
             .await?;
-        let record = match seal
-            .state(id)
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-        {
+        let record = match seal.state(id).await? {
             crate::services::oplog::seal::AgentSealState::Present => return Ok(None),
             crate::services::oplog::seal::AgentSealState::Absent => {
                 return Err(WorkerExecutorError::worker_not_found(id.agent_id));
@@ -780,7 +776,9 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
             }
             return result.map(|()| active_agent.primary());
         }
-        Err(WorkerExecutorError::ShardingNotReady)
+        Err(WorkerExecutorError::OplogUnavailable {
+            details: "Worker generation was repeatedly evicted for oplog sealing".into(),
+        })
     }
 
     async fn get_or_add_unresolved<T>(

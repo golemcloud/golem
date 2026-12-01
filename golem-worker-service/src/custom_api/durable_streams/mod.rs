@@ -390,7 +390,10 @@ pub(super) fn error_response(
             | CallWorkerExecutorError::FailedToConnectToPod(_),
         ))
         | RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
-            WorkerExecutorError::InvalidShardId { .. } | WorkerExecutorError::ShardingNotReady,
+            WorkerExecutorError::InvalidShardId { .. }
+            | WorkerExecutorError::ShardingNotReady
+            | WorkerExecutorError::OplogUnavailable { .. }
+            | WorkerExecutorError::OplogReadInvalidated,
         )) => StatusCode::SERVICE_UNAVAILABLE,
         RequestHandlerError::AgentInvocationFailed(WorkerServiceError::TypeChecker(_))
         | RequestHandlerError::AgentInvocationFailed(WorkerServiceError::GolemError(
@@ -1064,6 +1067,20 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(running.status, StatusCode::CONFLICT);
+        for error in [
+            WorkerExecutorError::ShardingNotReady,
+            WorkerExecutorError::OplogUnavailable {
+                details: "archive unavailable".to_string(),
+            },
+            WorkerExecutorError::OplogReadInvalidated,
+        ] {
+            let response = error_response(RequestHandlerError::AgentInvocationFailed(
+                WorkerServiceError::GolemError(error),
+            ))
+            .unwrap();
+            assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.headers.contains_key(http::header::RETRY_AFTER));
+        }
     }
 
     #[test]

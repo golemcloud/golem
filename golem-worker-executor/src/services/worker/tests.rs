@@ -1517,7 +1517,10 @@ async fn cold_acquisition_authority_exhaustion_is_unavailable() {
             Some(ShardEpoch(1)),
         )
         .await;
-    assert!(matches!(result, Err(WorkerExecutorError::ShardingNotReady)));
+    assert!(matches!(
+        result,
+        Err(WorkerExecutorError::OplogUnavailable { .. })
+    ));
     assert!(
         fixture.oplog.read_starts().len() > 1,
         "acquisition must exhaust its retry budget"

@@ -82,17 +82,14 @@ impl OplogConstructor for CreateOplogConstructor {
         // indexed authority. The stream-history case has already unsealed under both guards.
         if lifecycle.open_purpose() == super::super::OplogOpenPurpose::Delete
             && let Some(seal) = self.primary.seal_service()
-            && let super::super::seal::AgentSealState::Sealed(record) = seal
-                .state(&self.owned_agent_id)
-                .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+            && let super::super::seal::AgentSealState::Sealed(record) =
+                seal.state(&self.owned_agent_id).await?
         {
             return Ok(super::super::sealed_reader::SealedOplog::new(
                 self.owned_agent_id,
                 record,
                 seal.blobs.clone(),
                 self.primary,
-                self.shard_epoch,
                 close,
             ));
         }
@@ -113,10 +110,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             Ok(super::super::seal::AgentSealState::Sealed(record)) => Some(record),
                             Ok(_) => None,
                             Err(error) => {
-                                return failed(
-                                    close,
-                                    WorkerExecutorError::runtime(error.to_string()),
-                                );
+                                return failed(close, error.into());
                             }
                         },
                     };
@@ -126,7 +120,6 @@ impl OplogConstructor for CreateOplogConstructor {
                             record,
                             seal.blobs.clone(),
                             self.primary,
-                            None,
                             close,
                         ));
                     }
@@ -230,8 +223,7 @@ impl OplogConstructor for CreateOplogConstructor {
                             agent_mode,
                             fingerprint,
                         )
-                        .await
-                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                        .await?;
                 }
                 if self.initial_entry.is_none()
                     && let Some(seal) = self.service.seal_service()
@@ -260,10 +252,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         None => match seal.state(&self.owned_agent_id).await {
                             Ok(state) => Some(state),
                             Err(error) => {
-                                return failed(
-                                    close,
-                                    WorkerExecutorError::runtime(error.to_string()),
-                                );
+                                return failed(close, error.into());
                             }
                         },
                     };
@@ -280,7 +269,6 @@ impl OplogConstructor for CreateOplogConstructor {
                                 record,
                                 seal.blobs.clone(),
                                 self.primary,
-                                self.shard_epoch,
                                 close,
                             ));
                         }
@@ -369,19 +357,13 @@ impl OplogConstructor for CreateOplogConstructor {
                             let record = match record {
                                 Ok(record) => record,
                                 Err(error) => {
-                                    return failed(
-                                        close,
-                                        WorkerExecutorError::runtime(error.to_string()),
-                                    );
+                                    return failed(close, error.into());
                                 }
                             };
                             let after_list = match seal.observe(&self.owned_agent_id).await {
                                 Ok(observation) => observation,
                                 Err(error) => {
-                                    return failed(
-                                        close,
-                                        WorkerExecutorError::runtime(error.to_string()),
-                                    );
+                                    return failed(close, error.into());
                                 }
                             };
                             observations.observe(after_list);
@@ -403,7 +385,6 @@ impl OplogConstructor for CreateOplogConstructor {
                                     record,
                                     seal.blobs.clone(),
                                     self.primary,
-                                    self.shard_epoch,
                                     close,
                                 )),
                                 None => failed(
@@ -477,7 +458,7 @@ impl OplogConstructor for CreateOplogConstructor {
                         },
                     ).await;
                     reconciled_claims.extend(claims);
-                    observations.observe(observed.map_err(|error| WorkerExecutorError::runtime(error.to_string()))?);
+                    observations.observe(observed?);
                 } else if track_claims {
                     // This is the primary probe of the existing stored-index read. The first
                     // lower-layer probe already reconciled its owning claim above.

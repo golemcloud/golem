@@ -234,7 +234,7 @@ impl SessionDispatch {
         match &self.decision {
             Some(InvocationResponse {
                 response: Some(invocation_response::Response::Rejected(rejected)),
-            }) => routing_miss_error(rejected),
+            }) => retryable_opening_error(rejected),
             _ => None,
         }
     }
@@ -282,12 +282,11 @@ fn protocol_failure(details: impl Into<String>) -> OneShotInvocationSessionResul
     OneShotInvocationSessionResult::ProtocolFailure(details.into())
 }
 
-/// The executor error a rejection carries when the request reached an executor that does not
-/// own the agent's shard: a stale route, a lapsed lease, or an oplog with a new owner. Not a
-/// refusal of the invocation - the caller retries it on the shard's owner after refreshing its
-/// routing table - which is why it is read off the typed error rather than
+/// The retryable executor error carried by an opening rejection: a routing miss or a
+/// transient oplog infrastructure failure. The caller retries after refreshing its
+/// routing table, which is why it is read off the typed error rather than
 /// [`decode_invocation_rejection`], whose result is a service error nothing retries.
-fn routing_miss_error(rejected: &InvocationRejected) -> Option<WorkerExecutorError> {
+fn retryable_opening_error(rejected: &InvocationRejected) -> Option<WorkerExecutorError> {
     if rejected.reason != InvocationRejectionReason::Internal as i32 {
         return None;
     }
@@ -295,7 +294,10 @@ fn routing_miss_error(rejected: &InvocationRejected) -> Option<WorkerExecutorErr
     // A fenced oplog crosses the wire as `ShardingNotReady`.
     matches!(
         error,
-        WorkerExecutorError::InvalidShardId { .. } | WorkerExecutorError::ShardingNotReady
+        WorkerExecutorError::InvalidShardId { .. }
+            | WorkerExecutorError::ShardingNotReady
+            | WorkerExecutorError::OplogUnavailable { .. }
+            | WorkerExecutorError::OplogReadInvalidated
     )
     .then_some(error)
 }
@@ -1016,9 +1018,8 @@ pub trait WorkerClient: Send + Sync {
 #[derive(Clone)]
 pub struct WorkerExecutorWorkerClient {
     worker_executor_clients: MultiTargetGrpcClient<WorkerExecutorClient<OtelGrpcService<Channel>>>,
-    // NOTE: unlike other retries, reaching max_attempts for the worker executor
-    //       (with retryable errors) does not end the retry loop,
-    //       rather it emits a warn log and resets the retry state.
+    // Routing and transport failures reset the retry state at max_attempts.
+    // Oplog infrastructure failures stop at the configured attempt limit.
     worker_executor_retries: RetryConfig,
     routing_table_service: Arc<RoutingTableService>,
     /// Admits oplog entry reads, each of which holds one full oplog entry in memory.
@@ -1811,7 +1812,15 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                 }
                 workerexecutor::v1::GetOplogResponse {
                     result: Some(workerexecutor::v1::get_oplog_response::Result::Failure(err)),
-                } => Err(err.into()),
+                } => {
+                    let mapped = err.into();
+                    match mapped {
+                        ResponseMapResult::OplogUnavailable(error) if range.is_some() => {
+                            Err(ResponseMapResult::Other(error.into()))
+                        }
+                        other => Err(other),
+                    }
+                }
                 workerexecutor::v1::GetOplogResponse { .. } => Err("Empty response".into()),
             },
             WorkerServiceError::InternalCallError,
@@ -2744,7 +2753,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
                     OneShotInvocationSessionResult::Rejected(rejected) => {
                         // A routing miss is retried on the shard's owner, like the typed failure
                         // an executor sends for the same condition after accepting.
-                        match routing_miss_error(&rejected) {
+                        match retryable_opening_error(&rejected) {
                             Some(error) => {
                                 tracing::debug!(
                                     %error,
@@ -2889,8 +2898,7 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             |outcome| match outcome {
                 OneShotInvocationSessionResult::Success(output) => Ok(*output),
                 OneShotInvocationSessionResult::Rejected(rejected) => {
-                    // A routing miss is retried on the shard's owner, as in `invoke_agent`.
-                    match routing_miss_error(&rejected) {
+                    match retryable_opening_error(&rejected) {
                         Some(error) => Err(error.into()),
                         None => Err(decode_invocation_rejection(rejected).into()),
                     }
@@ -3878,29 +3886,36 @@ mod one_shot_session_tests {
 
     #[test]
     async fn typed_executor_failure_survives_the_session_adapter() {
-        let expected = WorkerExecutorError::InvocationFailed {
-            error: AgentError::Unknown("failed".to_string()),
-            stderr: "guest stderr".to_string(),
-        };
-        let responses = stream::iter([
-            frame(accepted()),
-            frame(finished(invocation_session_completion::Outcome::Failure(
-                InvocationFailure {
-                    kind: InvocationFailureKind::Execution as i32,
-                    code: "execution".to_string(),
-                    message: "failed".to_string(),
-                    worker_error: Some(expected.clone().into()),
-                },
-            ))),
-        ]);
+        for expected in [
+            WorkerExecutorError::InvocationFailed {
+                error: AgentError::Unknown("failed".to_string()),
+                stderr: "guest stderr".to_string(),
+            },
+            WorkerExecutorError::OplogUnavailable {
+                details: "archive unavailable".to_string(),
+            },
+            WorkerExecutorError::OplogReadInvalidated,
+        ] {
+            let responses = stream::iter([
+                frame(accepted()),
+                frame(finished(invocation_session_completion::Outcome::Failure(
+                    InvocationFailure {
+                        kind: InvocationFailureKind::Execution as i32,
+                        code: "execution".to_string(),
+                        message: "failed".to_string(),
+                        worker_error: Some(expected.clone().into()),
+                    },
+                ))),
+            ]);
 
-        let result = collect_one_shot_invocation_session(responses, state_after_start())
-            .await
-            .unwrap();
-        let OneShotInvocationSessionResult::Failure(failure) = result else {
-            panic!("expected an invocation failure");
-        };
-        assert_eq!(decode_invocation_failure(failure), expected);
+            let result = collect_one_shot_invocation_session(responses, state_after_start())
+                .await
+                .unwrap();
+            let OneShotInvocationSessionResult::Failure(failure) = result else {
+                panic!("expected an invocation failure");
+            };
+            assert_eq!(decode_invocation_failure(failure), expected);
+        }
     }
 
     #[test]
@@ -4150,6 +4165,34 @@ mod rejection_mapping_tests {
         ));
     }
 
+    #[test]
+    fn only_typed_internal_opening_failures_are_retried() {
+        for error in retryable_opening_errors() {
+            let mut rejected = InvocationRejected {
+                reason: InvocationRejectionReason::Validation as i32,
+                worker_error: Some(error.into()),
+                ..Default::default()
+            };
+            assert!(super::retryable_opening_error(&rejected).is_none());
+            rejected.reason = InvocationRejectionReason::Internal as i32;
+            assert!(super::retryable_opening_error(&rejected).is_some());
+        }
+        for worker_error in [
+            None,
+            Some(WorkerExecutorError::runtime("oplog unavailable").into()),
+            Some(WorkerExecutorError::unknown("oplog read invalidated").into()),
+        ] {
+            assert!(
+                super::retryable_opening_error(&InvocationRejected {
+                    reason: InvocationRejectionReason::Internal as i32,
+                    worker_error,
+                    ..Default::default()
+                })
+                .is_none()
+            );
+        }
+    }
+
     /// A shard manager whose routing table, or failure to read it, changes only when a test sets
     /// it, and which counts how often it is asked for it.
     #[derive(Clone)]
@@ -4249,6 +4292,8 @@ mod rejection_mapping_tests {
     #[derive(Clone, Default)]
     struct RejectingExecutor {
         routing_misses: Arc<AtomicUsize>,
+        opening_error: Option<WorkerExecutorError>,
+        oplog_error: Option<WorkerExecutorError>,
         create_request: Arc<std::sync::Mutex<Option<CreateWorkerRequest>>>,
         create_sharding_error: bool,
         delete_requests: Arc<std::sync::Mutex<Vec<DeleteWorkerRequest>>>,
@@ -4456,7 +4501,18 @@ mod rejection_mapping_tests {
             }))
         }
         unimplemented_unary!(update_worker, UpdateWorkerRequest, UpdateWorkerResponse);
-        unimplemented_unary!(get_oplog, GetOplogRequest, GetOplogResponse);
+        async fn get_oplog(
+            &self,
+            _request: Request<GetOplogRequest>,
+        ) -> Result<Response<GetOplogResponse>, Status> {
+            let Some(error) = self.oplog_error.clone() else {
+                return Err(Status::unimplemented("get_oplog"));
+            };
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Response::new(GetOplogResponse {
+                result: Some(get_oplog_response::Result::Failure(error.into())),
+            }))
+        }
         unimplemented_unary!(search_oplog, SearchOplogRequest, SearchOplogResponse);
         unimplemented_unary!(fork_worker, ForkWorkerRequest, ForkWorkerResponse);
         unimplemented_unary!(
@@ -4631,10 +4687,13 @@ mod rejection_mapping_tests {
                 })
             } else {
                 let (reason, error, worker_error) = if routing_miss {
-                    let error = WorkerExecutorError::InvalidShardId {
-                        shard_id: golem_common::model::ShardId::new(0),
-                        shard_ids: Vec::new(),
-                    };
+                    let error =
+                        self.opening_error
+                            .clone()
+                            .unwrap_or(WorkerExecutorError::InvalidShardId {
+                                shard_id: golem_common::model::ShardId::new(0),
+                                shard_ids: Vec::new(),
+                            });
                     (
                         InvocationRejectionReason::Internal,
                         error.to_string(),
@@ -5137,116 +5196,160 @@ mod rejection_mapping_tests {
                     }),
                 ]
             };
-            let routing_rejection = || {
+            let routing_rejection = |error: WorkerExecutorError| {
                 vec![Ok(InvocationResponse {
                     response: Some(invocation_response::Response::Rejected(
                         InvocationRejected {
                             reason: InvocationRejectionReason::Internal as i32,
-                            worker_error: Some(WorkerExecutorError::ShardingNotReady.into()),
+                            worker_error: Some(error.into()),
                             ..Default::default()
                         },
                     )),
                 })]
             };
             for outcome in 0..4 {
-                let last = match outcome {
-                    0 => finished(),
-                    1 => vec![Err(Status::permission_denied(
-                        "transport authorization lost",
-                    ))],
-                    2 => vec![
-                        accepted(),
-                        Ok(InvocationResponse {
-                            response: Some(invocation_response::Response::Finished(
-                                InvocationSessionCompletion {
-                                    outcome: Some(invocation_session_completion::Outcome::Failure(
-                                        InvocationFailure {
-                                            kind: InvocationFailureKind::Execution as i32,
-                                            message: "execution failed after acceptance".into(),
-                                            ..Default::default()
-                                        },
-                                    )),
+                for one_shot in [false, true] {
+                    let last = match outcome {
+                        0 => finished(),
+                        1 => vec![Err(Status::permission_denied(
+                            "transport authorization lost",
+                        ))],
+                        2 => vec![
+                            accepted(),
+                            Ok(InvocationResponse {
+                                response: Some(invocation_response::Response::Finished(
+                                    InvocationSessionCompletion {
+                                        outcome: Some(
+                                            invocation_session_completion::Outcome::Failure(
+                                                InvocationFailure {
+                                                    kind: InvocationFailureKind::Execution as i32,
+                                                    message: "execution failed after acceptance"
+                                                        .into(),
+                                                    ..Default::default()
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                )),
+                            }),
+                        ],
+                        _ => vec![Ok(InvocationResponse {
+                            response: Some(invocation_response::Response::Accepted(
+                                InvocationAccepted {
+                                    agent_id: Some(owner.into()),
+                                    environment_id: durable.then(|| environment.into()),
+                                    idempotency_key: Some(
+                                        golem_common::model::InvocationId(uuid::Uuid::from_u128(
+                                            92,
+                                        ))
+                                        .into(),
+                                    ),
+                                    component_revision: Some(3),
+                                    attachment_id: durable.then(|| uuid::Uuid::from_u128(1).into()),
+                                    attempt_id: durable.then(|| uuid::Uuid::from_u128(2).into()),
+                                    epoch: if durable { 1 } else { 0 },
+                                    callee_fingerprint: durable
+                                        .then(|| uuid::Uuid::from_u128(3).into()),
+                                    ..Default::default()
                                 },
                             )),
-                        }),
-                    ],
-                    _ => vec![Ok(InvocationResponse {
-                        response: Some(invocation_response::Response::Accepted(
-                            InvocationAccepted {
-                                agent_id: Some(owner.into()),
-                                environment_id: durable.then(|| environment.into()),
-                                idempotency_key: Some(
-                                    golem_common::model::InvocationId(uuid::Uuid::from_u128(92))
-                                        .into(),
-                                ),
-                                component_revision: Some(3),
-                                attachment_id: durable.then(|| uuid::Uuid::from_u128(1).into()),
-                                attempt_id: durable.then(|| uuid::Uuid::from_u128(2).into()),
-                                epoch: if durable { 1 } else { 0 },
-                                callee_fingerprint: durable
-                                    .then(|| uuid::Uuid::from_u128(3).into()),
-                                ..Default::default()
-                            },
-                        )),
-                    })],
-                };
-                let attempts = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
-                    routing_rejection(),
-                    vec![
-                        accepted(),
-                        Err(Status::unavailable("accepted response lost")),
-                    ],
-                    routing_rejection(),
-                    last,
-                ])));
-                let executor = RejectingExecutor {
-                    one_shot_responses: Some(attempts.clone()),
-                    ..Default::default()
-                };
-                let keys = executor.request_keys.clone();
-                let supplied_keys = executor.supplied_keys.clone();
-                let (client, target) = client_against(executor, 32 * 1024 * 1024).await;
-                let result = invoke_once(
-                    &client,
-                    target,
-                    environment,
-                    Some(golem_common::model::IdempotencyKey::new("k1".into())),
-                )
-                .await;
-                if outcome != 0 {
-                    let WorkerServiceError::AcceptedInvocation { accepted, source } =
-                        result.unwrap_err()
-                    else {
-                        panic!("terminal error lost the accepted identity");
+                        })],
                     };
-                    assert_eq!(accepted.id.agent_id(), Some(&owner));
-                    assert_eq!(accepted.id.id(), invocation);
-                    assert_eq!(accepted.environment_id, environment);
-                    if outcome == 1 {
-                        assert!(matches!(*source, WorkerServiceError::InternalCallError(_)));
-                    } else if outcome == 3 {
-                        assert!(
-                            matches!(*source, WorkerServiceError::GolemError(WorkerExecutorError::Unknown { details }) if details.contains("invocation identity changed between dispatch attempts"))
-                        );
+                    let attempts =
+                        Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                            routing_rejection(WorkerExecutorError::ShardingNotReady),
+                            vec![
+                                accepted(),
+                                Err(Status::unavailable("accepted response lost")),
+                            ],
+                            routing_rejection(if durable {
+                                WorkerExecutorError::OplogUnavailable {
+                                    details: "archive unavailable".into(),
+                                }
+                            } else {
+                                WorkerExecutorError::OplogReadInvalidated
+                            }),
+                            last,
+                        ])));
+                    let executor = RejectingExecutor {
+                        one_shot_responses: Some(attempts.clone()),
+                        ..Default::default()
+                    };
+                    let keys = executor.request_keys.clone();
+                    let supplied_keys = executor.supplied_keys.clone();
+                    let dispositions = executor.dispositions.clone();
+                    let (client, target) = client_against(executor, 32 * 1024 * 1024).await;
+                    let result = if one_shot {
+                        let Some(invocation_request::Request::Start(mut start)) =
+                            session_start(&target).request
+                        else {
+                            panic!("expected start");
+                        };
+                        start.environment_id = Some(environment.into());
+                        start.idempotency_key =
+                            Some(golem_common::model::IdempotencyKey::new("k1".into()).into());
+                        client.invoke_agent_session_one_shot(&target, start).await
                     } else {
-                        assert!(matches!(*source, WorkerServiceError::GolemError(_)));
+                        invoke_once(
+                            &client,
+                            target,
+                            environment,
+                            Some(golem_common::model::IdempotencyKey::new("k1".into())),
+                        )
+                        .await
+                    };
+                    if outcome != 0 {
+                        let WorkerServiceError::AcceptedInvocation { accepted, source } =
+                            result.unwrap_err()
+                        else {
+                            panic!("terminal error lost the accepted identity");
+                        };
+                        assert_eq!(accepted.id.agent_id(), Some(&owner));
+                        assert_eq!(accepted.id.id(), invocation);
+                        assert_eq!(accepted.environment_id, environment);
+                        if outcome == 1 {
+                            assert!(matches!(*source, WorkerServiceError::InternalCallError(_)));
+                        } else if outcome == 3 {
+                            if one_shot {
+                                assert!(
+                                    matches!(*source, WorkerServiceError::GolemError(WorkerExecutorError::InvalidRequest { details }) if details.contains("invocation identity changed between dispatch attempts"))
+                                );
+                            } else {
+                                assert!(
+                                    matches!(*source, WorkerServiceError::GolemError(WorkerExecutorError::Unknown { details }) if details.contains("invocation identity changed between dispatch attempts"))
+                                );
+                            }
+                        } else {
+                            assert!(matches!(*source, WorkerServiceError::GolemError(_)));
+                        }
+                    } else {
+                        let result = result.unwrap();
+                        assert_eq!(result.agent_id, Some(owner));
+                        assert_eq!(result.idempotency_key, Some(invocation));
                     }
-                } else {
-                    let result = result.unwrap();
-                    assert_eq!(result.agent_id, Some(owner));
-                    assert_eq!(result.idempotency_key, Some(invocation));
+                    assert!(attempts.lock().unwrap().is_empty());
+                    let keys = keys.lock().unwrap();
+                    assert_eq!(keys.len(), 4);
+                    assert!(keys.iter().all(|key| key == &keys[0]));
+                    let decoded: golem_common::model::InvocationRequestKey =
+                        keys[0].clone().unwrap().try_into().unwrap();
+                    assert!(matches!(
+                        decoded,
+                        golem_common::model::InvocationRequestKey::Unkeyed(_)
+                    ));
+                    assert_eq!(*supplied_keys.lock().unwrap(), vec![Some("k1".into()); 4]);
+                    if one_shot {
+                        assert_eq!(
+                            *dispositions.lock().unwrap(),
+                            vec![
+                                WireFreshness::KnownFresh as i32,
+                                WireFreshness::MayExist as i32,
+                                WireFreshness::MayExist as i32,
+                                WireFreshness::MayExist as i32,
+                            ]
+                        );
+                    }
                 }
-                assert!(attempts.lock().unwrap().is_empty());
-                let keys = keys.lock().unwrap();
-                assert_eq!(keys.len(), 4);
-                assert!(keys.iter().all(|key| key == &keys[0]));
-                let decoded: golem_common::model::InvocationRequestKey =
-                    keys[0].clone().unwrap().try_into().unwrap();
-                assert!(matches!(
-                    decoded,
-                    golem_common::model::InvocationRequestKey::Unkeyed(_)
-                ));
-                assert_eq!(*supplied_keys.lock().unwrap(), vec![Some("k1".into()); 4]);
             }
         }
     }
@@ -5558,32 +5661,228 @@ mod rejection_mapping_tests {
         // An executor that has just lost the agent's shard rejects before accepting. The worker
         // service has to retry that on the shard's owner - here the same fake, answering the second
         // time - rather than fail the invocation with the first rejection.
-        let executor = RejectingExecutor {
-            routing_misses: Arc::new(AtomicUsize::new(1)),
-            ..Default::default()
+        for opening_error in retryable_opening_errors() {
+            let executor = RejectingExecutor {
+                routing_misses: Arc::new(AtomicUsize::new(1)),
+                opening_error: Some(opening_error),
+                ..Default::default()
+            };
+            let calls = executor.calls.clone();
+            let request_keys = executor.request_keys.clone();
+
+            let error = invoke_against(executor, 32 * 1024 * 1024).await;
+            let keys = request_keys.lock().unwrap();
+            assert_eq!(keys.len(), 2);
+            assert_eq!(keys[0], keys[1]);
+            assert!(matches!(
+                golem_common::model::InvocationRequestKey::try_from(keys[0].clone().unwrap())
+                    .unwrap(),
+                golem_common::model::InvocationRequestKey::Unkeyed(_)
+            ));
+
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "the routing miss must be retried, exactly once"
+            );
+            let public_error: AgentError = error.into();
+            assert!(
+                matches!(public_error.error, Some(agent_error::Error::NotFound(_))),
+                "the retried call's answer must be the one surfaced, got {public_error:?}"
+            );
+        }
+    }
+
+    fn retryable_opening_errors() -> [WorkerExecutorError; 5] {
+        [
+            WorkerExecutorError::InvalidShardId {
+                shard_id: golem_common::model::ShardId::new(0),
+                shard_ids: Vec::new(),
+            },
+            WorkerExecutorError::ShardingNotReady,
+            WorkerExecutorError::OplogFenced {
+                agent_id: AgentId::from_parts(7, 1),
+                expected_epoch: 1,
+                actual_epoch: Some(2),
+            },
+            WorkerExecutorError::OplogUnavailable {
+                details: "archive unavailable".to_string(),
+            },
+            WorkerExecutorError::OplogReadInvalidated,
+        ]
+    }
+
+    #[test]
+    async fn oplog_opening_failures_stop_at_the_configured_retry_limit() {
+        for error in [
+            WorkerExecutorError::OplogUnavailable {
+                details: "archive unavailable".to_string(),
+            },
+            WorkerExecutorError::OplogReadInvalidated,
+        ] {
+            for one_shot in [false, true] {
+                let executor = RejectingExecutor {
+                    routing_misses: Arc::new(AtomicUsize::new(usize::MAX)),
+                    opening_error: Some(error.clone()),
+                    ..Default::default()
+                };
+                let calls = executor.calls.clone();
+                let keys = executor.request_keys.clone();
+                let supplied_keys = executor.supplied_keys.clone();
+                let (mut client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+                client.worker_executor_retries.max_attempts = 2;
+                client.worker_executor_retries.min_delay = Duration::from_millis(1);
+                let result = tokio::time::timeout(Duration::from_secs(5), async {
+                    if one_shot {
+                        let Some(invocation_request::Request::Start(start)) =
+                            session_start(&agent_id).request
+                        else {
+                            panic!("expected start");
+                        };
+                        client
+                            .invoke_agent_session_one_shot(&agent_id, start)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        client
+                            .invoke_agent_session(
+                                &agent_id,
+                                Box::pin(stream::iter([session_start(&agent_id)])),
+                            )
+                            .await
+                            .map(|_| ())
+                    }
+                })
+                .await
+                .expect("oplog retries exceeded their bound");
+                assert!(
+                    matches!(result, Err(WorkerServiceError::GolemError(actual)) if actual == error)
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                let keys = keys.lock().unwrap();
+                assert_eq!(keys.len(), 2);
+                assert_eq!(keys[0], keys[1]);
+                assert!(keys[0].is_some());
+                assert_eq!(
+                    *supplied_keys.lock().unwrap(),
+                    vec![Some("session-key".into()); 2]
+                );
+            }
+        }
+    }
+
+    #[test]
+    async fn a_session_oplog_failure_after_acceptance_does_not_replay_input() {
+        use golem_api_grpc::proto::golem::worker::{
+            InvocationFailure, InvocationFailureKind, InvocationSessionCompletion,
+            invocation_session_completion,
         };
-        let calls = executor.calls.clone();
-        let request_keys = executor.request_keys.clone();
+        for error in [
+            WorkerExecutorError::OplogUnavailable {
+                details: "archive unavailable".to_string(),
+            },
+            WorkerExecutorError::OplogReadInvalidated,
+        ] {
+            let attempts = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                vec![
+                    Ok(InvocationResponse {
+                        response: Some(invocation_response::Response::Accepted(
+                            InvocationAccepted::default(),
+                        )),
+                    }),
+                    Ok(InvocationResponse {
+                        response: Some(invocation_response::Response::Finished(
+                            InvocationSessionCompletion {
+                                outcome: Some(invocation_session_completion::Outcome::Failure(
+                                    InvocationFailure {
+                                        kind: InvocationFailureKind::Execution as i32,
+                                        worker_error: Some(error.clone().into()),
+                                        ..Default::default()
+                                    },
+                                )),
+                            },
+                        )),
+                    }),
+                ],
+            ])));
+            let executor = RejectingExecutor {
+                one_shot_responses: Some(attempts),
+                ..Default::default()
+            };
+            let calls = executor.calls.clone();
+            let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+            let responses = client
+                .invoke_agent_session(
+                    &agent_id,
+                    Box::pin(stream::iter([
+                        session_start(&agent_id),
+                        InvocationRequest {
+                            request: Some(invocation_request::Request::StreamEnd(
+                                StreamEnd::default(),
+                            )),
+                        },
+                    ])),
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(responses.len(), 2);
+            let Some(invocation_response::Response::Finished(completion)) =
+                responses.into_iter().last().unwrap().unwrap().response
+            else {
+                panic!("expected completion")
+            };
+            let Some(invocation_session_completion::Outcome::Failure(failure)) = completion.outcome
+            else {
+                panic!("expected infrastructure failure")
+            };
+            assert_eq!(
+                WorkerExecutorError::try_from(failure.worker_error.unwrap()),
+                Ok(error)
+            );
+        }
+    }
 
-        let error = invoke_against(executor, 32 * 1024 * 1024).await;
-        let keys = request_keys.lock().unwrap();
-        assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0], keys[1]);
-        assert!(matches!(
-            golem_common::model::InvocationRequestKey::try_from(keys[0].clone().unwrap()).unwrap(),
-            golem_common::model::InvocationRequestKey::Unkeyed(_)
-        ));
-
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "the routing miss must be retried, exactly once"
-        );
-        let public_error: AgentError = error.into();
-        assert!(
-            matches!(public_error.error, Some(agent_error::Error::NotFound(_))),
-            "the retried call's answer must be the one surfaced, got {public_error:?}"
-        );
+    #[test]
+    async fn an_oplog_range_failure_does_not_replay_unreported_scan_work() {
+        for error in [
+            WorkerExecutorError::OplogUnavailable {
+                details: "archive unavailable".to_string(),
+            },
+            WorkerExecutorError::OplogReadInvalidated,
+        ] {
+            for ranged in [false, true] {
+                let executor = RejectingExecutor {
+                    oplog_error: Some(error.clone()),
+                    ..Default::default()
+                };
+                let calls = executor.calls.clone();
+                let (mut client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+                client.worker_executor_retries.max_attempts = 2;
+                client.worker_executor_retries.min_delay = Duration::from_millis(1);
+                let result = client
+                    .get_oplog(
+                        &agent_id,
+                        Some(OplogIndex::from_u64(1)),
+                        None,
+                        10,
+                        ranged.then_some(super::OplogRangeRead {
+                            to: OplogIndex::from_u64(10),
+                            allowance: None,
+                        }),
+                        ClaimVisibility::Hidden,
+                        EnvironmentId::new(),
+                        AuthCtx::System,
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(WorkerServiceError::GolemError(actual)) if actual == error)
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), if ranged { 1 } else { 2 });
+            }
+        }
     }
 
     fn session_start(agent_id: &AgentId) -> InvocationRequest {
@@ -5614,57 +5913,61 @@ mod rejection_mapping_tests {
         // A streaming session meets the same routing miss as a unary invocation and has to be
         // retried the same way, including giving up KnownFresh once a dispatch may have reached
         // an executor.
-        let executor = RejectingExecutor {
-            routing_misses: Arc::new(AtomicUsize::new(1)),
-            ..Default::default()
-        };
-        let calls = executor.calls.clone();
-        let dispositions = executor.dispositions.clone();
-        let request_keys = executor.request_keys.clone();
-        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        for opening_error in retryable_opening_errors() {
+            let executor = RejectingExecutor {
+                routing_misses: Arc::new(AtomicUsize::new(1)),
+                opening_error: Some(opening_error),
+                ..Default::default()
+            };
+            let calls = executor.calls.clone();
+            let dispositions = executor.dispositions.clone();
+            let request_keys = executor.request_keys.clone();
+            let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
 
-        let responses = client
-            .invoke_agent_session(
-                &agent_id,
-                Box::pin(stream::iter([session_start(&agent_id)])),
-            )
-            .await
-            .expect("the session was not dispatched");
-        let responses =
-            tokio::time::timeout(Duration::from_secs(30), responses.collect::<Vec<_>>())
+            let responses = client
+                .invoke_agent_session(
+                    &agent_id,
+                    Box::pin(stream::iter([session_start(&agent_id)])),
+                )
                 .await
-                .expect("the session's response stream never ended");
-        let keys = request_keys.lock().unwrap();
-        assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0], keys[1]);
-        assert!(matches!(
-            golem_common::model::InvocationRequestKey::try_from(keys[0].clone().unwrap()).unwrap(),
-            golem_common::model::InvocationRequestKey::Unkeyed(_)
-        ));
+                .expect("the session was not dispatched");
+            let responses =
+                tokio::time::timeout(Duration::from_secs(30), responses.collect::<Vec<_>>())
+                    .await
+                    .expect("the session's response stream never ended");
+            let keys = request_keys.lock().unwrap();
+            assert_eq!(keys.len(), 2);
+            assert_eq!(keys[0], keys[1]);
+            assert!(matches!(
+                golem_common::model::InvocationRequestKey::try_from(keys[0].clone().unwrap())
+                    .unwrap(),
+                golem_common::model::InvocationRequestKey::Unkeyed(_)
+            ));
 
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "the routing miss must be retried, exactly once"
-        );
-        assert_eq!(
-            *dispositions.lock().unwrap(),
-            vec![
-                WireFreshness::KnownFresh as i32,
-                WireFreshness::MayExist as i32
-            ]
-        );
-        match responses.as_slice() {
-            [
-                Ok(InvocationResponse {
-                    response: Some(invocation_response::Response::Rejected(rejected)),
-                }),
-            ] => assert_eq!(
-                rejected.reason,
-                InvocationRejectionReason::NotFound as i32,
-                "the retried call's answer must be the one surfaced"
-            ),
-            other => panic!("expected only the retried call's rejection, got {other:?}"),
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "the routing miss must be retried, exactly once"
+            );
+            assert_eq!(
+                *dispositions.lock().unwrap(),
+                vec![
+                    WireFreshness::KnownFresh as i32,
+                    WireFreshness::MayExist as i32
+                ]
+            );
+            match responses.as_slice() {
+                [
+                    Ok(InvocationResponse {
+                        response: Some(invocation_response::Response::Rejected(rejected)),
+                    }),
+                ] => assert_eq!(
+                    rejected.reason,
+                    InvocationRejectionReason::NotFound as i32,
+                    "the retried call's answer must be the one surfaced"
+                ),
+                other => panic!("expected only the retried call's rejection, got {other:?}"),
+            }
         }
     }
 
@@ -5704,53 +6007,56 @@ mod rejection_mapping_tests {
     async fn session_input_reaches_only_the_executor_that_accepted() {
         // No input may precede acceptance, so the executor that turned the session away must have
         // seen the opening frame alone, and the caller's input must reach the one that accepted.
-        let (tail_frames, mut ended) = tokio::sync::mpsc::unbounded_channel();
-        let executor = RejectingExecutor {
-            routing_misses: Arc::new(AtomicUsize::new(1)),
-            accept: true,
-            tail_frames: Some(tail_frames),
-            ..Default::default()
-        };
-        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
-        let request = stream::iter([
-            session_start(&agent_id),
-            InvocationRequest {
-                request: Some(invocation_request::Request::StreamEnd(StreamEnd::default())),
-            },
-        ]);
+        for opening_error in retryable_opening_errors() {
+            let (tail_frames, mut ended) = tokio::sync::mpsc::unbounded_channel();
+            let executor = RejectingExecutor {
+                routing_misses: Arc::new(AtomicUsize::new(1)),
+                opening_error: Some(opening_error),
+                accept: true,
+                tail_frames: Some(tail_frames),
+                ..Default::default()
+            };
+            let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+            let request = stream::iter([
+                session_start(&agent_id),
+                InvocationRequest {
+                    request: Some(invocation_request::Request::StreamEnd(StreamEnd::default())),
+                },
+            ]);
 
-        // Held until the end: dropping it would cancel the session before its input arrived.
-        let mut responses = client
-            .invoke_agent_session(&agent_id, Box::pin(request))
-            .await
-            .expect("the session was not dispatched");
-        let first = tokio::time::timeout(Duration::from_secs(30), responses.next())
-            .await
-            .expect("the session sent no first frame")
-            .expect("the session's response stream ended without a frame");
-        assert!(
-            matches!(
-                first,
-                Ok(InvocationResponse {
-                    response: Some(invocation_response::Response::Accepted(_)),
-                })
-            ),
-            "the caller must see the acceptance first, got {first:?}"
-        );
-
-        let mut frames_per_call = BTreeMap::new();
-        while frames_per_call.len() < 2 {
-            let (call, frames) = tokio::time::timeout(Duration::from_secs(30), ended.recv())
+            // Held until the end: dropping it would cancel the session before its input arrived.
+            let mut responses = client
+                .invoke_agent_session(&agent_id, Box::pin(request))
                 .await
-                .expect("a dispatch's request stream never ended")
-                .expect("the executor stopped reporting");
-            frames_per_call.insert(call, frames);
+                .expect("the session was not dispatched");
+            let first = tokio::time::timeout(Duration::from_secs(30), responses.next())
+                .await
+                .expect("the session sent no first frame")
+                .expect("the session's response stream ended without a frame");
+            assert!(
+                matches!(
+                    first,
+                    Ok(InvocationResponse {
+                        response: Some(invocation_response::Response::Accepted(_)),
+                    })
+                ),
+                "the caller must see the acceptance first, got {first:?}"
+            );
+
+            let mut frames_per_call = BTreeMap::new();
+            while frames_per_call.len() < 2 {
+                let (call, frames) = tokio::time::timeout(Duration::from_secs(30), ended.recv())
+                    .await
+                    .expect("a dispatch's request stream never ended")
+                    .expect("the executor stopped reporting");
+                frames_per_call.insert(call, frames);
+            }
+            assert_eq!(
+                frames_per_call,
+                BTreeMap::from([(0, 0), (1, 1)]),
+                "input must reach only the executor that accepted"
+            );
         }
-        assert_eq!(
-            frames_per_call,
-            BTreeMap::from([(0, 0), (1, 1)]),
-            "input must reach only the executor that accepted"
-        );
     }
 }
 
@@ -5897,6 +6203,26 @@ mod delete_reply_tests {
         dispatched(&dispatches);
 
         assert!(handle_delete_reply(not_found(), &dispatches).is_ok());
+    }
+
+    #[test]
+    fn an_oplog_failure_keeps_the_delete_dispatch_counted_while_retrying() {
+        for error in [
+            WorkerExecutorError::OplogUnavailable {
+                details: "reply lost after removal".to_string(),
+            },
+            WorkerExecutorError::OplogReadInvalidated,
+        ] {
+            let dispatches = AtomicU64::new(0);
+            dispatched(&dispatches);
+            let reply = handle_delete_reply(failure(error.clone()), &dispatches);
+            assert!(
+                matches!(reply, Err(ResponseMapResult::OplogUnavailable(actual)) if actual == error)
+            );
+            assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+            dispatched(&dispatches);
+            assert!(handle_delete_reply(not_found(), &dispatches).is_ok());
+        }
     }
 
     /// Only not-found is reinterpreted, and only ever into success.

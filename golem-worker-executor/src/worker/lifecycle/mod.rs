@@ -226,7 +226,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             reacquiring = true;
         }
-        Err(WorkerExecutorError::ShardingNotReady)
+        Err(WorkerExecutorError::OplogUnavailable {
+            details: "Oplog authority changed repeatedly during deletion acquisition".into(),
+        })
     }
 
     pub async fn interrupt<T>(

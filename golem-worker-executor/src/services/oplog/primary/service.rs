@@ -14,6 +14,7 @@
 
 use super::storage::retry_storage_op_result;
 use super::*;
+use crate::services::oplog::OplogArchiveError;
 use crate::services::oplog::retention::OplogRetention;
 use crate::storage::indexed::AgentObservationSink;
 
@@ -603,7 +604,7 @@ impl OplogService for PrimaryOplogService {
                 let (exists, claim) = claim
                     .exists_observed(&self.indexed_storage.with("oplog", "create"), &observation)
                     .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                    .map_err(|error| OplogArchiveError::of_indexed(&error, error.to_string()))?;
                 reconciled_claim = Some(claim);
                 exists
             } else {
@@ -637,8 +638,7 @@ impl OplogService for PrimaryOplogService {
                     && (!attempt.is_absent()
                         || !service
                             .validate_read_attempt(owned_agent_id, attempt)
-                            .await
-                            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?)
+                            .await?)
                 {
                     if let Some(claim) = reconciled_claim {
                         service.remove_inserted_claim(owned_agent_id, claim).await?;
@@ -664,8 +664,7 @@ impl OplogService for PrimaryOplogService {
                 let (durable, ephemeral) = tokio::try_join!(
                     service.record_in_mode(owned_agent_id, AgentMode::Durable),
                     service.record_in_mode(owned_agent_id, AgentMode::Ephemeral),
-                )
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                )?;
                 if durable.is_some() || ephemeral.is_some() {
                     if let Some(claim) = reconciled_claim {
                         service.remove_inserted_claim(owned_agent_id, claim).await?;

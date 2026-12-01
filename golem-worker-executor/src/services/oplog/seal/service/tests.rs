@@ -109,7 +109,7 @@ async fn id_only_absence_and_sealed_ephemeral_acquisition_make_no_claim() {
         )
         .await
         .unwrap();
-    assert!(oplog.fence().is_some());
+    assert!(oplog.fence().is_none());
     oplog.stop_and_wait().await.unwrap();
     assert_eq!(f.blobs.seal_lists().len(), 2);
     assert!(
@@ -1989,7 +1989,7 @@ async fn sealed_oplog_reads_write_nothing_and_open_restores_before_appending() {
             )
             .await
             .unwrap();
-        assert!(no_owner.fence().is_some());
+        assert!(no_owner.fence().is_none());
         assert_eq!(
             no_owner.read_exact(OplogIndex::INITIAL, 9).await.unwrap(),
             f.original
@@ -2984,8 +2984,13 @@ async fn sealed_durable_source_open_is_frozen_and_leaves_no_indexed_rows() {
                 )
                 .await
                 .unwrap();
-            assert!(oplog.fence().is_some());
-            assert!(oplog.add(OplogEntry::suspend()).await.is_err());
+            assert!(oplog.fence().is_none());
+            assert_eq!(
+                oplog.add(OplogEntry::suspend()).await,
+                Err(crate::services::oplog::OplogError::ReadOnly {
+                    agent_id: f.id().agent_id,
+                })
+            );
             assert_eq!(oplog.shard_epoch(), None);
             assert_eq!(oplog.current_oplog_index().await, pending.record.last_index);
             assert_eq!(
@@ -3042,9 +3047,10 @@ async fn sealed_ephemeral_open_is_frozen_and_leaves_no_indexed_rows() {
                 )
                 .await
                 .unwrap();
-            let fence = oplog
-                .fence()
-                .expect("sealed ephemeral handle must refuse writes");
+            assert!(oplog.fence().is_none());
+            let refusal = OplogError::ReadOnly {
+                agent_id: f.id().agent_id,
+            };
             assert_eq!(oplog.shard_epoch(), None);
             assert_eq!(oplog.current_oplog_index().await, OplogIndex::from_u64(9));
             assert_eq!(
@@ -3066,13 +3072,10 @@ async fn sealed_ephemeral_open_is_frozen_and_leaves_no_indexed_rows() {
             assert_eq!(raw.watermark, pending.record.last_index);
             assert!(raw.status.unwrap().is_none());
             assert_eq!(oplog.length().await.unwrap(), 9);
-            assert_eq!(
-                oplog.add(OplogEntry::suspend()).await,
-                Err(OplogError::Fenced(fence.clone()))
-            );
+            assert_eq!(oplog.add(OplogEntry::suspend()).await, Err(refusal.clone()));
             assert_eq!(
                 oplog.commit(CommitLevel::Always).await,
-                Err(OplogError::Fenced(fence.clone()))
+                Err(refusal.clone())
             );
             assert!(oplog.upload_raw_payload(vec![1; 2048]).await.is_err());
             assert_eq!(
@@ -3082,7 +3085,7 @@ async fn sealed_ephemeral_open_is_frozen_and_leaves_no_indexed_rows() {
                         Box::new(|_| panic!("frozen pair builder ran"))
                     )
                     .await,
-                Err(OplogError::Fenced(fence.clone()))
+                Err(refusal.clone())
             );
             assert!(matches!(
                 oplog
@@ -3090,7 +3093,7 @@ async fn sealed_ephemeral_open_is_frozen_and_leaves_no_indexed_rows() {
                         "frozen reserved builder ran"
                     )))
                     .await,
-                Err(OplogError::Fenced(actual)) if actual == fence
+                Err(OplogError::ReadOnly { agent_id }) if agent_id == f.id().agent_id
             ));
             assert_eq!(
                 EphemeralOplog::try_archive_blocking(&oplog).await.unwrap(),
@@ -3109,6 +3112,52 @@ async fn sealed_ephemeral_open_is_frozen_and_leaves_no_indexed_rows() {
         }
         assert!(seal.unseal(&f.id(), ShardEpoch(7)).await.is_err());
     }
+}
+
+#[test]
+async fn sealed_open_preserves_a_retryable_record_read_failure() {
+    use crate::services::oplog::tests::{default_execution_status, default_last_known_status};
+
+    let f = Fixture::new(Arc::new(InMemoryIndexedStorage::new())).await;
+    let seal = f.service();
+    let pending = seal
+        .prepare(f.metadata.clone(), ShardEpoch(6))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(seal.release(&pending).await.unwrap());
+    let service = f.oplog_service().await;
+    for fail in [true, false] {
+        if fail {
+            f.blobs.fail_next_read();
+        }
+        let result = service
+            .open(
+                &mut service.lock_lifecycle(&f.id().agent_id).await,
+                &f.id(),
+                AgentMode::Durable,
+                None,
+                f.metadata.clone(),
+                default_last_known_status(),
+                default_execution_status(AgentMode::Durable),
+                None,
+            )
+            .await;
+        if fail {
+            assert!(matches!(
+                result,
+                Err(WorkerExecutorError::OplogUnavailable { .. })
+            ));
+        } else {
+            let oplog = result.unwrap();
+            assert_eq!(
+                oplog.read_exact(OplogIndex::INITIAL, 9).await.unwrap(),
+                f.original
+            );
+            oplog.stop_and_wait().await.unwrap();
+        }
+    }
+    f.assert_epoch(&pending.state, None).await;
 }
 
 #[test]

@@ -688,9 +688,12 @@ impl OplogFence {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OplogError {
     Fenced(OplogFence),
+    ReadOnly {
+        agent_id: AgentId,
+    },
     Payload(String),
     Maintenance(String),
-    /// A temporary refusal before indexed deletion took effect; the caller may retry.
+    /// A temporary infrastructure failure or authority change; the caller may retry.
     Unavailable(String),
     ArchiveWrite(ArchiveWriteFailure),
     Unreadable(UnreadableOplog),
@@ -736,9 +739,11 @@ impl OplogError {
         match self {
             Self::ArchiveWrite(failure) => Some(failure.clone().into()),
             Self::Unreadable(unreadable) => Some(unreadable.clone().into()),
-            Self::Fenced(_) | Self::Payload(_) | Self::Maintenance(_) | Self::Unavailable(_) => {
-                None
-            }
+            Self::Fenced(_)
+            | Self::ReadOnly { .. }
+            | Self::Payload(_)
+            | Self::Maintenance(_)
+            | Self::Unavailable(_) => None,
         }
     }
 }
@@ -757,9 +762,12 @@ impl From<OplogError> for WorkerExecutorError {
                 fence.expected_epoch.0,
                 fence.actual_epoch.map(|epoch| epoch.0),
             ),
+            OplogError::ReadOnly { agent_id } => {
+                WorkerExecutorError::runtime(format!("Sealed oplog for {agent_id} is read-only"))
+            }
             OplogError::Payload(details) => WorkerExecutorError::runtime(details),
             OplogError::Maintenance(details) => WorkerExecutorError::runtime(details),
-            OplogError::Unavailable(_) => WorkerExecutorError::ShardingNotReady,
+            OplogError::Unavailable(details) => WorkerExecutorError::OplogUnavailable { details },
             OplogError::ArchiveWrite(failure) => WorkerExecutorError::from(failure),
             OplogError::Unreadable(unreadable) => WorkerExecutorError::from(unreadable),
         }
@@ -780,6 +788,9 @@ impl Display for OplogError {
                     .unwrap_or_else(|| "none".to_string())
             ),
             OplogError::Payload(details) => write!(f, "oplog payload error: {details}"),
+            OplogError::ReadOnly { agent_id } => {
+                write!(f, "sealed oplog for {agent_id} is read-only")
+            }
             OplogError::Maintenance(details) => write!(f, "oplog maintenance error: {details}"),
             OplogError::Unavailable(details) => {
                 write!(f, "oplog temporarily unavailable: {details}")
@@ -826,7 +837,10 @@ impl OplogError {
             Self::Fenced(fence) => Ok(OplogRefusal::Fenced(fence)),
             Self::ArchiveWrite(failure) => Ok(OplogRefusal::ArchiveWrite(failure)),
             Self::Unreadable(unreadable) => Ok(OplogRefusal::Unreadable(unreadable)),
-            error @ (Self::Payload(_) | Self::Maintenance(_) | Self::Unavailable(_)) => Err(error),
+            error @ (Self::ReadOnly { .. }
+            | Self::Payload(_)
+            | Self::Maintenance(_)
+            | Self::Unavailable(_)) => Err(error),
         }
     }
 }

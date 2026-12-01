@@ -124,6 +124,12 @@ pub enum WorkerExecutorError {
         details: String,
     },
     ShardingNotReady,
+    /// A transient oplog infrastructure failure. The operation may already have had effects.
+    OplogUnavailable {
+        details: String,
+    },
+    /// The oplog changed while a read was in progress. Retry the read from its start.
+    OplogReadInvalidated,
     FileSystemError {
         path: String,
         reason: String,
@@ -523,6 +529,8 @@ impl Display for WorkerExecutorError {
             Self::ShardingNotReady => {
                 write!(f, "Sharding not ready")
             }
+            Self::OplogUnavailable { details } => write!(f, "Oplog unavailable: {details}"),
+            Self::OplogReadInvalidated => write!(f, "Oplog read invalidated"),
             Self::FileSystemError { path, reason } => {
                 write!(
                     f,
@@ -656,6 +664,8 @@ impl Error for WorkerExecutorError {
             Self::PreviousInvocationExited => "The previously invoked function exited",
             Self::Unknown { .. } => "Unknown error",
             Self::ShardingNotReady => "Sharding not ready",
+            Self::OplogUnavailable { .. } => "Oplog unavailable",
+            Self::OplogReadInvalidated => "Oplog read invalidated",
             Self::FileSystemError { .. } => "File system error",
             Self::ReadOnlyViolation { .. } => "Read-only agent method attempted a side effect",
             Self::PermissionDenied { .. } => "Permission denied",
@@ -702,6 +712,8 @@ impl ApiErrorDetails for WorkerExecutorError {
             Self::PreviousInvocationExited => "PreviousInvocationExited",
             Self::Unknown { .. } => "Unknown",
             Self::ShardingNotReady => "ShardingNotReady",
+            Self::OplogUnavailable { .. } => "OplogUnavailable",
+            Self::OplogReadInvalidated => "OplogReadInvalidated",
             Self::FileSystemError { .. } => "FileSystemError",
             Self::ReadOnlyViolation { .. } => "ReadOnlyViolation",
             Self::PermissionDenied { .. } => "PermissionDenied",
@@ -752,6 +764,8 @@ impl ApiErrorDetails for WorkerExecutorError {
             | Self::PreviousInvocationExited
             | Self::Unknown { .. }
             | Self::ShardingNotReady
+            | Self::OplogUnavailable { .. }
+            | Self::OplogReadInvalidated
             | Self::FileSystemError { .. }
             | Self::ReadOnlyViolation { .. }
             | Self::PermissionDenied { .. }
@@ -837,6 +851,12 @@ impl From<WorkerExecutorError> for Status {
                 let message = error.to_string();
                 let details = golem::worker::v1::WorkerExecutionError::from(error).encode_to_vec();
                 Self::with_details(tonic::Code::InvalidArgument, message, details.into())
+            }
+            error @ (WorkerExecutorError::OplogUnavailable { .. }
+            | WorkerExecutorError::OplogReadInvalidated) => {
+                let message = error.to_string();
+                let details = golem::worker::v1::WorkerExecutionError::from(error).encode_to_vec();
+                Self::with_details(tonic::Code::Unavailable, message, details.into())
             }
             WorkerExecutorError::InvalidRequest { details } => Self::invalid_argument(details),
             WorkerExecutorError::PromiseNotFound { promise_id } => {
@@ -1150,6 +1170,16 @@ impl From<WorkerExecutorError> for golem::worker::v1::WorkerExecutionError {
                         golem::worker::v1::ShardingNotReady {},
                     ),
                 ),
+            },
+            WorkerExecutorError::OplogUnavailable { details } => Self {
+                error: Some(golem::worker::v1::worker_execution_error::Error::OplogUnavailable(
+                    golem::worker::v1::OplogUnavailable { details },
+                )),
+            },
+            WorkerExecutorError::OplogReadInvalidated => Self {
+                error: Some(golem::worker::v1::worker_execution_error::Error::OplogReadInvalidated(
+                    golem::worker::v1::OplogReadInvalidated {},
+                )),
             },
             WorkerExecutorError::FileSystemError { path, reason } => Self {
                 error: Some(
@@ -1517,6 +1547,12 @@ impl TryFrom<golem::worker::v1::WorkerExecutionError> for WorkerExecutorError {
             Some(golem::worker::v1::worker_execution_error::Error::ShardingNotReady(_)) => {
                 Ok(Self::ShardingNotReady)
             }
+            Some(golem::worker::v1::worker_execution_error::Error::OplogUnavailable(error)) => {
+                Ok(Self::OplogUnavailable { details: error.details })
+            }
+            Some(golem::worker::v1::worker_execution_error::Error::OplogReadInvalidated(_)) => {
+                Ok(Self::OplogReadInvalidated)
+            }
             Some(golem::worker::v1::worker_execution_error::Error::FileSystemError(
                 file_system_error,
             )) => Ok(Self::FileSystemError {
@@ -1709,6 +1745,39 @@ mod read_only_violation_trap_tests {
             WorkerExecutorError::from_status_details(&status),
             Some(expected)
         );
+        for expected in [
+            WorkerExecutorError::OplogUnavailable {
+                details: "archive unavailable".to_string(),
+            },
+            WorkerExecutorError::OplogReadInvalidated,
+        ] {
+            let status: Status = expected.clone().into();
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+            assert_eq!(
+                WorkerExecutorError::from_status_details(&status),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                WorkerExecutorError::try_from(golem::worker::v1::WorkerExecutionError::from(
+                    expected.clone()
+                )),
+                Ok(expected.clone())
+            );
+            assert_eq!(BackgroundFailure::try_from(expected.clone()), Err(expected));
+        }
+        for error in [
+            WorkerExecutorError::ShardingNotReady,
+            WorkerExecutorError::OplogFenced {
+                agent_id: AgentId::from_parts(7, 1),
+                expected_epoch: 1,
+                actual_epoch: Some(2),
+            },
+        ] {
+            assert_eq!(
+                WorkerExecutorError::try_from(golem::worker::v1::WorkerExecutionError::from(error)),
+                Ok(WorkerExecutorError::ShardingNotReady)
+            );
+        }
         assert!(
             WorkerExecutorError::from_status_details(&Status::internal("plain error")).is_none()
         );

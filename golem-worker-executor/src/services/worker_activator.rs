@@ -427,9 +427,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
                 .lock_lifecycle(&owned_agent_id.agent_id)
                 .await;
             if !matches!(
-                seal.state(owned_agent_id)
-                    .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?,
+                seal.state(owned_agent_id).await?,
                 crate::services::oplog::seal::AgentSealState::Present
             ) {
                 if let Some(worker) = self.all.active_agents().try_get(owned_agent_id).await {

@@ -47,8 +47,18 @@ message WorkerExecutionError {
     CannotCancelRunningInvocation cannot_cancel_running_invocation = 35;
     NotAnAgent not_an_agent = 36;
     OplogExpired oplog_expired = 37;
+    OplogUnavailable oplog_unavailable = 38;
+    OplogReadInvalidated oplog_read_invalidated = 39;
   }
 }
+
+// A retryable infrastructure failure. The operation may already have had effects.
+message OplogUnavailable {
+  string details = 1;
+}
+
+// The oplog changed during a read. Retry the read from its start.
+message OplogReadInvalidated {}
 
 message NotAnAgent {
   AgentId agent_id = 1;

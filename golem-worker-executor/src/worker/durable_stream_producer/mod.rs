@@ -436,9 +436,17 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         data: &ResolvedWorkerData<Ctx>,
     ) -> DurableStreamCommit {
         let state_actor = data.state_actor.clone();
+        let frozen = crate::services::oplog::downcast_oplog::<
+            crate::services::oplog::sealed_reader::SealedOplog,
+        >(&data.oplog)
+        .is_some();
         Arc::new(move |committed| {
             let state_actor = state_actor.clone();
             Box::pin(async move {
+                // A frozen observation has no buffered writes to flush at shutdown.
+                if frozen && committed.is_none() {
+                    return;
+                }
                 // Refusals reach the producer through the receipt; publication and retirement
                 // remain owned by the actor even if this producer disappears.
                 let _ = if let Some(committed) = committed {

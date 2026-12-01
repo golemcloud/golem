@@ -136,6 +136,17 @@ impl Display for OplogArchiveError {
 
 impl std::error::Error for OplogArchiveError {}
 
+impl From<OplogArchiveError> for WorkerExecutorError {
+    fn from(error: OplogArchiveError) -> Self {
+        match error {
+            OplogArchiveError::Unavailable(details) => Self::OplogUnavailable { details },
+            OplogArchiveError::Corruption(details) | OplogArchiveError::Failed(details) => {
+                Self::runtime(details)
+            }
+        }
+    }
+}
+
 /// A read that did not give its entries, keeping whether a later read can pass.
 impl From<OplogReadError> for OplogArchiveError {
     fn from(error: OplogReadError) -> Self {

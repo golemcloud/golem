@@ -55,6 +55,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         let active_agent = self.active_agent_for_this_owner().await;
         let instance = self.instance.lock().await;
         instance.ensure_not_deleting()?;
+        if self.retired_for_seal() {
+            return Err(self.retirement_error());
+        }
         if self.owner_retirement_requested.is_cancelled()
             || self.oplog.fence().is_some()
             || !self.is_current_cached_owner().await
@@ -168,11 +171,15 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         self.record_retirement(InterruptKind::ShardLost, reason);
         true
     }
-    /// What a caller of a retired worker is told. A lost shard is answered with the routing miss
-    /// the worker service retries on the shard's new owner; any other retirement is final here.
+    /// A lost shard retries routing on its new owner. Seal eviction retries acquisition without
+    /// claiming that the shard moved. Any other retirement is final here.
     pub(crate) fn retirement_error(&self) -> WorkerExecutorError {
-        if self.retired_for_lost_shard() || self.retired_for_seal() {
+        if self.retired_for_lost_shard() {
             WorkerExecutorError::ShardingNotReady
+        } else if self.retired_for_seal() {
+            WorkerExecutorError::OplogUnavailable {
+                details: "Worker generation was evicted for oplog sealing".into(),
+            }
         } else {
             WorkerExecutorError::runtime("Worker ownership has retired")
         }
