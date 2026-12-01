@@ -1453,7 +1453,7 @@ fn matcher_matches_variant_payload_under_case_path() {
 
 #[test]
 fn secret_disguise_payloads_preserve_identity_and_recorded_holder() {
-    use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+    use crate::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInRef};
     use crate::model::oplog::payload::types::SecretEgressError;
     use crate::model::oplog::payload::{HostRequestSecretDisguise, HostResponseSecretDisguised};
     use crate::schema::schema_value::SecretOwner;
@@ -1481,15 +1481,14 @@ fn secret_disguise_payloads_preserve_identity_and_recorded_holder() {
             .unwrap();
     assert_eq!(restored, request);
 
-    let mapping = SecretStandInMapping {
+    let reference = SecretStandInRef {
         holder_environment_id: Uuid::from_u128(37).into(),
         holder: AgentId::from_parts(5, 11),
         identity,
         path: vec!["service".into(), "token".into()],
-        stand_in: format!("golem_secret_{}", "0123456789abcdef".repeat(4)),
     };
     for result in [
-        Ok(mapping),
+        Ok(reference),
         Err(SecretEgressError::UnsupportedInvocation),
         Err(SecretEgressError::UnsupportedOwner),
         Err(SecretEgressError::InvalidHandle),

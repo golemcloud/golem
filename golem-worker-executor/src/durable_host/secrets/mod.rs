@@ -235,25 +235,12 @@ pub(crate) async fn secret_hold_targets_for_value(
     holder_environment_id: golem_common::model::environment::EnvironmentId,
     value: &SchemaValue,
 ) -> Result<(Vec<PermissionTarget>, OperatorBypass), WorkerExecutorError> {
-    let mut targets = Vec::new();
-    let mut bypass = OperatorBypass::Allowed;
-    for entry in secret_entries_for_value(value)? {
-        let (target, requirement) = resolver::permission_target(
-            environments,
-            holder_environment_id,
-            &entry,
-            SecretVerb::Hold,
-        )
-        .await?
-        .map_err(|_| {
-            WorkerExecutorError::permission_denied("secret hold permission unavailable")
-        })?;
-        targets.push(target);
-        if requirement == OperatorBypass::CardRequired {
-            bypass = requirement;
-        }
-    }
-    Ok((targets, bypass))
+    resolver::permission_targets(
+        environments,
+        holder_environment_id,
+        &secret_entries_for_value(value)?,
+    )
+    .await
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {

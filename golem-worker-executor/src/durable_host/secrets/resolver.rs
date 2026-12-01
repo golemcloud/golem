@@ -27,12 +27,14 @@ use golem_common::model::agent_secret::{
     AgentSecretRevisionSelector, CanonicalAgentSecretPath, SecretDestinationScheme,
 };
 use golem_common::model::card::network_target::NormalizedHttpTarget;
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::card::{PermissionTarget, SecretVerb};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::payload::types::{SecretEgressError, SecretRevealError};
 use golem_common::schema::schema_value::SecretValuePayload;
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_service_base::model::auth::AuthorizationError;
+use std::collections::HashMap;
 use wasmtime::component::{Accessor, HasSelf};
 
 pub(super) const STAND_IN_PREFIX: &str = "golem_secret_";
@@ -194,6 +196,7 @@ async fn resolve_operation<L>(
         identity,
         config_key,
         SecretVerb::Hold,
+        &mut HashMap::new(),
     )
     .await?
     {
@@ -276,8 +279,39 @@ pub(crate) async fn permission_target(
         &entry.identity(),
         entry.config_key.as_deref(),
         verb,
+        &mut HashMap::new(),
     )
     .await
+}
+
+/// Ownership is fresh for each admission, shared only by handles in that admission.
+pub(crate) async fn permission_targets(
+    environments: &dyn EnvironmentStateService,
+    holder_environment_id: EnvironmentId,
+    entries: &[SecretEntry],
+) -> Result<(Vec<PermissionTarget>, OperatorBypass), WorkerExecutorError> {
+    let mut owners = HashMap::new();
+    let mut targets = Vec::with_capacity(entries.len());
+    let mut bypass = OperatorBypass::Allowed;
+    for entry in entries {
+        let (target, requirement) = permission_target_for_identity(
+            environments,
+            holder_environment_id,
+            &entry.identity(),
+            entry.config_key.as_deref(),
+            SecretVerb::Hold,
+            &mut owners,
+        )
+        .await?
+        .map_err(|_| {
+            WorkerExecutorError::permission_denied("secret hold permission unavailable")
+        })?;
+        targets.push(target);
+        if requirement == OperatorBypass::CardRequired {
+            bypass = requirement;
+        }
+    }
+    Ok((targets, bypass))
 }
 
 async fn permission_target_for_identity(
@@ -286,6 +320,7 @@ async fn permission_target_for_identity(
     identity: &SecretStandInIdentity,
     config_key: Option<&[String]>,
     verb: SecretVerb,
+    owners: &mut HashMap<EnvironmentId, EnvironmentOwnerPattern>,
 ) -> Result<Result<(PermissionTarget, OperatorBypass), SecretRevealError>, WorkerExecutorError> {
     // Principal-secret is not registered yet. Refuse it before an operator or a broad
     // environment-secret grant can bypass this owner-specific class selection.
@@ -301,13 +336,20 @@ async fn permission_target_for_identity(
         Ok(resource) => resource,
         Err(error) => return Ok(Err(error)),
     };
-    let Some(owner) = environments
-        .get_environment_owner(identity.environment_id)
-        .await?
-    else {
-        return Ok(Err(SecretRevealError::Unavailable(
-            "secret environment is unavailable".into(),
-        )));
+    let owner = match owners.get(&identity.environment_id) {
+        Some(owner) => owner.clone(),
+        None => {
+            let Some(owner) = environments
+                .get_environment_owner(identity.environment_id)
+                .await?
+            else {
+                return Ok(Err(SecretRevealError::Unavailable(
+                    "secret environment is unavailable".into(),
+                )));
+            };
+            owners.insert(identity.environment_id, owner.clone());
+            owner
+        }
     };
     let bypass = if identity.environment_id == holder_environment_id {
         OperatorBypass::Allowed
@@ -568,6 +610,72 @@ mod tests {
             ..Default::default()
         };
         (environments, entry)
+    }
+
+    #[test]
+    async fn hold_admission_shares_current_ownership_only_within_one_value() {
+        let (environments, entry) = egress_fixture();
+        let mut other = entry.clone();
+        other.secret_id = AgentSecretId::new();
+        other.config_key = Some(vec!["other".into()]);
+        let mut foreign = other.clone();
+        foreign.environment_id = EnvironmentId::new();
+        foreign.config_key = Some(vec!["foreign".into()]);
+        let value = SchemaValue::List {
+            elements: [&entry, &entry, &other, &foreign]
+                .into_iter()
+                .map(|entry| SchemaValue::Secret(entry.to_snapshot()))
+                .collect(),
+        };
+        let admit = || {
+            super::super::secret_hold_targets_for_value(&environments, entry.environment_id, &value)
+        };
+        let (targets, bypass) = admit().await.unwrap();
+        assert_eq!(targets.len(), 4);
+        assert_eq!(targets[0], targets[1]);
+        assert_ne!(targets[0], targets[2]);
+        assert_ne!(targets[2], targets[3]);
+        assert_eq!(bypass, OperatorBypass::CardRequired);
+        assert_eq!(
+            *environments.lookups.lock().unwrap(),
+            vec![entry.environment_id, foreign.environment_id]
+        );
+        *environments.owner.lock().unwrap() = Some(EnvironmentOwnerPattern::Environment {
+            account: "owner@example.com".into(),
+            application: "app".try_into().unwrap(),
+            environment: "renamed".try_into().unwrap(),
+        });
+        let (renamed, _) = admit().await.unwrap();
+        assert_ne!(renamed[0], targets[0]);
+        assert_eq!(environments.lookups.lock().unwrap().len(), 4);
+
+        environments.owner_error.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            admit().await,
+            Err(WorkerExecutorError::Runtime { .. })
+        ));
+        environments.owner_error.store(false, Ordering::Relaxed);
+        *environments.owner.lock().unwrap() = None;
+        assert!(matches!(
+            admit().await,
+            Err(WorkerExecutorError::PermissionDenied { .. })
+        ));
+        let mut principal = entry.clone();
+        principal.owner = AgentSecretOwner::Tool {
+            tool_name: "audit".try_into().unwrap(),
+        };
+        let before = environments.lookups.lock().unwrap().len();
+        assert!(
+            super::super::secret_hold_targets_for_value(
+                &environments,
+                entry.environment_id,
+                &SchemaValue::Secret(principal.to_snapshot()),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(environments.lookups.lock().unwrap().len(), before);
+        assert!(environments.revision_requests.lock().unwrap().is_empty());
     }
 
     fn surface(grants: &[&str]) -> golem_common::model::card::EffectiveSurface {

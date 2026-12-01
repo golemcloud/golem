@@ -328,10 +328,12 @@ pub struct SecretValuePayload {
 pub enum SecretOwner {
     Environment,
     Agent {
+        #[serde(rename = "agentId")]
         agent_id: uuid::Uuid,
         fingerprint: uuid::Uuid,
     },
     Tool {
+        #[serde(rename = "toolName")]
         tool_name: String,
     },
 }

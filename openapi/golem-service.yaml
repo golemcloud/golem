@@ -23750,7 +23750,7 @@ components:
             type: string
             enum:
             - agent
-          agent_id:
+          agentId:
             type: string
             format: uuid
           fingerprint:
@@ -23758,7 +23758,7 @@ components:
             format: uuid
         required:
         - kind
-        - agent_id
+        - agentId
         - fingerprint
       - type: object
         properties:
@@ -23766,11 +23766,11 @@ components:
             type: string
             enum:
             - tool
-          tool_name:
+          toolName:
             type: string
         required:
         - kind
-        - tool_name
+        - toolName
     SecretSpec:
       type: object
       properties:

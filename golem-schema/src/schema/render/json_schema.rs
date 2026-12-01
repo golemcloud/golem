@@ -1350,19 +1350,19 @@ fn secret_schema(_spec: &SecretSpec) -> Map<String, Value> {
                 "type": "object",
                 "properties": {
                     "kind": { "const": "agent" },
-                    "agent_id": { "type": "string", "format": "uuid" },
+                    "agentId": { "type": "string", "format": "uuid" },
                     "fingerprint": { "type": "string", "format": "uuid" }
                 },
-                "required": ["kind", "agent_id", "fingerprint"],
+                "required": ["kind", "agentId", "fingerprint"],
                 "additionalProperties": false
             },
             {
                 "type": "object",
                 "properties": {
                     "kind": { "const": "tool" },
-                    "tool_name": { "type": "string" }
+                    "toolName": { "type": "string" }
                 },
-                "required": ["kind", "tool_name"],
+                "required": ["kind", "toolName"],
                 "additionalProperties": false
             }
         ]

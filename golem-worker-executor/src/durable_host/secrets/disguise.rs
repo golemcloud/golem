@@ -22,7 +22,9 @@ use crate::preview2::golem::secrets::disguise::{Host, HostWithStore};
 use crate::preview2::golem::secrets::types::{EgressAuthError, SecretError};
 use crate::services::HasWorker;
 use crate::workerctx::WorkerCtx;
-use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+use golem_common::base_model::oplog::secret::{
+    SecretStandInIdentity, SecretStandInMapping, SecretStandInRef,
+};
 use golem_common::model::AgentId;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::host_functions::GolemSecretsDisguise;
@@ -72,6 +74,19 @@ impl StandIns {
         }
         self.committed
             .get(&(holder_environment_id, holder, stand_in.to_owned()))
+    }
+
+    fn recorded_token(&self, reference: &SecretStandInRef) -> Result<String, WorkerExecutorError> {
+        self.identities
+            .get(&(
+                reference.holder_environment_id,
+                reference.holder,
+                reference.identity.clone(),
+            ))
+            .cloned()
+            .ok_or_else(|| {
+                WorkerExecutorError::runtime("completed disguise has no committed mapping")
+            })
     }
 
     fn publish(&mut self, mapping: SecretStandInMapping) {
@@ -251,14 +266,22 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWork
                         }
                     }
                 };
-                Ok::<_, anyhow::Error>(HostResponseSecretDisguised { result })
+                Ok::<_, anyhow::Error>(HostResponseSecretDisguised {
+                    result: result.map(|mapping| SecretStandInRef::from(&mapping)),
+                })
             },
         )
         .await?;
-        Ok(response
-            .result
-            .map(|mapping| mapping.stand_in)
-            .map_err(|error| SecretError::EgressAuth(error.into())))
+        match response.result {
+            Ok(reference) => Ok(Ok(accessor.with(|mut access| {
+                access
+                    .get()
+                    .state
+                    .secret_stand_ins
+                    .recorded_token(&reference)
+            })?)),
+            Err(error) => Ok(Err(SecretError::EgressAuth(error.into()))),
+        }
     }
 }
 
@@ -354,7 +377,16 @@ mod tests {
             .unwrap()
             .unwrap();
         let (mapping, _) = creator.creator.take().unwrap();
+        let reference = SecretStandInRef::from(&mapping);
+        assert!(table.recorded_token(&reference).is_err());
         let mut restored = StandIns::from_committed(vec![mapping.clone()]);
+        assert_eq!(
+            restored.recorded_token(&reference).unwrap(),
+            mapping.stand_in
+        );
+        let mut foreign_reference = reference.clone();
+        foreign_reference.holder = fork;
+        assert!(restored.recorded_token(&foreign_reference).is_err());
         assert_eq!(
             restored.lookup(env, source, &mapping.stand_in),
             Some(&mapping)

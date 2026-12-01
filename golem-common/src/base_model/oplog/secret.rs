@@ -39,6 +39,27 @@ pub struct SecretStandInMapping {
     pub stand_in: String,
 }
 
+/// A completed disguise refers to a mapping committed before its result.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, IntoSchema, FromSchema)]
+#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
+pub struct SecretStandInRef {
+    pub holder_environment_id: EnvironmentId,
+    pub holder: AgentId,
+    pub identity: SecretStandInIdentity,
+    pub path: Vec<String>,
+}
+
+impl From<&SecretStandInMapping> for SecretStandInRef {
+    fn from(mapping: &SecretStandInMapping) -> Self {
+        Self {
+            holder_environment_id: mapping.holder_environment_id,
+            holder: mapping.holder,
+            identity: mapping.identity.clone(),
+            path: mapping.path.clone(),
+        }
+    }
+}
+
 impl SecretStandInMapping {
     pub fn redact_stand_in(&mut self) {
         self.stand_in = format!("‹secret {}›", self.path.join("."));

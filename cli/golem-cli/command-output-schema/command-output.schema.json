@@ -11762,20 +11762,20 @@
         },
         {
           "type": "object",
-          "required": ["kind", "agent_id", "fingerprint"],
+          "required": ["kind", "agentId", "fingerprint"],
           "properties": {
             "kind": { "const": "agent" },
-            "agent_id": { "type": "string", "format": "uuid" },
+            "agentId": { "type": "string", "format": "uuid" },
             "fingerprint": { "type": "string", "format": "uuid" }
           },
           "additionalProperties": false
         },
         {
           "type": "object",
-          "required": ["kind", "tool_name"],
+          "required": ["kind", "toolName"],
           "properties": {
             "kind": { "const": "tool" },
-            "tool_name": { "type": "string" }
+            "toolName": { "type": "string" }
           },
           "additionalProperties": false
         }

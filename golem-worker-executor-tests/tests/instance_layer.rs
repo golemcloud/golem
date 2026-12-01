@@ -43,7 +43,10 @@ use golem_common::model::entity::{
 };
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::host_functions::HostFunctionName;
-use golem_common::model::oplog::payload::types::SerializablePermissionCardLiveness;
+use golem_common::model::oplog::payload::types::{
+    RecordedToolResult, SerializableEntityBodyExecution, SerializablePermissionCardLiveness,
+    SerializableToolOperationTerminal, SerializableToolStructuredResult,
+};
 use golem_common::model::oplog::payload::{
     HostRequest, HostRequestEntityInvocation, HostRequestNoInput,
     HostRequestPermissionCardLiveness, HostResponse, HostResponseEntityInvocation,
@@ -61,7 +64,7 @@ use golem_common::model::tool::{
 use golem_common::model::{AgentInvocation, AgentInvocationResult, InvocationId, OwnedAgentId};
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::schema_value::SchemaValue;
-use golem_common::schema::{SchemaGraph, SecretValuePayload};
+use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph, SecretValuePayload};
 use golem_common::{agent_key, data_value, widen_infallible};
 use golem_schema::schema::wit::{SecretResolver, decode_value, decode_value_with, encode_graph};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -1830,6 +1833,13 @@ async fn finish_entity_boundary(
     active: &ActiveAgent<TestWorkerCtx>,
     start_index: OplogIndex,
 ) -> Result<(), WorkerExecutorError> {
+    let terminal = SerializableToolOperationTerminal {
+        body_execution: SerializableEntityBodyExecution::Executed,
+        result: RecordedToolResult::Inline(Ok(SerializableToolStructuredResult { result: None })),
+        admission_refusal: None,
+    }
+    .into_typed_schema_value()
+    .unwrap();
     active
         .execution()
         .oplog()
@@ -1838,10 +1848,7 @@ async fn finish_entity_boundary(
             start_index,
             response: Some(OplogPayload::Inline(Box::new(
                 HostResponse::EntityInvocation(HostResponseEntityInvocation {
-                    result: Ok(golem_common::schema::TypedSchemaValue::new(
-                        SchemaGraph::anonymous(SchemaType::tuple(vec![])),
-                        SchemaValue::Tuple { elements: vec![] },
-                    )),
+                    result: Ok(terminal),
                 }),
             ))),
             forced_commit: false,

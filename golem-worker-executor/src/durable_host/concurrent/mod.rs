@@ -80,7 +80,7 @@ pub(super) use super::call_coordinator::{
 };
 pub(crate) use super::call_coordinator::{
     authorize_live_permissions_at_serialized_access,
-    authorize_live_permissions_at_serialized_access_with, try_agent_auth_ctx_at_serialized_access,
+    authorize_live_permissions_at_serialized_access_with,
 };
 pub(in crate::durable_host) use access::prepare_access_terminal_effect;
 use access::*;

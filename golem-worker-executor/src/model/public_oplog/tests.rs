@@ -2685,6 +2685,7 @@ fn mcp_discovery_metadata_roundtrips_public_oplog_without_recursive_type_values(
 async fn secret_disguise_public_result_redacts_the_stand_in() {
     use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
     use golem_common::model::oplog::payload::HostResponseSecretDisguised;
+    use golem_common::model::oplog::payload::types::PublicSecretDisguised;
     use golem_common::schema::FromSchema;
     use golem_common::schema::schema_value::SecretOwner;
 
@@ -2701,7 +2702,7 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
         stand_in: stand_in.clone(),
     };
     let response = HostResponseSecretDisguised {
-        result: Ok(mapping.clone()),
+        result: Ok((&mapping).into()),
     };
     let public = PublicOplogEntry::End(EndParams {
         timestamp: Timestamp::now_utc(),
@@ -2719,8 +2720,8 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
     let PublicOplogEntry::End(end) = public else {
         unreachable!()
     };
-    let projected = HostResponseSecretDisguised::from_value(end.response.unwrap().value()).unwrap();
-    assert_eq!(projected.result.unwrap().stand_in, "‹secret service.token›");
+    let projected = PublicSecretDisguised::from_value(end.response.unwrap().value()).unwrap();
+    assert_eq!(projected.result.unwrap(), "‹secret service.token›");
 
     let raw = OplogEntry::SecretStandInCreated {
         timestamp: Timestamp::now_utc().rounded(),
@@ -2752,6 +2753,7 @@ async fn secret_disguise_public_result_redacts_the_stand_in() {
         None,
         ComponentRevision::INITIAL,
         ClaimVisibility::Hidden,
+        None,
     )
     .await
     .unwrap();

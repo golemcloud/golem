@@ -114,9 +114,9 @@ pub fn from_json(value: &Value) -> Result<SecretValuePayload, ParseError> {
         let allowed = match owner {
             SecretOwner::Environment => key == "kind",
             SecretOwner::Agent { .. } => {
-                matches!(key.as_str(), "kind" | "agent_id" | "fingerprint")
+                matches!(key.as_str(), "kind" | "agentId" | "fingerprint")
             }
-            SecretOwner::Tool { .. } => matches!(key.as_str(), "kind" | "tool_name"),
+            SecretOwner::Tool { .. } => matches!(key.as_str(), "kind" | "toolName"),
         };
         if !allowed {
             return Err(ParseError::ExtraField(format!("owner.{key}")));
@@ -318,13 +318,32 @@ mod tests {
             "environmentId": "00000000-0000-0000-0000-000000000002",
             "owner": {
                 "kind": "agent",
-                "agent_id": "00000000-0000-0000-0000-000000000003",
+                "agentId": "00000000-0000-0000-0000-000000000003",
                 "fingerprint": "00000000-0000-0000-0000-000000000004"
             },
             "resolvedAt": "1970-01-01T00:00:00Z"
         });
         assert_eq!(to_json(&payload).unwrap(), expected);
         assert_eq!(from_json(&expected).unwrap(), payload);
+        assert_eq!(
+            serde_json::to_value(&payload.owner).unwrap(),
+            expected["owner"]
+        );
+
+        let tool = SecretValuePayload {
+            owner: SecretOwner::Tool {
+                tool_name: "audit".into(),
+            },
+            ..payload.clone()
+        };
+        let mut expected_tool = expected.clone();
+        expected_tool["owner"] = serde_json::json!({"kind": "tool", "toolName": "audit"});
+        assert_eq!(to_json(&tool).unwrap(), expected_tool);
+        assert_eq!(from_json(&expected_tool).unwrap(), tool);
+        assert_eq!(
+            serde_json::to_value(&tool.owner).unwrap(),
+            expected_tool["owner"]
+        );
 
         let mut object_environment = expected.clone();
         object_environment["environmentId"] = serde_json::json!({
@@ -338,10 +357,14 @@ mod tests {
             })
         );
         for owner in [
-            serde_json::json!({"kind": "environment", "tool_name": "unexpected"}),
-            serde_json::json!({"kind": "agent", "agent_id": uuid::Uuid::nil(), "fingerprint": uuid::Uuid::nil(), "extra": true}),
-            serde_json::json!({"kind": "tool", "tool_name": "audit", "agent_id": uuid::Uuid::nil()}),
-            serde_json::json!({"kind": "agent", "agent_id": uuid::Uuid::nil()}),
+            serde_json::json!({"kind": "environment", "toolName": "unexpected"}),
+            serde_json::json!({"kind": "agent", "agentId": uuid::Uuid::nil(), "fingerprint": uuid::Uuid::nil(), "extra": true}),
+            serde_json::json!({"kind": "tool", "toolName": "audit", "agentId": uuid::Uuid::nil()}),
+            serde_json::json!({"kind": "agent", "agentId": uuid::Uuid::nil()}),
+            serde_json::json!({"kind": "agent", "agent_id": uuid::Uuid::nil(), "fingerprint": uuid::Uuid::nil()}),
+            serde_json::json!({"kind": "tool", "tool_name": "audit"}),
+            serde_json::json!({"kind": "agent", "agentId": uuid::Uuid::nil(), "agent_id": uuid::Uuid::nil(), "fingerprint": uuid::Uuid::nil()}),
+            serde_json::json!({"kind": "tool", "toolName": "audit", "tool_name": "audit"}),
         ] {
             let mut invalid = expected.clone();
             invalid["owner"] = owner;

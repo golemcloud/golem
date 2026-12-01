@@ -1999,7 +1999,6 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
                 function_name: HostFunctionName::GolemSecretsDisguise,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: None,
                 durable_function_type: DurableFunctionType::ReadRemote,
                 span_started: None,
@@ -2007,7 +2006,7 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
             })
             .await
             .unwrap();
-        // Forward the Start separately so the response's batch must resolve its retained metadata.
+        // The token-free terminal needs no Start lookup outside its batch.
         oplog.commit(CommitLevel::Always).await.unwrap();
         let hint = oplog
             .add(OplogEntry::secret_stand_in_created(Box::new(
@@ -2016,7 +2015,7 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
             .await
             .unwrap();
         let response: HostResponse = HostResponseSecretDisguised {
-            result: Ok(mapping.clone()),
+            result: Ok((&mapping).into()),
         }
         .into();
         let payload = match storage {
@@ -2077,7 +2076,7 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
         else {
             panic!("the response keeps its typed shape");
         };
-        assert_eq!(projected.result.unwrap().stand_in, "‹secret service.token›");
+        assert_eq!(projected.result.unwrap(), (&mapping).into());
         for send in sends {
             let bytes = golem_common::serialization::serialize(&send.entries).unwrap();
             assert!(
@@ -2113,7 +2112,7 @@ async fn processors_redact_secret_stand_ins_without_changing_recovery_records() 
         else {
             unreachable!()
         };
-        assert_eq!(retained.result.unwrap(), mapping);
+        assert_eq!(retained.result.unwrap(), (&mapping).into());
     }
 }
 

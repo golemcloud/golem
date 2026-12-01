@@ -1795,13 +1795,13 @@ fn agent_oplog_structured_output_exposes_secret_metadata_without_stdout_bytes() 
                 agent_id,
                 fingerprint,
             },
-            json!({ "kind": "agent", "agent_id": agent_id, "fingerprint": fingerprint }),
+            json!({ "kind": "agent", "agentId": agent_id, "fingerprint": fingerprint }),
         ),
         (
             SecretOwner::Tool {
                 tool_name: "audit".into(),
             },
-            json!({ "kind": "tool", "tool_name": "audit" }),
+            json!({ "kind": "tool", "toolName": "audit" }),
         ),
     ] {
         let request = golem_common::schema::TypedSchemaValue::new(

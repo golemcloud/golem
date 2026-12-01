@@ -18,8 +18,8 @@ use crate::services::oplog::{
 };
 use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::oplog::payload::types::{
-    PublicRpcResponse, PublicToolOperationTerminal, RecordedRpcResult, RecordedToolResult,
-    RemoteResultReference, SerializableCustomToolError, SerializableToolError,
+    PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
+    RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
     SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
     SerializableToolStructuredResult,
 };
@@ -46,14 +46,13 @@ pub(super) fn host_response_to_public_value(
             .into_typed_schema_value()
             .map_err(|error| error.to_string())
         }
-        HostResponse::SecretDisguised(mut response) => {
-            if let Ok(mapping) = &mut response.result {
-                mapping.redact_stand_in();
-            }
-            HostResponse::SecretDisguised(response)
-                .into_typed_schema_value()
-                .map_err(|error| error.to_string())
+        HostResponse::SecretDisguised(response) => PublicSecretDisguised {
+            result: response
+                .result
+                .map(|reference| format!("‹secret {}›", reference.path.join("."))),
         }
+        .into_typed_schema_value()
+        .map_err(|error| error.to_string()),
         response => response
             .into_typed_schema_value()
             .map_err(|error| error.to_string()),

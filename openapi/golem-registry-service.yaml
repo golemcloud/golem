@@ -21137,14 +21137,14 @@ components:
       - type: object
         required:
         - kind
-        - agent_id
+        - agentId
         - fingerprint
         properties:
           kind:
             type: string
             enum:
             - agent
-          agent_id:
+          agentId:
             type: string
             format: uuid
           fingerprint:
@@ -21153,13 +21153,13 @@ components:
       - type: object
         required:
         - kind
-        - tool_name
+        - toolName
         properties:
           kind:
             type: string
             enum:
             - tool
-          tool_name:
+          toolName:
             type: string
     SecretSpec:
       type: object

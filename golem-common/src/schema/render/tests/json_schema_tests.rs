@@ -316,8 +316,8 @@ fn secret_emits_canonical_object_shape() {
     let id = "00000000-0000-0000-0000-000000000001";
     for owner in [
         json!({ "kind": "environment" }),
-        json!({ "kind": "agent", "agent_id": id, "fingerprint": id }),
-        json!({ "kind": "tool", "tool_name": "weather" }),
+        json!({ "kind": "agent", "agentId": id, "fingerprint": id }),
+        json!({ "kind": "tool", "toolName": "weather" }),
     ] {
         let canonical = json!({
             "secretId": id,
@@ -336,8 +336,10 @@ fn secret_emits_canonical_object_shape() {
         obsolete["version"] = json!(7);
         assert!(!validator.is_valid(&obsolete));
         for invalid_owner in [
-            json!({ "kind": "environment", "tool_name": "weather" }),
-            json!({ "kind": "agent", "agent_id": id }),
+            json!({ "kind": "environment", "toolName": "weather" }),
+            json!({ "kind": "agent", "agentId": id }),
+            json!({ "kind": "agent", "agent_id": id, "fingerprint": id }),
+            json!({ "kind": "tool", "tool_name": "weather" }),
             json!({ "kind": "tool" }),
             json!({ "kind": "unknown" }),
         ] {
