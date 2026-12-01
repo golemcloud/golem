@@ -258,10 +258,10 @@ fn count(operation: &Operation, decision: &Decision, surface: Surface) {
             }
         }
         Decision::Deny(denial) => {
+            // A denial whose shape does not show the failing part counts as `unknown`.
             let parts = operation.parts();
             let class = failed_part(operation, denial)
                 .and_then(|index| parts.get(index))
-                .or(parts.first())
                 .map(|part| part.class().name())
                 .unwrap_or("unknown");
             metrics::record_decision(class, AuditOutcome::from(denial).label());

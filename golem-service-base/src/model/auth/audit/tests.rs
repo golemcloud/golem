@@ -410,6 +410,33 @@ async fn a_denial_counts_by_the_class_of_its_failing_part_and_its_surface() {
 }
 
 #[test]
+async fn a_denial_that_names_no_failing_part_counts_as_unknown() {
+    // A sign-in denial of a hosted exec does not show which of its two parts failed.
+    let authorizer = audited(
+        Decision::Deny(Denial::SignInRequired { scheme: None }),
+        Arc::new(RecordingSink::default()),
+    );
+    let operation = hosted_exec();
+    let first_class = operation.parts()[0].class().name();
+    let request = AuthorizationRequest::new(account_caller(), operation);
+    let context = AuditContext::new(Surface::HttpRoute);
+    let unknown = [("class", "unknown"), ("surface", "http-route")];
+    let first = [("class", first_class), ("surface", "http-route")];
+    let decided_unknown = [("class", "unknown"), ("outcome", "sign-in-required")];
+    let unknown_before = counter("golem_authorization_denials_total", &unknown);
+    let first_before = counter("golem_authorization_denials_total", &first);
+    let decided_before = counter("golem_authorization_decisions_total", &decided_unknown);
+
+    authorizer.decide(&request, &context).await.unwrap();
+
+    assert!(counter("golem_authorization_denials_total", &unknown) == unknown_before + 1.0);
+    assert!(counter("golem_authorization_denials_total", &first) == first_before);
+    assert!(
+        counter("golem_authorization_decisions_total", &decided_unknown) == decided_before + 1.0
+    );
+}
+
+#[test]
 fn the_failing_part_of_a_hosted_exec_follows_the_shape_of_its_denial() {
     let operation = hosted_exec();
 
