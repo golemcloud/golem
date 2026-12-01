@@ -102,6 +102,7 @@ export interface AgentMetadataSpec {
   readonly description?: string;
   readonly promptHint?: string;
   readonly mode?: 'durable' | 'ephemeral';
+  readonly serial?: boolean;
   readonly dependencies?: readonly string[];
   readonly snapshotting?: SnapshottingSpec;
   readonly config?: ConfigSpec;
@@ -339,6 +340,11 @@ interface AgentSpecBase<
   /** Snapshotting policy; defaults to `'disabled'`. Surfaced as `agent-type.snapshotting`. */
   snapshotting?: SnapshottingSpec<StateSchema>;
   /**
+   * Whether the agent starts an invocation only while it is idle. Every agent is serial; the
+   * flag defaults to `true`. Surfaced as `agent-type.serial`.
+   */
+  serial?: true;
+  /**
    * Named config fields, one Standard Schema value each. Mark a field with
    * `s.secret(inner)` to declare it to the host as `secret<inner>`; any other
    * field is a plain local field. Surfaced as `agent-type.config` and typed on
@@ -461,6 +467,7 @@ export function defineAgent<
       description: spec.description,
       promptHint: spec.promptHint,
       mode: spec.mode,
+      serial: spec.serial,
       dependencies: (spec.dependencies ?? []).map((d) => d.name),
       snapshotting: spec.snapshotting,
       config: spec.config,

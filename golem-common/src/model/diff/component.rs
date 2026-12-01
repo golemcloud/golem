@@ -381,6 +381,7 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: crate::model::agent::AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: crate::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
             config: Vec::new(),

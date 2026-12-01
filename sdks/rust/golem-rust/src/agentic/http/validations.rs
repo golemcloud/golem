@@ -905,6 +905,7 @@ mod tests {
             methods: vec![],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: Some(mount),
             snapshotting: Snapshotting::Disabled,
             config: vec![],

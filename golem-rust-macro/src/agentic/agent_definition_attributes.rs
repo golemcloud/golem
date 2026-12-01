@@ -27,6 +27,7 @@ pub struct AgentDefinitionAttributes {
     pub http_mount: Option<TokenStream>,
     pub snapshotting: TokenStream,
     pub snapshotting_enabled: bool,
+    pub serial: bool,
     pub a2a: Option<ParsedA2a>,
 }
 
@@ -53,6 +54,7 @@ pub fn parse_agent_definition_attributes(
         golem_rust::golem_agentic::golem::agent::common::Snapshotting::Disabled
     };
     let mut snapshotting_enabled = false;
+    let mut serial = true;
     let mut a2a = None;
     let mut http = ParsedHttpMount {
         mount: None,
@@ -78,6 +80,7 @@ pub fn parse_agent_definition_attributes(
             http_mount: None,
             snapshotting,
             snapshotting_enabled,
+            serial,
             a2a,
         });
     }
@@ -97,6 +100,7 @@ pub fn parse_agent_definition_attributes(
             {
                 Some("mode".into())
             }
+            Expr::Path(path) if path.path.is_ident("serial") => Some("serial".into()),
             Expr::Call(call) if matches!(&*call.func, Expr::Path(path) if path.path.is_ident("agent_id")) => {
                 Some("agent_id".into())
             }
@@ -127,6 +131,8 @@ pub fn parse_agent_definition_attributes(
                 mode =
                     quote! { golem_rust::golem_agentic::golem::agent::common::AgentMode::Durable };
                 agent_is_durable = true;
+                continue;
+            } else if p.path.is_ident("serial") {
                 continue;
             }
         }
@@ -178,6 +184,21 @@ pub fn parse_agent_definition_attributes(
                         "mode must be a string literal",
                     ));
                 }
+            }
+
+            if left.path.is_ident("serial") {
+                if let Expr::Lit(ExprLit {
+                    lit: Lit::Bool(lit),
+                    ..
+                }) = &*assign.right
+                {
+                    serial = lit.value;
+                    continue;
+                }
+                return Err(Error::new_spanned(
+                    &assign.right,
+                    "serial must be a boolean literal",
+                ));
             }
 
             if left.path.is_ident("snapshotting") {
@@ -346,6 +367,7 @@ pub fn parse_agent_definition_attributes(
         http_mount: http_tokens,
         snapshotting,
         snapshotting_enabled,
+        serial,
         a2a,
     })
 }
@@ -1125,6 +1147,42 @@ mod tests {
         let compiled = compile_exposure_mount(&mount, true).unwrap().to_string();
         assert!(compiled.contains("\"files\""));
         assert!(!compiled.contains("%66"));
+    }
+
+    #[test]
+    fn agents_are_serial_unless_they_opt_out() {
+        for attrs in [
+            quote! {},
+            quote! { durable },
+            quote! { serial },
+            quote! { serial = true },
+            quote! { ephemeral, serial },
+        ] {
+            let parsed =
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .unwrap_or_else(|error| panic!("{attrs}: {error}"));
+            assert!(parsed.serial, "{attrs}");
+        }
+        for attrs in [
+            quote! { serial = false },
+            quote! { ephemeral, serial = false },
+        ] {
+            let parsed =
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .unwrap_or_else(|error| panic!("{attrs}: {error}"));
+            assert!(!parsed.serial, "{attrs}");
+        }
+        for attrs in [
+            quote! { serial = "true" },
+            quote! { serial = false, serial = true },
+            quote! { serial, serial = true },
+        ] {
+            assert!(
+                parse_agent_definition_attributes(attrs.clone(), AgentDefinitionKind::Regular)
+                    .is_err(),
+                "{attrs}"
+            );
+        }
     }
 
     #[test]

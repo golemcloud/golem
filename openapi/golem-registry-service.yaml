@@ -12964,6 +12964,7 @@ components:
       - methods
       - dependencies
       - mode
+      - serial
       - snapshotting
       properties:
         type_name:
@@ -12988,6 +12989,8 @@ components:
             $ref: '#/components/schemas/AgentDependencySchema'
         mode:
           $ref: '#/components/schemas/AgentMode'
+        serial:
+          type: boolean
         http_mount:
           nullable: true
           allOf:

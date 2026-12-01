@@ -70,6 +70,15 @@ pub struct Limits {
     /// Maximum time to drain active tail work after a guest export returns.
     #[serde(with = "humantime_serde")]
     pub tail_work_settle_timeout: Duration,
+    /// Maximum number of invocations of one agent that run at the same time. An invocation runs
+    /// from its start until it returns its result; further invocations wait as pending, in
+    /// arrival order. A serial agent runs one at a time whatever the bound.
+    pub max_running_invocations_per_agent: NonZeroUsize,
+    /// Maximum time a `golem:file-lock` acquire waits for another Store of the agent to release
+    /// the lock. The acquire then fails with `timeout`, which an embedded database reports as
+    /// busy.
+    #[serde(with = "humantime_serde")]
+    pub file_lock_wait_timeout: Duration,
 }
 
 impl SafeDisplay for Limits {
@@ -165,6 +174,16 @@ impl SafeDisplay for Limits {
             &mut result,
             "tail work settle timeout: {:?}",
             self.tail_work_settle_timeout
+        );
+        let _ = writeln!(
+            &mut result,
+            "max running invocations per agent: {}",
+            self.max_running_invocations_per_agent
+        );
+        let _ = writeln!(
+            &mut result,
+            "file lock wait timeout: {:?}",
+            self.file_lock_wait_timeout
         );
 
         result
@@ -597,6 +616,8 @@ impl Default for Limits {
             max_tool_attachment_bytes: 16 * 1024 * 1024,
             max_invocation_duration: None,
             tail_work_settle_timeout: Duration::from_secs(30),
+            max_running_invocations_per_agent: NonZeroUsize::new(32).unwrap(),
+            file_lock_wait_timeout: Duration::from_secs(5),
         }
     }
 }

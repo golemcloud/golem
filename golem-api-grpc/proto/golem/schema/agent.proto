@@ -77,7 +77,8 @@ message AgentTypeSchema {
   golem.component.Snapshotting snapshotting = 10;
   repeated AgentConfigDeclarationSchema config = 11;
   AgentTypeKind kind = 12;
-  optional A2aDetails a2a = 13;
+  bool serial = 13;
+  optional A2aDetails a2a = 14;
 }
 
 message A2aDetails {

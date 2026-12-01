@@ -254,6 +254,7 @@ where
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. }
             | OplogEntry::AgentInvocationStarted { .. }
             | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }

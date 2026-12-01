@@ -213,6 +213,32 @@ pub enum ExecutionStatus {
 }
 
 impl ExecutionStatus {
+    /// Marks the agent as running an invocation. A loading agent keeps its interrupt signal, a
+    /// suspended one gets a new signal, and a running or interrupting one stays as it is.
+    pub fn start_running(&mut self) {
+        match self {
+            Self::Running { .. } | Self::Interrupting { .. } => {}
+            Self::Suspended { agent_mode, .. } => {
+                *self = Self::Running {
+                    agent_mode: *agent_mode,
+                    timestamp: Timestamp::now_utc(),
+                    interrupt_signal: Arc::new(tokio::sync::broadcast::channel(128).0),
+                };
+            }
+            Self::Loading {
+                agent_mode,
+                interrupt_signal,
+                ..
+            } => {
+                *self = Self::Running {
+                    agent_mode: *agent_mode,
+                    timestamp: Timestamp::now_utc(),
+                    interrupt_signal: interrupt_signal.clone(),
+                };
+            }
+        }
+    }
+
     pub(crate) fn loading(agent_mode: AgentMode) -> Self {
         Self::Loading {
             agent_mode,

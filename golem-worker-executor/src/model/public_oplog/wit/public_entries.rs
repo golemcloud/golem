@@ -114,7 +114,6 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         function_name: function_name,
         invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         observational_owner: observational_owner.map(|i| i.into()),
-        driver: driver.map(|i| i.into()),
         request: request.map(encode_public_typed_schema_value).transpose()?,
         durable_function_type: durable_function_type.into(),
         span_started: span_started.map(public_span_started_to_wit),
@@ -347,16 +346,18 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         sending_up_to: sending_up_to.into(),
         last_batch_start: last_batch_start.into(),
     } }
-    SetRetryPolicy { override (PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams { timestamp, policy })) => Ok({
+    SetRetryPolicy { override (PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams { timestamp, invocation_id, policy })) => Ok({
                     let named: golem_common::model::retry_policy::NamedRetryPolicy = policy.into();
                     let wit_named: golem_common::schema::agent::bindings::golem::api::retry::NamedRetryPolicy = named.into();
                     Self::SetRetryPolicy(oplog::SetRetryPolicyParameters {
                         timestamp: timestamp.into(),
+                        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
                         policy: wit_named,
                     })
                 }) }
     RemoveRetryPolicy { record RemoveRetryPolicyParams => RemoveRetryPolicyParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         name: name,
     } }
     CardEventQueued { record CardEventQueuedParams => CardEventQueuedParameters {
@@ -445,6 +446,11 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     CompletionDelivered { record CompletionDeliveredParams => CompletionDeliveredParameters {
         timestamp: timestamp.into(),
         start_index: start_index.into(),
+    } }
+    FilesystemOrderingPoint { record FilesystemOrderingPointParams => FilesystemOrderingPointParameters {
+        timestamp: timestamp.into(),
+        anchor: anchor.into(),
+        point: point,
     } }
     SnapshotConfirmed { record SnapshotConfirmedParams => SnapshotConfirmedParameters {
         timestamp: timestamp.into(),

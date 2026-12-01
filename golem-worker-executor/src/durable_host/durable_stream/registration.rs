@@ -746,11 +746,7 @@ impl DurableStreamStore {
                     result,
                     ..
                 } => {
-                    let value = self
-                        .oplog
-                        .download_payload(result)
-                        .await
-                        .map_err(StreamStoreError::Oplog)?;
+                    let value = self.download_result_payload(oplog_index, result).await?;
                     index
                         .invocation_results
                         .insert(result_session_key.clone(), oplog_index);
@@ -856,11 +852,8 @@ impl DurableStreamStore {
             let OplogEntry::StreamSession { record, .. } = self.oplog.read(index).await? else {
                 return Err(StreamStoreError::RegistrationDivergence);
             };
-            let StreamSessionRecord::RemoteResult(record) = self
-                .oplog
-                .download_payload(record)
-                .await
-                .map_err(StreamStoreError::Oplog)?
+            let StreamSessionRecord::RemoteResult(record) =
+                self.download_result_payload(index, record).await?
             else {
                 return Err(StreamStoreError::RegistrationDivergence);
             };
@@ -891,11 +884,7 @@ impl DurableStreamStore {
         {
             return Err(StreamStoreError::RegistrationDivergence);
         }
-        let recorded = self
-            .oplog
-            .download_payload(result)
-            .await
-            .map_err(StreamStoreError::Oplog)?;
+        let recorded = self.download_result_payload(index, result).await?;
         if &recorded != expected {
             return Err(StreamStoreError::RegistrationDivergence);
         }
@@ -917,11 +906,7 @@ impl DurableStreamStore {
                 invocation_id: recorded,
                 result,
                 ..
-            } if recorded == invocation_id => self
-                .oplog
-                .download_payload(result)
-                .await
-                .map_err(StreamStoreError::Oplog),
+            } if recorded == invocation_id => self.download_result_payload(index, result).await,
             _ => Err(StreamStoreError::RegistrationDivergence),
         }
     }
@@ -940,11 +925,7 @@ impl DurableStreamStore {
                 invocation_id: recorded,
                 result,
                 ..
-            } if recorded == invocation_id => self
-                .oplog
-                .download_payload(result)
-                .await
-                .map_err(StreamStoreError::Oplog),
+            } if recorded == invocation_id => self.download_result_payload(index, result).await,
             OplogEntry::AgentInvocationFinished {
                 invocation_id: recorded,
                 result,
@@ -959,22 +940,19 @@ impl DurableStreamStore {
                     )
                     .await
                     .map_err(|error| {
-                        match error.downcast::<crate::services::oplog::UnreadableOplog>() {
-                            Ok(error) => StreamStoreError::from(error),
-                            Err(error) => StreamStoreError::CorruptHistory(error.to_string()),
-                        }
+                        StreamStoreError::from(
+                            crate::services::oplog::unreadable_invocation_result(
+                                &self.producer,
+                                index,
+                                returned,
+                                error,
+                            ),
+                        )
                     })?;
-                    self.oplog
-                        .download_payload(payload)
-                        .await
-                        .map_err(StreamStoreError::Oplog)
+                    self.download_result_payload(returned, payload).await
                 }
                 FinishedResult::Payload(payload) => {
-                    let result = self
-                        .oplog
-                        .download_payload(payload)
-                        .await
-                        .map_err(StreamStoreError::Oplog)?;
+                    let result = self.download_result_payload(index, payload).await?;
                     let AgentInvocationResult::AgentMethod { output } = result else {
                         return Err(StreamStoreError::CorruptHistory(
                             "session result is not a method result".into(),
@@ -994,24 +972,45 @@ impl DurableStreamStore {
             },
             // A session whose prepared target is not an agent method, such as an external tool,
             // records its result as a session `RemoteResult` under its own `Local` key.
-            OplogEntry::StreamSession { record, .. } => match self
-                .oplog
-                .download_payload(record)
-                .await
-                .map_err(StreamStoreError::Oplog)?
-            {
-                StreamSessionRecord::RemoteResult(record)
-                    if record.session_key == StreamRegistrationInvocation::Local(invocation_id) =>
-                {
-                    Ok(ReturnedValue {
-                        value: record.result,
-                        stream_bindings: record.stream_mappings,
-                    })
+            OplogEntry::StreamSession { record, .. } => {
+                match self.download_result_payload(index, record).await? {
+                    StreamSessionRecord::RemoteResult(record)
+                        if record.session_key
+                            == StreamRegistrationInvocation::Local(invocation_id) =>
+                    {
+                        Ok(ReturnedValue {
+                            value: record.result,
+                            stream_bindings: record.stream_mappings,
+                        })
+                    }
+                    _ => Err(StreamStoreError::RegistrationDivergence),
                 }
-                _ => Err(StreamStoreError::RegistrationDivergence),
-            },
+            }
             _ => Err(StreamStoreError::RegistrationDivergence),
         }
+    }
+
+    /// Downloads the payload of the invocation result entry at `index`. A failed download keeps
+    /// whether a later read can pass.
+    pub(super) async fn download_result_payload<
+        T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
+    >(
+        &self,
+        index: OplogIndex,
+        payload: golem_common::model::oplog::OplogPayload<T>,
+    ) -> Result<T, StreamStoreError> {
+        self.oplog
+            .download_payload_classified(payload)
+            .await
+            .map_err(|error| {
+                crate::services::oplog::UnreadableOplog::of_payload(
+                    &self.producer,
+                    "invocation result",
+                    index,
+                    error,
+                )
+                .into()
+            })
     }
 
     /// Rejects registration reuse whose durable identity or schema differs.

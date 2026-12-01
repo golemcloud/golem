@@ -291,6 +291,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemNetworkDnsResolve => {
             pair::<host_functions::GolemNetworkDnsResolve>(Bare::Neither)
         }
+        HostFunctionName::GolemFileLockAcquire => {
+            pair::<host_functions::GolemFileLockAcquire>(Bare::Neither)
+        }
         HostFunctionName::GolemAgentGetAllAgentTypes => {
             pair::<host_functions::GolemAgentGetAllAgentTypes>(Bare::Neither)
         }
@@ -507,15 +510,6 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         }
         HostFunctionName::GolemApiInstallCard => {
             pair::<host_functions::GolemApiInstallCard>(Bare::Neither)
-        }
-        HostFunctionName::FilesystemInputStreamRead => {
-            pair::<host_functions::FilesystemInputStreamRead>(Bare::Neither)
-        }
-        HostFunctionName::FilesystemInputStreamSkip => {
-            pair::<host_functions::FilesystemInputStreamSkip>(Bare::Neither)
-        }
-        HostFunctionName::FilesystemOutputStreamCheckWrite => {
-            pair::<host_functions::FilesystemOutputStreamCheckWrite>(Bare::Neither)
         }
         HostFunctionName::GolemPermissionsDerivePersist => {
             pair::<host_functions::GolemPermissionsDerivePersist>(Bare::Neither)

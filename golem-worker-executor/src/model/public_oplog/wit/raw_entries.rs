@@ -101,7 +101,6 @@ before (value) {}
         observational_owner: params
         .observational_owner
         .map(golem_common::base_model::OplogIndex::from_u64),
-        driver: params.driver.map(golem_common::base_model::OplogIndex::from_u64),
         request: params.request.map(oplog_payload_from_wit),
         durable_function_type: params.durable_function_type.into(),
         span_started: params.span_started.map(|span| raw_span_started_from_wit(span).map(Box::new)).transpose()?,
@@ -431,12 +430,14 @@ before (value) {}
                     Ok(M::SetRetryPolicy {
                         timestamp: timestamp_from_datetime(params.timestamp),
                         entity_parent_start_index: None,
+                        invocation_id: params.invocation_id.map(durable_invocation_id_from_wit),
                         policy: Box::new(named),
                     })
                 } }
     RemoveRetryPolicy { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         entity_parent_start_index: None,
+        invocation_id: params.invocation_id.map(durable_invocation_id_from_wit),
         name: params.name,
     } }
     CardEventQueued { record (params) {
@@ -547,6 +548,11 @@ before (value) {}
         timestamp: timestamp_from_datetime(params.timestamp),
         start_index: golem_common::base_model::OplogIndex::from_u64(params.start_index),
     } }
+    FilesystemOrderingPoint { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        anchor: golem_common::base_model::OplogIndex::from_u64(params.anchor),
+        point: params.point,
+    } }
     SnapshotConfirmed { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         filesystem_snapshot: params.filesystem_snapshot.parse()?,
@@ -653,7 +659,6 @@ before (value) {}
         function_name: function_name.to_string(),
         invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         observational_owner: observational_owner.map(|i| i.into()),
-        driver: driver.map(|i| i.into()),
         request: request.map(oplog_payload_to_wit).transpose()?,
         durable_function_type: durable_function_type.into(),
         span_started: span_started.map(|span| raw_span_started_to_wit(*span)),
@@ -879,10 +884,12 @@ before (value) {}
     } }
     SetRetryPolicy { record (entity_parent_start_index) => SetRetryPolicyParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         policy: (*policy).into(),
     } }
     RemoveRetryPolicy { record (entity_parent_start_index) => RemoveRetryPolicyParameters {
         timestamp: timestamp.into(),
+        invocation_id: invocation_id.map(durable_invocation_id_to_wit),
         name: name,
     } }
     CardEventQueued { record (entity_parent_start_index) => CardEventQueuedParameters {
@@ -1009,6 +1016,11 @@ before (value) {}
     CompletionDelivered { record () => RawCompletionDeliveredParameters {
         timestamp: timestamp.into(),
         start_index: start_index.into(),
+    } }
+    FilesystemOrderingPoint { record () => RawFilesystemOrderingPointParameters {
+        timestamp: timestamp.into(),
+        anchor: anchor.into(),
+        point: point,
     } }
     SnapshotConfirmed { record () => SnapshotConfirmedParameters {
         timestamp: timestamp.into(),

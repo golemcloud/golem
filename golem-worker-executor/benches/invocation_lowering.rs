@@ -113,6 +113,7 @@ fn representative_agent_type() -> AgentTypeSchema {
         }],
         dependencies: Vec::new(),
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),

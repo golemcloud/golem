@@ -97,6 +97,7 @@ fn agent(parameters: Vec<(&str, SchemaType)>, output: Option<SchemaType>) -> Age
         }],
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
