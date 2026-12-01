@@ -14,10 +14,34 @@
 
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { z as z3 } from 'zod3';
+import * as vb from 'valibot';
 import { compileSchema } from '../src/schema/adapter';
 import { s } from '../src/schema/markers';
+import { SchemaRef } from '../src/schema/public';
+import '../src/schema/valibot';
 
 describe('explicit sum identity', () => {
+  it.each([
+    ['Zod', z.union([z.literal('enabled'), z.literal('disabled')])],
+    ['Zod 3', z3.union([z3.literal('enabled'), z3.literal('disabled')])],
+    ['Valibot', vb.union([vb.literal('enabled'), vb.literal('disabled')])],
+  ] as const)('infers Enum for %s string-literal unions', (_vendor, schema) => {
+    const codec = compileSchema(schema);
+    expect(codec.graph.root.body).toEqual({ tag: 'enum', cases: ['enabled', 'disabled'] });
+    const ref = new SchemaRef(codec.graph);
+    for (const [literal, caseIndex] of [
+      ['enabled', 0],
+      ['disabled', 1],
+    ] as const) {
+      const wire = { tag: 'enum' as const, caseIndex };
+      expect(codec.toValue(literal)).toEqual(wire);
+      expect(codec.fromValue(wire)).toBe(literal);
+      expect(ref.unpackJson(wire)).toBe(literal);
+      expect(ref.packJson(literal)).toEqual(wire);
+    }
+  });
+
   it('rejects unnamed sums rather than guessing a case', () => {
     expect(() => compileSchema(z.union([z.string(), z.number()]))).toThrow(/explicit|names/);
   });

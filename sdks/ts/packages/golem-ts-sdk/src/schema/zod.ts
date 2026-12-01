@@ -442,6 +442,19 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
     case 'union': {
       const opts = (options ?? []) as StandardSchemaV1[];
       if (opts.length === 0) throw new Error('z.union(...) has no members');
+      const literals = opts.map((o) => normalize(o).literalValues);
+      if (
+        literals.every(
+          (values) => values && values.length > 0 && values.every((v) => typeof v === 'string'),
+        )
+      ) {
+        const cases = [...new Set(literals.flat() as string[])];
+        return leaf(
+          t.enum(cases),
+          (value) => v.enum(cases.indexOf(value as string)),
+          (sv) => cases[(sv as Extract<SchemaValue, { tag: 'enum' }>).caseIndex],
+        );
+      }
       const memberCodecs = opts.map((o) => recurse(o));
       return buildDiscriminatedVariantCodec(
         memberCodecs,
