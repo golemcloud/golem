@@ -19,7 +19,7 @@ use golem_common::model::InvocationId;
 use super::{
     DurableStreamConfig, FilesystemSnapshotStoreConfig, FilesystemSnapshotsConfig,
     FilesystemSnapshotsKind, FilesystemStorageMode, GolemConfig, InvocationResultsConfig, Limits,
-    RetryConfig, default_filesystem_snapshot_storage_retry,
+    OplogSealMode, RetryConfig, default_filesystem_snapshot_storage_retry,
 };
 use golem_common::SafeDisplay;
 use serde_json::{Value, json};
@@ -283,6 +283,23 @@ fn default_and_example_configs_are_valid() {
             .validate()
             .unwrap_or_else(|error| panic!("{name}: {error}"));
     }
+}
+
+#[test]
+fn oplog_seal_modes_use_the_configured_names_and_default_to_on() {
+    let mut config = serde_json::to_value(GolemConfig::default()).unwrap();
+    assert_eq!(config["oplog"]["seal"]["mode"], "on");
+    for (name, mode) in [
+        ("on", OplogSealMode::On),
+        ("read_only", OplogSealMode::ReadOnly),
+        ("off", OplogSealMode::Off),
+    ] {
+        config["oplog"]["seal"]["mode"] = json!(name);
+        let loaded: GolemConfig = serde_json::from_value(config.clone()).unwrap();
+        assert_eq!(loaded.oplog.seal.mode, mode);
+    }
+    config["oplog"]["seal"]["mode"] = json!("readonly");
+    assert!(serde_json::from_value::<GolemConfig>(config).is_err());
 }
 
 #[test]

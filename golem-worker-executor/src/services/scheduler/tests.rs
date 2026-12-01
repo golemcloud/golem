@@ -721,10 +721,6 @@ impl SchedulerStorage for FlakyInsertSchedulerStorage {
         self.inner.reschedule(id, owner, due, now).await
     }
 
-    fn is_durable(&self) -> bool {
-        self.inner.is_durable()
-    }
-
     async fn insert(
         &self,
         schedule_id: ScheduleId,
@@ -886,10 +882,6 @@ impl SchedulerStorage for RecordingSchedulerStorage {
         now: jiff::Timestamp,
     ) -> Result<bool, SchedulerStorageError> {
         self.inner.reschedule(id, owner, due, now).await
-    }
-
-    fn is_durable(&self) -> bool {
-        self.inner.is_durable()
     }
 
     async fn insert(
@@ -1271,9 +1263,6 @@ async fn assert_storage_roundtrips_all_action_variants(
 #[test]
 async fn in_memory_scheduler_storage_roundtrips_all_action_variants() {
     let storage = Arc::new(InMemorySchedulerStorage::new());
-    assert!(!storage.is_durable());
-    let scheduler = create_scheduler(storage.clone(), create_promise_service_mock()).await;
-    assert!(!scheduler.is_durable());
     assert_storage_roundtrips_all_action_variants(storage).await;
 }
 
@@ -1293,9 +1282,6 @@ async fn sqlite_scheduler_storage_roundtrips_all_action_variants() {
     .unwrap();
 
     let storage = Arc::new(storage);
-    assert!(storage.is_durable());
-    let scheduler = create_scheduler(storage.clone(), create_promise_service_mock()).await;
-    assert!(scheduler.is_durable());
     assert_storage_roundtrips_all_action_variants(storage).await;
 }
 
@@ -3177,10 +3163,6 @@ mod lease_renewal_isolation {
             now: jiff::Timestamp,
         ) -> Result<bool, SchedulerStorageError> {
             self.inner.reschedule(id, owner, due, now).await
-        }
-
-        fn is_durable(&self) -> bool {
-            self.inner.is_durable()
         }
 
         async fn insert(

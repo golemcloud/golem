@@ -150,6 +150,9 @@ skew_margin = "30s"
 seal_put_timeout = "10s"
 server_commit_bound = "5m"
 shard_lease_max_ttl = "60s"
+
+[oplog.seal]
+mode = "on"
 ```
 
 These options have the following meaning:
@@ -166,6 +169,9 @@ These options have the following meaning:
 | `seal_put_timeout` | The client timeout for a single conditional seal-record PUT; it does not bound server commit time |
 | `server_commit_bound` | The assumed maximum time for the blob server to commit a received request, or never commit it |
 | `shard_lease_max_ttl` | The ceiling applied to received shard lease TTLs; configure it at least as large as the shard manager's `shard_lease_duration` |
+| `seal.mode` | `on` produces and reads seals; `read_only` reads existing seals and permits deletion and GC without producing new seals; `off` disables sealed reads and production |
+
+Use `off` only for deployments that have never sealed an agent. Reading sealed records requires an indexed backend that supports atomic release. `read_only` does not disable unseal when a durable agent activates.
 
 ### Sealed agents and PostgreSQL footprint
 
@@ -179,7 +185,7 @@ A sealed agent is read from its record and chunks. Metadata, listing, oplog insp
 
 With PostgreSQL for indexed, KV and scheduler storage, sealed agents with no pending obligations add no rows to `index_storage`, `indexed_key_epoch`, `kv_storage`, `set_storage`, `sorted_set_storage` or `scheduled_actions`. Pending promises and timers of durable agents remain until resolved. They are bounded by outstanding waits, not archived history. Pending promises of retired ephemeral agents move into the record; an external completion creates one KV completion row that remains until deletion.
 
-Seal requires an atomic whole-agent release (PostgreSQL, SQLite or in-memory indexed storage), a durable scheduler (PostgreSQL or SQLite), a final blob archive layer and an expiring shard lease. Redis and multi-SQLite skip seal and keep their indexed footprint. Configurations without a blob archive layer also keep it.
+Seal requires `oplog.seal.mode = "on"`, an atomic whole-agent release (PostgreSQL, SQLite or in-memory indexed storage), a final blob archive layer and an expiring shard lease. Redis and multi-SQLite skip seal and keep their indexed footprint. Configurations without a blob archive layer also keep it. Seal, deletion and GC use every scheduler backend alike. With the in-memory test scheduler, a restart loses the GC row like every other scheduled action.
 
 ### Blob-store requirements and deletion GC
 
@@ -187,7 +193,7 @@ Seal records require ordered paged listings with modification timestamps and con
 
 The deployment must bound clock skew by `skew_margin` and ensure that a request received by the blob server commits within `server_commit_bound`, or never commits. The client timeout alone does not establish this bound. Seal records and deletion tombstones carry a fixed lease-derived deadline in their keys. Readers admit either kind only when its listed modification time plus the timestamp resolution is at most that deadline. At equal epoch and sequence, the kind sorts before the deadline, so a tombstone outranks every seal. Unseal checks its deadline against the database clock.
 
-Deletion writes a tombstone before removing indexed state and retains an epoch fence against old owners. A durable `CollectTombstone` action collects the tombstone, its old seal records, incarnation-scoped chunks and fence after:
+Deletion writes a tombstone before removing indexed state and retains an epoch fence against old owners. A scheduled `CollectTombstone` action collects the tombstone, its old seal records, incarnation-scoped chunks and fence after:
 
 `T_gc = tombstone.last_modified + shard_lease_max_ttl + seal_put_timeout + server_commit_bound + 2 × skew_margin`
 

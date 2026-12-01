@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::golem_config::OplogConfig;
+use crate::services::golem_config::{OplogConfig, OplogSealMode};
 use crate::services::oplog::epoch::retry_storage_op_fenceable;
 use crate::services::oplog::{
     CreateStagedError, OplogError, OplogFence, OplogLifecycleGuard, OplogOpenPurpose,
@@ -67,6 +67,8 @@ pub struct SealService {
     kv: Arc<dyn KeyValueStorage + Send + Sync>,
     shard: Arc<dyn ShardService>,
     scheduler: Weak<dyn SchedulerService>,
+    enabled: bool,
+    sealing_enabled: bool,
     config: OplogConfig,
     indexed_retry: RetryConfig,
 }
@@ -89,28 +91,28 @@ impl SealService {
         config: OplogConfig,
         indexed_retry: RetryConfig,
     ) -> Self {
+        let enabled = config.seal.mode != OplogSealMode::Off && indexed.supports_release();
+        let sealing_enabled =
+            enabled && config.seal.mode == OplogSealMode::On && config.blob_storage_layers > 0;
         Self {
             indexed,
             blobs,
             kv,
             shard,
             scheduler,
+            enabled,
+            sealing_enabled,
             config,
             indexed_retry,
         }
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.indexed.supports_release()
-            && self.config.blob_storage_layers > 0
-            && self
-                .scheduler
-                .upgrade()
-                .is_some_and(|scheduler| scheduler.is_durable())
+        self.enabled
     }
 
     pub(crate) fn can_seal_mode(&self, mode: AgentMode) -> bool {
-        self.enabled()
+        self.sealing_enabled
             && (mode == AgentMode::Durable
                 || self.config.indexed_storage_layers.saturating_sub(1)
                     + self.config.blob_storage_layers
@@ -167,6 +169,9 @@ impl SealService {
         id: &OwnedAgentId,
         mode: AgentMode,
     ) -> Result<Option<Box<SealRecord>>, OplogArchiveError> {
+        if !self.enabled() {
+            return Ok(None);
+        }
         let records = list_records(self.blobs.as_ref(), id, mode, "read_record").await?;
         match valid_record(&records) {
             Some(head) if matches!(head.key.kind, SealRecordKind::Sealed { .. }) => {

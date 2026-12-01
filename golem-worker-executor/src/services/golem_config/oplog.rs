@@ -29,6 +29,7 @@ pub struct OplogConfig {
     pub max_retained_auto_commit_batches: usize,
     pub indexed_storage_layers: usize,
     pub blob_storage_layers: usize,
+    pub seal: OplogSealConfig,
     pub entry_count_limit: u64,
     #[serde(with = "humantime_serde")]
     pub archive_interval: Duration,
@@ -95,6 +96,7 @@ impl SafeDisplay for OplogConfig {
             "blob storage layers: {}",
             self.blob_storage_layers
         );
+        let _ = writeln!(&mut result, "seal mode: {:?}", self.seal.mode);
         let _ = writeln!(&mut result, "entry count limit: {}", self.entry_count_limit);
         let _ = writeln!(&mut result, "archive interval: {:?}", self.archive_interval);
         let _ = writeln!(&mut result, "skew margin: {:?}", self.skew_margin);
@@ -239,6 +241,7 @@ impl Default for OplogConfig {
             max_retained_auto_commit_batches: 32,
             indexed_storage_layers: 2,
             blob_storage_layers: 1,
+            seal: OplogSealConfig::default(),
             entry_count_limit: 1024,
             archive_interval: Duration::from_secs(60 * 60 * 24), // 24 hours
             skew_margin: Duration::from_secs(30),
@@ -253,6 +256,21 @@ impl Default for OplogConfig {
             sweep: OplogSweepConfig::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OplogSealConfig {
+    pub mode: OplogSealMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OplogSealMode {
+    #[default]
+    On,
+    ReadOnly,
+    /// Valid only for deployments that have never sealed an agent.
+    Off,
 }
 
 /// Controls the background sweep that archives the oplogs of ephemeral agents which have gone

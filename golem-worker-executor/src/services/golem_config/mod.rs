@@ -48,7 +48,7 @@ pub use network::{
     HttpClientEnabledConfig, WorkerServiceGrpcConfig,
 };
 mod oplog;
-pub use oplog::{OplogConfig, OplogSweepConfig, SnapshotPolicy};
+pub use oplog::{OplogConfig, OplogSealConfig, OplogSealMode, OplogSweepConfig, SnapshotPolicy};
 mod resources;
 pub use resources::{
     MemoryConfig, QuotaServiceConfig, ResourceLimitsConfig, ResourceLimitsDisabledConfig,

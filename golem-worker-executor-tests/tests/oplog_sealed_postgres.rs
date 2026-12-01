@@ -517,6 +517,11 @@ async fn sealed_postgres_full_acquisition_adds_no_storage_calls(
                     };
                     config.oplog.indexed_storage_layers = 2;
                     config.oplog.blob_storage_layers = 1;
+                    config.oplog.seal.mode = if seals_enabled {
+                        golem_worker_executor::services::golem_config::OplogSealMode::On
+                    } else {
+                        golem_worker_executor::services::golem_config::OplogSealMode::Off
+                    };
                     config.oplog.entry_count_limit = 1_000_000;
                     config.oplog.archive_interval = Duration::from_secs(3600);
                     config.oplog.sweep.enabled = false;

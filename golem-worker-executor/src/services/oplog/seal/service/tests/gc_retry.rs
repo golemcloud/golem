@@ -467,14 +467,16 @@ async fn ordinary_ephemeral_delete_without_a_handle_claims_ownership_even_withou
                 if !owned {
                     f.shard = Arc::new(ShardServiceDefault::new());
                 }
-                let memory = Arc::new(CollectionScheduler {
-                    memory: (!sealing).then(InMemorySchedulerStorage::new),
-                    ..Default::default()
-                });
+                f.config.seal.mode = if sealing {
+                    OplogSealMode::On
+                } else {
+                    OplogSealMode::Off
+                };
+                let memory = Arc::new(CollectionScheduler::default());
                 let scheduler: Arc<dyn SchedulerService> = memory.clone();
-                let mut seal = f.service();
-                seal.scheduler = Arc::downgrade(&scheduler);
+                let seal = f.service_with_scheduler(&scheduler);
                 assert_eq!(seal.enabled(), sealing);
+                assert_eq!(seal.can_seal_mode(AgentMode::Ephemeral), sealing);
                 let oplog = f.oplog_service().await;
                 put_chunk_sentinel(&f, f.metadata.fingerprint).await;
                 f.blobs.reset();
@@ -525,8 +527,7 @@ async fn deletion_schedules_before_put_and_reschedules_from_the_listed_timestamp
     let f = Fixture::new(indexed.clone()).await;
     let recording = Arc::new(CollectionScheduler::default());
     let scheduler: Arc<dyn SchedulerService> = recording.clone();
-    let mut seal = f.service();
-    seal.scheduler = Arc::downgrade(&scheduler);
+    let seal = f.service_with_scheduler(&scheduler);
     let oplog = Arc::new(f.oplog_service().await);
     let (publishing, resume_put) = f.blobs.pause_next_conditional_put(false);
     let (deleting, resume_delete) = indexed.pause_next_delete_agent(false);

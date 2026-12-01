@@ -903,10 +903,6 @@ struct Scheduler {
 
 #[async_trait::async_trait]
 impl SchedulerService for Scheduler {
-    fn is_durable(&self) -> bool {
-        true
-    }
-
     async fn schedule(&self, time: jiff::Timestamp, action: ScheduledAction) -> ScheduleId {
         self.schedule_with_id(ScheduleId::fresh(), time, action)
             .await
@@ -1057,12 +1053,16 @@ impl Fixture {
 
     fn service(&self) -> SealService {
         let scheduler: Arc<dyn SchedulerService> = self.scheduler.clone();
+        self.service_with_scheduler(&scheduler)
+    }
+
+    fn service_with_scheduler(&self, scheduler: &Arc<dyn SchedulerService>) -> SealService {
         SealService::new(
             self.indexed.clone(),
             self.blobs.clone(),
             self.kv.clone(),
             self.shard.clone(),
-            Arc::downgrade(&scheduler),
+            Arc::downgrade(scheduler),
             self.config.clone(),
             Default::default(),
         )

@@ -28,10 +28,6 @@ struct Scheduler;
 
 #[async_trait]
 impl SchedulerService for Scheduler {
-    fn is_durable(&self) -> bool {
-        true
-    }
-
     async fn schedule(&self, _time: jiff::Timestamp, _action: ScheduledAction) -> ScheduleId {
         panic!("enumeration must not schedule work")
     }

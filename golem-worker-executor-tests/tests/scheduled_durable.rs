@@ -78,10 +78,6 @@ impl SchedulerStorage for HoldFirstWake {
         self.inner.reschedule(id, owner, due, now).await
     }
 
-    fn is_durable(&self) -> bool {
-        self.inner.is_durable()
-    }
-
     async fn insert(
         &self,
         id: ScheduleId,

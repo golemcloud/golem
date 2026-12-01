@@ -637,10 +637,6 @@ struct UnusedSealScheduler;
 
 #[async_trait]
 impl crate::services::scheduler::SchedulerService for UnusedSealScheduler {
-    fn is_durable(&self) -> bool {
-        true
-    }
-
     async fn schedule(
         &self,
         _: jiff::Timestamp,
@@ -1221,7 +1217,7 @@ async fn cold_reads_do_not_list_seal_records_for_stable_presence_or_disabled_sea
     let multi_sqlite: Arc<dyn IndexedStorage + Send + Sync> =
         Arc::new(MultiSqliteIndexedStorage::new(directory.path(), 1, false, 2, 1).unwrap());
     let cases = [
-        (0, None, false),
+        (0, None, true),
         (1, Some(multi_sqlite), false),
         (1, None, true),
     ];
@@ -1229,6 +1225,15 @@ async fn cold_reads_do_not_list_seal_records_for_stable_presence_or_disabled_sea
         let fixture =
             ColdSealFixture::with_seal_storage(blob_layers, indexed, Some(blobs.clone())).await;
         assert_eq!(fixture.oplog.seal.get().unwrap().enabled(), enabled);
+        assert_eq!(
+            fixture
+                .oplog
+                .seal
+                .get()
+                .unwrap()
+                .can_seal_mode(AgentMode::Durable),
+            enabled && blob_layers > 0
+        );
         assert!(
             crate::services::oplog::seal::list_records(
                 blobs.as_ref(),

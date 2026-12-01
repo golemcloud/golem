@@ -1598,10 +1598,6 @@ mod tests {
 
     #[async_trait]
     impl crate::services::scheduler::SchedulerService for UnusedScheduler {
-        fn is_durable(&self) -> bool {
-            true
-        }
-
         async fn schedule(
             &self,
             _: jiff::Timestamp,

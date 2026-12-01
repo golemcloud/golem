@@ -41,11 +41,6 @@ use tracing::{Instrument, debug, debug_span, error, info, info_span, warn};
 
 #[async_trait]
 pub trait SchedulerService: Send + Sync {
-    /// Whether scheduled actions survive an executor restart.
-    fn is_durable(&self) -> bool {
-        false
-    }
-
     async fn schedule(&self, time: jiff::Timestamp, action: ScheduledAction) -> ScheduleId;
 
     async fn schedule_with_id(
@@ -744,10 +739,6 @@ impl Drop for SchedulerServiceDefault {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl SchedulerService for SchedulerServiceDefault {
-    fn is_durable(&self) -> bool {
-        self.scheduler_storage.is_durable()
-    }
-
     async fn schedule(&self, time: jiff::Timestamp, action: ScheduledAction) -> ScheduleId {
         self.schedule_with_id(ScheduleId::fresh(), time, action)
             .await

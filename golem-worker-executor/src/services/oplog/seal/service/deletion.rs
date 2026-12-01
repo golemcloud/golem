@@ -43,11 +43,6 @@ impl SealService {
             .scheduler
             .upgrade()
             .ok_or_else(|| maintenance("Scheduler unavailable"))?;
-        if !scheduler.is_durable() {
-            return Err(maintenance(
-                "Tombstone collection requires durable scheduler storage",
-            ));
-        }
         scheduler
             .schedule(
                 jiff::Timestamp::try_from(time).map_err(maintenance)?,
@@ -446,6 +441,9 @@ impl SealService {
         mode: AgentMode,
     ) -> Result<(), OplogError> {
         lifecycle.assert_agent(&id.agent_id);
+        if !self.enabled() {
+            return Ok(());
+        }
         let mut tombstones = list_records(self.blobs.as_ref(), id, mode, "gc_tombstones")
             .await
             .map_err(maintenance)?;

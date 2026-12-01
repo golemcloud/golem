@@ -14,8 +14,6 @@
 
 use super::*;
 use crate::storage::indexed::KeyEpochScope;
-use crate::storage::scheduler::SchedulerStorage;
-use crate::storage::scheduler::memory::InMemorySchedulerStorage;
 use test_r::test;
 
 fn mature_collections(f: &mut Fixture) {
@@ -552,17 +550,10 @@ async fn collection_without_tombstone_preserves_seal_chunks_and_preexisting_fenc
 #[derive(Default)]
 struct CollectionScheduler {
     times: Mutex<Vec<jiff::Timestamp>>,
-    memory: Option<InMemorySchedulerStorage>,
 }
 
 #[async_trait::async_trait]
 impl SchedulerService for CollectionScheduler {
-    fn is_durable(&self) -> bool {
-        self.memory
-            .as_ref()
-            .is_none_or(|storage| storage.is_durable())
-    }
-
     async fn schedule(&self, time: jiff::Timestamp, action: ScheduledAction) -> ScheduleId {
         self.schedule_with_id(ScheduleId::fresh(), time, action)
             .await
@@ -589,9 +580,8 @@ async fn collection_stops_at_the_first_immature_tombstone_without_mutation() {
         let f = Fixture::new(indexed).await;
         let pending = seal_fixture(&f).await;
         let recording = Arc::new(CollectionScheduler::default());
-        let mut seal = f.service();
         let scheduler: Arc<dyn SchedulerService> = recording.clone();
-        seal.scheduler = Arc::downgrade(&scheduler);
+        let seal = f.service_with_scheduler(&scheduler);
         let oplog = f.oplog_service().await;
         let mut lifecycle = oplog.lock_lifecycle(&f.id().agent_id).await;
         for _ in 0..2 {
@@ -1490,60 +1480,82 @@ async fn lost_deletion_does_not_hide_or_erase_moved_data_from_present_or_reseale
 }
 
 #[test]
-async fn memory_scheduler_storage_disables_sealing_but_keeps_atomic_deletion() {
+async fn seal_modes_control_reading_production_and_collection() {
     let root = tempfile::TempDir::new().unwrap();
     for indexed in storages(&root).await {
-        let f = Fixture::new(indexed).await;
-        let memory = Arc::new(CollectionScheduler {
-            memory: Some(InMemorySchedulerStorage::new()),
-            ..Default::default()
-        });
-        let scheduler: Arc<dyn SchedulerService> = memory.clone();
-        let mut seal = f.service();
-        seal.scheduler = Arc::downgrade(&scheduler);
-        assert!(!seal.enabled());
-        assert!(
-            seal.prepare(f.metadata.clone(), ShardEpoch(6))
+        for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+            let mut f = Fixture::with_mode(indexed.clone(), mode).await;
+            for gate in [OplogSealMode::ReadOnly, OplogSealMode::Off] {
+                f.config.seal.mode = gate;
+                f.blobs.reset();
+                assert!(
+                    f.service()
+                        .prepare(f.metadata.clone(), ShardEpoch(6))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(f.blobs.seal_lists().is_empty());
+            }
+            f.config.seal.mode = OplogSealMode::On;
+            let pending = seal_fixture(&f).await;
+            f.config.seal.mode = OplogSealMode::ReadOnly;
+            let oplog = f.oplog_service().await;
+            assert_eq!(
+                oplog
+                    .read_source(&f.id(), mode, OplogIndex::INITIAL, 9)
+                    .await
+                    .unwrap(),
+                f.original
+            );
+            f.assert_epoch(&pending.state, None).await;
+
+            f.config.seal.mode = OplogSealMode::Off;
+            let disabled = f.service();
+            f.blobs.reset();
+            assert!(disabled.record(&f.id()).await.unwrap().is_none());
+            disabled
+                .collect_tombstone(
+                    &mut oplog.lock_lifecycle(&f.id().agent_id).await,
+                    &f.id(),
+                    mode,
+                )
+                .await
+                .unwrap();
+            assert!(f.blobs.seal_lists().is_empty());
+
+            f.config.seal.mode = OplogSealMode::ReadOnly;
+            let seal = f.service();
+            assert!(
+                seal.delete_with_tombstone(
+                    &mut oplog.lock_lifecycle(&f.id().agent_id).await,
+                    &f.id(),
+                    mode,
+                    f.metadata.fingerprint,
+                    Some(ShardEpoch(6))
+                )
                 .await
                 .unwrap()
-                .is_none()
-        );
-        let oplog = f.oplog_service().await;
-        assert_eq!(
-            oplog
-                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
+                .0
+            );
+            assert!(!f.scheduler.actions.lock().unwrap().is_empty());
+            mature_collections(&mut f);
+            f.service()
+                .collect_tombstone(
+                    &mut oplog.lock_lifecycle(&f.id().agent_id).await,
+                    &f.id(),
+                    mode,
+                )
                 .await
-                .unwrap(),
-            f.original
-        );
-        f.blobs.reset();
-        assert!(
-            seal.delete_with_tombstone(
-                &mut oplog.lock_lifecycle(&f.id().agent_id).await,
-                &f.id(),
-                AgentMode::Durable,
-                f.metadata.fingerprint,
-                Some(ShardEpoch(6)),
-            )
-            .await
-            .unwrap()
-            .0
-        );
-        assert!(f.blobs.seal_lists().is_empty());
-        assert!(
-            list_records(f.blobs.as_ref(), &f.id(), f.metadata.agent_mode, "test")
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(memory.times.lock().unwrap().is_empty());
-        assert!(
-            oplog
-                .read_source(&f.id(), AgentMode::Durable, OplogIndex::INITIAL, 9)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+                .unwrap();
+            assert!(
+                list_records(f.blobs.as_ref(), &f.id(), mode, "test")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            f.assert_epoch(&pending.state, None).await;
+        }
     }
 }
 

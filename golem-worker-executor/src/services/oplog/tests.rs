@@ -72,10 +72,6 @@ struct TestSealScheduler;
 
 #[async_trait]
 impl crate::services::scheduler::SchedulerService for TestSealScheduler {
-    fn is_durable(&self) -> bool {
-        true
-    }
-
     async fn schedule(
         &self,
         _time: jiff::Timestamp,
@@ -16918,10 +16914,6 @@ async fn ephemeral_delete_without_a_handle_claims_the_current_lower_epoch(_traci
     struct Scheduler;
     #[async_trait]
     impl SchedulerService for Scheduler {
-        fn is_durable(&self) -> bool {
-            true
-        }
-
         async fn schedule(&self, _time: jiff::Timestamp, _action: ScheduledAction) -> ScheduleId {
             ScheduleId::fresh()
         }
