@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::languages::{BENCHMARK_LANGUAGES, RUST, TYPESCRIPT};
 use crate::config::benchmark::TestMode;
 use clap::{Subcommand, ValueEnum};
 use itertools::Itertools;
@@ -490,7 +491,7 @@ impl BenchmarkSuite {
         let mut fixtures = std::collections::BTreeSet::new();
         for benchmark in &self.benchmarks {
             let names: &[&str] = match benchmark.name.as_str() {
-                "cold-start-unknown-medium" | "latency-medium" => &["benchmark_agent_ts"],
+                "cold-start-unknown-medium" | "latency-medium" => &[TYPESCRIPT.fixture],
                 "throughput-large-input-effect" => &["benchmark_agent_effect"],
                 "throughput-echo"
                 | "throughput-echo-aggregate"
@@ -498,7 +499,8 @@ impl BenchmarkSuite {
                 | "throughput-large-input-aggregate"
                 | "throughput-cpu-intensive"
                 | "throughput-cpu-intensive-aggregate" => {
-                    &["benchmark_agent_rust_release", "benchmark_agent_ts"]
+                    fixtures.extend(BENCHMARK_LANGUAGES.iter().map(|language| language.fixture));
+                    continue;
                 }
                 "streaming-tool" => &[
                     "golem_it_tool_streaming_rust_caller_release",
@@ -507,7 +509,7 @@ impl BenchmarkSuite {
                 name if name == "streaming-rpc" || name.starts_with("streaming-rpc-") => {
                     &["golem_it_agent_rpc_rust_release"]
                 }
-                _ => &["benchmark_agent_rust_release"],
+                _ => &[RUST.fixture],
             };
             fixtures.extend(names);
         }

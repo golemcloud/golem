@@ -21,6 +21,7 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::{BenchmarkLanguage, RUST, TYPESCRIPT};
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
 };
@@ -66,9 +67,7 @@ impl Benchmark for LatencySmall {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(LatencyBenchmark::new(
-            "benchmark_agent_rust_release",
-            "benchmark:agent-rust",
-            "RustBenchmarkAgent",
+            &RUST,
             mode,
             verbosity,
             cluster_size,
@@ -152,9 +151,7 @@ impl Benchmark for LatencyMedium {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(LatencyBenchmark::new(
-            "benchmark_agent_ts",
-            "benchmark:agent-ts",
-            "BenchmarkAgent",
+            &TYPESCRIPT,
             mode,
             verbosity,
             cluster_size,
@@ -220,17 +217,13 @@ pub struct IterationContext {
 }
 
 pub struct LatencyBenchmark {
-    component_name: String,
-    root_package_name: String,
-    agent_type_name: String,
+    language: &'static BenchmarkLanguage,
     deps: BenchmarkTestDependencies,
 }
 
 impl LatencyBenchmark {
     pub async fn new(
-        component_name: &str,
-        root_package_name: &str,
-        agent_type_name: &str,
+        language: &'static BenchmarkLanguage,
         mode: &TestMode,
         verbosity: Level,
         cluster_size: usize,
@@ -238,9 +231,7 @@ impl LatencyBenchmark {
         otlp: bool,
     ) -> Self {
         Self {
-            component_name: component_name.to_string(),
-            root_package_name: root_package_name.to_string(),
-            agent_type_name: agent_type_name.to_string(),
+            language,
             deps: BenchmarkTestDependencies::new(
                 mode,
                 verbosity,
@@ -261,15 +252,15 @@ impl LatencyBenchmark {
         let (_, env) = user.app_and_env().await.unwrap();
 
         let component = user
-            .component(&env.id, &self.component_name)
-            .name(&self.root_package_name)
+            .component(&env.id, self.language.fixture)
+            .name(self.language.component)
             .store()
             .await
             .unwrap();
 
         let mut agent_ids = vec![];
         for n in 0..config.size {
-            let agent_id = agent_key!(&self.agent_type_name, format!("test-{n}"));
+            let agent_id = agent_key!(self.language.agent_type, format!("test-{n}"));
             agent_ids.push(agent_id);
         }
 

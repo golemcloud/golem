@@ -14,6 +14,7 @@
 
 mod comparison;
 mod config;
+pub mod languages;
 mod results;
 pub mod storage_metrics;
 #[cfg(test)]

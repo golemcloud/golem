@@ -22,6 +22,7 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
+use golem_test_framework::benchmark::languages::{BenchmarkLanguage, RUST, TYPESCRIPT};
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
 };
@@ -67,8 +68,7 @@ impl Benchmark for ColdStartUnknownSmall {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ColdStartUnknownBenchmark::new(
-            "benchmark_agent_rust_release",
-            "RustBenchmarkAgent",
+            &RUST,
             mode,
             verbosity,
             cluster_size,
@@ -152,8 +152,7 @@ impl Benchmark for ColdStartUnknownMedium {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ColdStartUnknownBenchmark::new(
-            "benchmark_agent_ts",
-            "BenchmarkAgent",
+            &TYPESCRIPT,
             mode,
             verbosity,
             cluster_size,
@@ -218,15 +217,13 @@ pub struct IterationContext {
 }
 
 pub struct ColdStartUnknownBenchmark {
-    component_name: String,
-    agent_type_name: String,
+    language: &'static BenchmarkLanguage,
     deps: BenchmarkTestDependencies,
 }
 
 impl ColdStartUnknownBenchmark {
     pub async fn new(
-        component_name: &str,
-        agent_type_name: &str,
+        language: &'static BenchmarkLanguage,
         mode: &TestMode,
         verbosity: Level,
         cluster_size: usize,
@@ -234,8 +231,7 @@ impl ColdStartUnknownBenchmark {
         otlp: bool,
     ) -> Self {
         Self {
-            component_name: component_name.to_string(),
-            agent_type_name: agent_type_name.to_string(),
+            language,
             deps: BenchmarkTestDependencies::new(
                 mode,
                 verbosity,
@@ -263,13 +259,13 @@ impl ColdStartUnknownBenchmark {
             env_ids.push(env.id);
 
             let component = user
-                .component(&env.id, &self.component_name)
+                .component(&env.id, self.language.fixture)
                 .unique()
                 .store()
                 .await
                 .unwrap();
 
-            let agent_id = agent_key!(&self.agent_type_name, "test");
+            let agent_id = agent_key!(self.language.agent_type, "test");
             agents.push((component, agent_id));
         }
 
