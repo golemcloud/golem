@@ -542,8 +542,11 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
     return finish(
       {
         write: (value, writer) => {
-          const index = cases.indexOf(value as string);
-          if (index < 0) throw new TypeError('does not match its declared schema');
+          const encoded = codec.toValue(value);
+          if (encoded.tag !== 'enum') throw new TypeError('does not match its declared schema');
+          const index = encoded.caseIndex;
+          if (index < 0 || index >= cases.length)
+            throw new TypeError('does not match its declared schema');
           return writer.add({ tag: 'enum-value', val: index });
         },
         read: (reader, index) =>
@@ -554,7 +557,7 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
               (!Number.isInteger(caseIndex) || caseIndex < 0 || caseIndex >= cases.length)
             )
               throw new TypeError('does not match its declared schema');
-            return cases[caseIndex];
+            return codec.fromValue({ tag: 'enum', caseIndex });
           }),
       },
       'enum-value',

@@ -73,7 +73,7 @@ fn value_type_contains_agent_stream(
         param_type_contains_agent_stream(field.1, value_types, visited)
       })
     SimpleEnum(_) => false
-    VariantEnum(cases) =>
+    VariantEnum(cases) | UnionEnum(cases, _) =>
       cases
       .iter()
       .any(fn(case) {

@@ -28,12 +28,10 @@ import {
   SchemaValue,
   t,
   v,
-  variantCase,
-  VariantCaseType,
 } from '../internal/schema-model';
 import { SchemaCodec, SchemaWalker } from './codec';
 import { StandardSchemaV1 } from './standardSchema';
-import { buildUnionVariantCodec, matchesStandard } from './union';
+import { buildDiscriminatedVariantCodec } from './union';
 
 const F64_BITS_VIEW = new DataView(new ArrayBuffer(8));
 function f64Bits(x: number): bigint {
@@ -440,49 +438,25 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
           ),
       };
     }
-    case 'discriminatedUnion': {
-      const opts = (options ?? []) as unknown[];
-      const disc = discriminator!;
-      const optCodecs = opts.map((o) => recurse(o));
-      const defs = mergeGraphDefs(optCodecs.map((c) => c.graph));
-      const cases: VariantCaseType[] = optCodecs.map((c, i) =>
-        variantCase(`case${i}`, c.graph.root),
-      );
-      // Map each branch's discriminator literal value → case index, for encode.
-      const discToIndex = new Map<unknown, number>();
-      opts.forEach((o, i) => {
-        const litSchema = normalize(o).shape?.[disc];
-        const lit = litSchema ? normalize(litSchema).literalValues?.[0] : undefined;
-        if (lit !== undefined) discToIndex.set(lit, i);
-      });
-      return {
-        graph: { defs, root: t.variant(cases) },
-        toValue: (value) => {
-          const i = discToIndex.get((value as Record<string, unknown>)[disc]);
-          if (i === undefined) {
-            throw new Error(
-              `No discriminated-union branch for ${disc}=${String((value as never)[disc])}`,
-            );
-          }
-          return v.variant(i, optCodecs[i].toValue(value));
-        },
-        fromValue: (sv) => {
-          const vv = sv as Extract<SchemaValue, { tag: 'variant' }>;
-          return optCodecs[vv.caseIndex].fromValue(vv.payload!);
-        },
-      };
-    }
+    case 'discriminatedUnion':
     case 'union': {
-      // Plain (non-discriminated) union → WIT `variant` with auto-named cases
-      // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates by running
-      // each member's own `~standard.validate` in declaration order.
       const opts = (options ?? []) as StandardSchemaV1[];
       if (opts.length === 0) throw new Error('z.union(...) has no members');
       const memberCodecs = opts.map((o) => recurse(o));
-      return buildUnionVariantCodec(
+      return buildDiscriminatedVariantCodec(
         memberCodecs,
-        (value) => opts.findIndex((o) => matchesStandard(o, value)),
-        'z.union',
+        opts.map((o) =>
+          Object.fromEntries(
+            Object.entries(normalize(o).shape ?? {}).map(([name, schema]) => {
+              const values =
+                (schema as StandardSchemaV1)?.['~standard']?.vendor === 'zod'
+                  ? normalize(schema).literalValues
+                  : undefined;
+              return [name, values?.length === 1 ? values[0] : undefined];
+            }),
+          ),
+        ),
+        discriminator,
       );
     }
     default:

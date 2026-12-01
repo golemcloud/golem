@@ -13,17 +13,69 @@
 // limitations under the License.
 
 import { describe, expect, it } from 'vitest';
-import { field, t } from '../src/internal/schema-model';
-import { matchesSchemaType } from '../src/schema/union';
+import { z } from 'zod';
+import { compileSchema } from '../src/schema/adapter';
+import { s } from '../src/schema/markers';
 
-describe('plain-union structural matching', () => {
-  it('requires prototype-named record fields to be own properties', () => {
-    const constructorRecord = t.record([field('constructor', t.string())]);
-    const toStringRecord = t.record([field('toString', t.string())]);
+describe('explicit sum identity', () => {
+  it('rejects unnamed sums rather than guessing a case', () => {
+    expect(() => compileSchema(z.union([z.string(), z.number()]))).toThrow(/explicit|names/);
+  });
+  it('retains different case identities with the same payload type', () => {
+    const codec = compileSchema(s.variant({ first: s.s32(), second: s.s32() }));
+    expect(codec.toValue({ tag: 'second', val: 7 })).toEqual({
+      tag: 'variant',
+      caseIndex: 1,
+      payload: { tag: 's32', value: 7 },
+    });
+    expect(codec.fromValue(codec.toValue({ tag: 'first', val: 7 }))).toEqual({
+      tag: 'first',
+      val: 7,
+    });
+  });
+  it('keeps explicit Enum and Variant distinct and rejects malformed payloads', () => {
+    const variant = compileSchema(s.variant({ disabled: undefined, enabled: s.s32() }));
+    const enumeration = compileSchema(s.enum(['disabled', 'enabled']));
+    expect(() => variant.fromValue({ tag: 'enum', caseIndex: 0 })).toThrow();
+    expect(() => enumeration.fromValue({ tag: 'variant', caseIndex: 0 })).toThrow();
+    expect(() => variant.fromValue({ tag: 'variant', caseIndex: 1 })).toThrow();
+    expect(() =>
+      variant.fromValue({
+        tag: 'variant',
+        caseIndex: 0,
+        payload: { tag: 's32', value: 1 },
+      }),
+    ).toThrow();
+    for (const caseIndex of [-1, 0.5, 2, NaN]) {
+      expect(() => variant.fromValue({ tag: 'variant', caseIndex })).toThrow();
+      expect(() => enumeration.fromValue({ tag: 'enum', caseIndex })).toThrow();
+    }
+    expect(enumeration.fromValue(enumeration.toValue('enabled'))).toBe('enabled');
+  });
+  it('validates the Union discriminator before accepting an unwrapped body', () => {
+    const schema = s.union([
+      { tag: 'mail', schema: z.string(), discriminator: { tag: 'prefix', val: 'mail:' } },
+      { tag: 'queue', schema: z.string(), discriminator: { tag: 'suffix', val: '.queue' } },
+    ]);
+    const codec = compileSchema(schema);
+    for (const input of ['unknown', 'mail:jobs.queue']) {
+      expect(schema['~standard'].validate(input)).toHaveProperty('issues');
+      expect(() => codec.toValue(input)).toThrow(/exactly one/);
+    }
+    expect(schema['~standard'].validate('mail:ops')).toEqual({ value: 'mail:ops' });
+    expect(() =>
+      codec.fromValue({
+        tag: 'union',
+        unionTag: 'queue',
+        body: { tag: 'string', value: 'mail:ops' },
+      }),
+    ).toThrow();
+  });
 
-    expect(matchesSchemaType(new Map(), constructorRecord, {})).toBe(false);
-    expect(matchesSchemaType(new Map(), toStringRecord, {})).toBe(false);
-    expect(matchesSchemaType(new Map(), constructorRecord, { constructor: 'own' })).toBe(true);
-    expect(matchesSchemaType(new Map(), toStringRecord, { toString: 'own' })).toBe(true);
+  it('preserves vendor validation output for an explicit Union', () => {
+    const schema = s.union([
+      { tag: 'mail', schema: z.string().trim(), discriminator: { tag: 'prefix', val: 'mail:' } },
+    ]);
+    expect(schema['~standard'].validate('  mail:ops  ')).toEqual({ value: 'mail:ops' });
   });
 });

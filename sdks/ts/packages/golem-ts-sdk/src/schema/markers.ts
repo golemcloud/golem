@@ -28,6 +28,7 @@
 
 import {
   emptyMetadata,
+  type DiscriminatorRule,
   field,
   SchemaBuilder,
   mergeGraphDefs,
@@ -76,6 +77,8 @@ import type {
   QuotaToken as RawQuotaToken,
 } from 'golem:core/types@2.0.0';
 import { SchemaCodec } from './codec';
+import { compileSchema } from './adapter';
+import { discriminatorMatches, toCanonicalJson } from './render';
 import { buildResultCodec } from './result';
 import { StandardSchemaV1 } from './standardSchema';
 import { Result } from '../host/result';
@@ -1246,6 +1249,312 @@ export const processExitStatusSchema: StandardSchemaV1<ProcessExitStatus> =
  * is restricted to agent method inputs and outputs by the agent schema validator.
  */
 export const s = {
+  /** Named cases with an explicit `{ tag, val }` native carrier, including payloadless cases. */
+  variant: <const Cases extends Record<string, StandardSchemaV1 | undefined>>(
+    cases: Cases,
+  ): MarkerSchema<
+    {
+      [Name in keyof Cases & string]: Cases[Name] extends StandardSchemaV1
+        ? { tag: Name; val: StandardSchemaV1.InferOutput<Cases[Name]> }
+        : { tag: Name };
+    }[keyof Cases & string],
+    'rich'
+  > => {
+    const entries = Object.entries(cases);
+    if (entries.length === 0) throw new TypeError('A variant requires named cases');
+    return marker(
+      (input) => {
+        if (input === null || typeof input !== 'object' || !('tag' in input))
+          return fail('Expected { tag, val }');
+        const entry = entries.find(([name]) => name === input.tag);
+        if (!entry) return fail('Unknown variant case');
+        if (!entry[1])
+          return 'val' in input ? fail('Payloadless case has a payload') : ok(input as never);
+        const result = entry[1]['~standard'].validate('val' in input ? input.val : undefined);
+        if (result instanceof Promise) return fail('Variant validation must be synchronous');
+        return result.issues ? result : ok({ tag: entry[0], val: result.value } as never);
+      },
+      (recurse) => {
+        const codecs = entries.map(([, schema]) => schema && recurse(schema));
+        return {
+          graph: {
+            defs: mergeGraphDefs(codecs.filter((c) => c !== undefined).map((c) => c.graph)),
+            root: t.variant(
+              entries.map(([name], index) => variantCase(name, codecs[index]?.graph.root)),
+            ),
+          },
+          toValue: (input) => {
+            const value = input as { tag: string; val?: unknown };
+            const index = entries.findIndex(([name]) => name === value.tag);
+            if (index < 0) throw new TypeError('Unknown variant case');
+            if (!codecs[index] && 'val' in value) throw new TypeError('Unexpected variant payload');
+            return v.variant(index, codecs[index]?.toValue(value.val));
+          },
+          fromValue: (value) => {
+            if (
+              value.tag !== 'variant' ||
+              !Number.isInteger(value.caseIndex) ||
+              value.caseIndex < 0 ||
+              value.caseIndex >= entries.length
+            )
+              throw new TypeError('Unknown variant case');
+            const codec = codecs[value.caseIndex];
+            if ((codec === undefined) !== (value.payload === undefined))
+              throw new TypeError('Variant payload does not match its case');
+            return codec
+              ? { tag: entries[value.caseIndex][0], val: codec.fromValue(value.payload!) }
+              : { tag: entries[value.caseIndex][0] };
+          },
+        };
+      },
+    );
+  },
+
+  /** An explicitly payloadless sum, carried as a case-name string. */
+  enum: <const Names extends readonly string[]>(names: Names): MarkerSchema<Names[number]> => {
+    if (names.length === 0 || new Set(names).size !== names.length)
+      throw new TypeError('An enum requires distinct case names');
+    return marker(
+      (input) =>
+        typeof input === 'string' && names.includes(input)
+          ? ok(input as Names[number])
+          : fail('Unknown enum case'),
+      () => ({
+        graph: { defs: new Map(), root: t.enum([...names]) },
+        toValue: (input) => {
+          const index = names.indexOf(input as string);
+          if (index < 0) throw new TypeError('Unknown enum case');
+          return v.enum(index);
+        },
+        fromValue: (value) => {
+          if (
+            value.tag !== 'enum' ||
+            !Number.isInteger(value.caseIndex) ||
+            value.caseIndex < 0 ||
+            value.caseIndex >= names.length
+          )
+            throw new TypeError('Unknown enum case');
+          return names[value.caseIndex];
+        },
+      }),
+    );
+  },
+
+  /** A fixed tuple whose elements can be vendor-neutral markers. */
+  tuple: <const Items extends readonly StandardSchemaV1[]>(
+    items: Items,
+  ): MarkerSchema<
+    {
+      -readonly [K in keyof Items]: StandardSchemaV1.InferOutput<Items[K]>;
+    },
+    'rich'
+  > =>
+    marker(
+      (input) => {
+        if (!Array.isArray(input) || input.length !== items.length)
+          return fail('Expected a fixed-length tuple');
+        const values: unknown[] = [];
+        for (const [index, schema] of items.entries()) {
+          const result = schema['~standard'].validate(input[index]);
+          if (result instanceof Promise) return fail('Tuple validation must be synchronous');
+          if (result.issues) return result;
+          values.push(result.value);
+        }
+        return ok(values as never);
+      },
+      (recurse) => {
+        const codecs = items.map(recurse);
+        return {
+          graph: {
+            defs: mergeGraphDefs(codecs.map((c) => c.graph)),
+            root: t.tuple(codecs.map((c) => c.graph.root)),
+          },
+          tupleItems: codecs,
+          toValue: (input) =>
+            v.tuple(codecs.map((codec, index) => codec.toValue((input as unknown[])[index]))),
+          fromValue: (value) => {
+            if (value.tag !== 'tuple' || value.elements.length !== codecs.length)
+              throw new TypeError('Expected the declared tuple');
+            return value.elements.map((item, index) => codecs[index].fromValue(item));
+          },
+        };
+      },
+    ),
+
+  /** A record with exactly the declared fields, which can be vendor-neutral markers. */
+  record: <const Fields extends Record<string, StandardSchemaV1>>(
+    fields: Fields,
+  ): MarkerSchema<
+    {
+      -readonly [K in keyof Fields]: StandardSchemaV1.InferOutput<Fields[K]>;
+    },
+    'rich'
+  > =>
+    marker(
+      (input) => {
+        if (input === null || typeof input !== 'object' || Array.isArray(input))
+          return fail('Expected a record');
+        if (
+          Object.keys(input).length !== Object.keys(fields).length ||
+          Object.keys(fields).some((name) => !Object.hasOwn(input, name))
+        )
+          return fail('Expected the declared record fields');
+        const output: Record<string, unknown> = {};
+        for (const [name, schema] of Object.entries(fields)) {
+          const result = schema['~standard'].validate((input as Record<string, unknown>)[name]);
+          if (result instanceof Promise) return fail('Record validation must be synchronous');
+          if (result.issues) return result;
+          output[name] = result.value;
+        }
+        return ok(output as never);
+      },
+      (recurse) => {
+        const entries = Object.entries(fields).map(([name, schema]) => ({
+          name,
+          codec: recurse(schema),
+        }));
+        return {
+          graph: {
+            defs: mergeGraphDefs(entries.map((entry) => entry.codec.graph)),
+            root: t.record(entries.map((entry) => field(entry.name, entry.codec.graph.root))),
+          },
+          fields: entries,
+          toValue: (input) =>
+            v.record(
+              entries.map((entry) =>
+                entry.codec.toValue((input as Record<string, unknown>)[entry.name]),
+              ),
+            ),
+          fromValue: (value) => {
+            if (value.tag !== 'record' || value.fields.length !== entries.length)
+              throw new TypeError('Expected the declared record');
+            return Object.fromEntries(
+              entries.map((entry, index) => [
+                entry.name,
+                entry.codec.fromValue(value.fields[index]),
+              ]),
+            );
+          },
+        };
+      },
+    ),
+
+  /** A list whose elements can be vendor-neutral markers. */
+  list: <Item extends StandardSchemaV1>(
+    item: Item,
+  ): MarkerSchema<StandardSchemaV1.InferOutput<Item>[], 'rich'> =>
+    marker(
+      (input) => {
+        if (!Array.isArray(input)) return fail('Expected a list');
+        const output: StandardSchemaV1.InferOutput<Item>[] = [];
+        for (const value of input) {
+          const result = item['~standard'].validate(value);
+          if (result instanceof Promise) return fail('List validation must be synchronous');
+          if (result.issues) return result;
+          output.push(result.value);
+        }
+        return ok(output);
+      },
+      (recurse) => {
+        const codec = recurse(item);
+        return {
+          graph: { defs: codec.graph.defs, root: t.list(codec.graph.root) },
+          listItem: codec,
+          toValue: (input) => v.list((input as unknown[]).map((value) => codec.toValue(value))),
+          fromValue: (value) => {
+            if (value.tag !== 'list') throw new TypeError('Expected a list');
+            return value.elements.map((element) => codec.fromValue(element));
+          },
+        };
+      },
+    ),
+
+  /** An unwrapped sum selected by portable rules over canonical JSON. */
+  union: <
+    const Branches extends readonly {
+      tag: string;
+      schema: StandardSchemaV1;
+      discriminator: DiscriminatorRule;
+    }[],
+  >(
+    branches: Branches,
+  ): MarkerSchema<StandardSchemaV1.InferOutput<Branches[number]['schema']>, 'rich'> => {
+    if (
+      branches.length === 0 ||
+      new Set(branches.map((branch) => branch.tag)).size !== branches.length
+    )
+      throw new TypeError('A union requires distinct branch names');
+    const authored: MarkerSchema<
+      StandardSchemaV1.InferOutput<Branches[number]['schema']>,
+      'rich'
+    > = marker(
+      (input) => {
+        const codec = compileSchema(authored);
+        const matches: unknown[] = [];
+        for (const branch of branches) {
+          const result = branch.schema['~standard'].validate(input);
+          if (result instanceof Promise || result.issues) continue;
+          try {
+            const encoded = codec.toValue(result.value);
+            if (encoded.tag === 'union' && encoded.unionTag === branch.tag)
+              matches.push(result.value);
+          } catch {
+            // A valid native body must also select this branch on the wire.
+          }
+        }
+        return matches.length === 1
+          ? ok(matches[0] as never)
+          : fail('A union value must match exactly one discriminator');
+      },
+      (recurse) => {
+        const codecs = branches.map((branch) => recurse(branch.schema));
+        const encode = (input: unknown) => {
+          const matches: SchemaValue[] = [];
+          branches.forEach((branch, index) => {
+            const validation = branch.schema['~standard'].validate(input);
+            if (validation instanceof Promise || validation.issues) return;
+            const body = codecs[index].toValue(input);
+            const json = toCanonicalJson(codecs[index].graph, codecs[index].graph.root, body);
+            const selected = branches.filter((candidate) =>
+              discriminatorMatches(candidate.discriminator, json),
+            );
+            if (selected.length === 1 && selected[0] === branch)
+              matches.push(v.union(branch.tag, body));
+          });
+          if (matches.length !== 1)
+            throw new TypeError('A union value must match exactly one discriminator');
+          return matches[0];
+        };
+        return {
+          graph: {
+            defs: mergeGraphDefs(codecs.map((codec) => codec.graph)),
+            root: schemaType({
+              tag: 'union',
+              branches: branches.map((branch, index) => ({
+                tag: branch.tag,
+                body: codecs[index].graph.root,
+                discriminator: branch.discriminator,
+                metadata: emptyMetadata(),
+              })),
+            }),
+          },
+          toValue: encode,
+          fromValue: (value) => {
+            if (value.tag !== 'union') throw new TypeError('Expected a union value');
+            const index = branches.findIndex((branch) => branch.tag === value.unionTag);
+            if (index < 0) throw new TypeError('Unknown union branch');
+            const output = codecs[index].fromValue(value.body);
+            const encoded = encode(output);
+            if (encoded.tag !== 'union' || encoded.unionTag !== value.unionTag)
+              throw new TypeError('Union tag does not match its discriminator');
+            return output;
+          },
+        };
+      },
+    );
+    return authored;
+  },
+
   // Numeric pins (f64 is the default `number`, so it is intentionally absent).
   u8: (opts?: NumericOpts) => intMarker({ tag: 'u8', min: 0n, max: 255n, big: false }, opts),
   u16: (opts?: NumericOpts) => intMarker({ tag: 'u16', min: 0n, max: 65535n, big: false }, opts),

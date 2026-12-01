@@ -79,7 +79,7 @@ describe('agent HTTP routing (Phase 6)', () => {
       [z.record(z.enum(['env', 'region']), z.string()), true],
       [s.option(z.tuple([z.string(), z.number()])), false],
       [vb.tuple([vb.string(), vb.number()]), false],
-      [vb.union([vb.string(), vb.number()]), false],
+      [s.variant({ text: vb.string(), count: vb.number() }), false],
       [z.array(z.array(z.string())), false],
       [s.text(), false],
     ] as const;

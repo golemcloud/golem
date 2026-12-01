@@ -366,19 +366,20 @@ func TestFieldDefaultIsCheckedAgainstItsField(t *testing.T) {
 	}
 }
 
-// TestUnionPicksTheFirstBranchThatFits — the tag is not in the JSON, so
-// branches are tried in declaration order.
-func TestUnionPicksTheFirstBranchThatFits(t *testing.T) {
+// Union selection follows its discriminator, even when another body fits.
+func TestUnionSelectsByDiscriminator(t *testing.T) {
 	root := typ(UnionType{Branches: []UnionBranch{
-		{Tag: "count", Body: typ(S32Type{}), Discriminator: RegexRule{Pattern: `^\d+$`}},
-		{Tag: "label", Body: typ(StringType{}), Discriminator: PrefixRule{Value: ""}},
+		{Tag: "count", Body: typ(StringType{}), Discriminator: RegexRule{Pattern: `^\d+$`}},
+		{Tag: "label", Body: typ(StringType{}), Discriminator: PrefixRule{Value: "label:"}},
 	}})
-	if got := roundTrip(t, root, `7`); got != `7` {
-		t.Errorf("a numeric union value round-tripped to %s", got)
+	if got := roundTrip(t, root, `"7"`); got != `"7"` {
+		t.Errorf("a count union value round-tripped to %s", got)
 	}
-	if got := roundTrip(t, root, `"seven"`); got != `"seven"` {
+	if got := roundTrip(t, root, `"label:seven"`); got != `"label:seven"` {
 		t.Errorf("a string union value round-tripped to %s", got)
 	}
+	mustReject(t, root, `7`, "matches no declared union branch")
+	mustReject(t, root, `"seven"`, "matches no declared union branch")
 	mustReject(t, root, `true`, "matches no declared union branch")
 }
 

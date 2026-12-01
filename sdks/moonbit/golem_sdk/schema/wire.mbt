@@ -519,6 +519,17 @@ pub fn wire_variant(
 }
 
 ///|
+pub fn wire_union(
+  tree : WireReader,
+  index : Int32,
+) -> @types.UnionValuePayload raise WireError {
+  match wire_node(tree, index) {
+    @types.SchemaValueNode::UnionValue(value) => value
+    _ => raise WireError::Invalid("expected union value")
+  }
+}
+
+///|
 pub impl IntoWire for String with fn append_wire(self, encoder) {
   encoder.push(@types.SchemaValueNode::StringValue(wire_text(self, "string")))
 }

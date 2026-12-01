@@ -38,7 +38,7 @@ import {
   v,
 } from '../internal/schema-model';
 import { SchemaCodec, SchemaWalker } from './codec';
-import { buildUnionVariantCodec, matchesSchemaType } from './union';
+import { buildDiscriminatedVariantCodec } from './union';
 import { registerSchemaWalker } from './adapter';
 import { RecursionRegistry } from './recursion';
 
@@ -238,16 +238,18 @@ function walkUnion(node: Node, reg: RecursionRegistry): SchemaCodec {
     );
   }
 
-  // Plain (non-literal) union → WIT `variant` with auto-named cases
-  // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates structurally
-  // over the compiled member types (ArkType branches are internal nodes, not
-  // Standard Schema values).
   if (branches.length === 0) throw new Error('ArkType union has no branches');
   const memberCodecs = branches.map((b) => walkNode(b, reg));
-  return buildUnionVariantCodec(
+  return buildDiscriminatedVariantCodec(
     memberCodecs,
-    (value) => memberCodecs.findIndex((c) => matchesSchemaType(c.graph.defs, c.graph.root, value)),
-    'ArkType union',
+    branches.map((branch) =>
+      Object.fromEntries(
+        (branch.inner?.structure?.inner?.required ?? []).map((entry: Node) => {
+          const node = nodeOf(entry.value);
+          return [entry.key, node.kind === 'unit' ? unitValueOf(node) : undefined];
+        }),
+      ),
+    ),
   );
 }
 

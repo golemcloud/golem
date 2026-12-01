@@ -23,6 +23,9 @@ import golem.runtime.annotations.{
   durableStreamSlot,
   endpoint,
   prompt,
+  schemaKind,
+  unionCase,
+  unwrappedPayload,
   DurabilityMode
 }
 import golem.runtime.http.DurableStreamSlotSource
@@ -62,6 +65,23 @@ private[macros] object AgentMetadataMacroTypes {
     implicit val schema: Schema[EchoResult] = Schema.derived
   }
 
+  @schemaKind("variant")
+  enum UnitVariant {
+    case disabled, enabled
+  }
+  object UnitVariant {
+    implicit val schema: Schema[UnitVariant] = Schema.derived
+  }
+
+  @schemaKind("union")
+  enum Routed {
+    @unionCase("prefix", "mail:") @unwrappedPayload case mail(address: String)
+    @unionCase("suffix", ".queue") @unwrappedPayload case queue(destination: String)
+  }
+  object Routed {
+    implicit val schema: Schema[Routed] = Schema.derived
+  }
+
   final case class Attachment[M](file: UnstructuredBinary[M])
   final case class Gallery(png: Attachment["image/png"], jpeg: Attachment["image/jpeg"])
   object Gallery {
@@ -98,6 +118,13 @@ private[macros] object AgentMetadataMacroTypes {
  */
 object AgentMetadataMacroSpec extends ZIOSpecDefault {
   import AgentMetadataMacroTypes._
+
+  @agentDefinition()
+  trait SumAgent {
+    class Id()
+    def units(value: UnitVariant): Future[UnitVariant]
+    def routed(value: Routed): Future[Routed]
+  }
 
   @agentDefinition()
   @description("Rust-style Echo agent for metadata parity")
@@ -322,6 +349,21 @@ object AgentMetadataMacroSpec extends ZIOSpecDefault {
           compiled == dynamic,
           AgentDefinitionMacro
             .generateWire[EphemeralAgent] == golem.runtime.WireAgentMetadata.fromModel(ephemeralMetadata)
+        )
+      },
+      test("explicit sum annotations agree in compiled metadata, reflection and invocation codecs") {
+        val metadata = AgentMacros.agentMetadata[SumAgent]
+        val units    = ConcreteCodec.derived[UnitVariant]
+        val routed   = ConcreteCodec.derived[Routed]
+        assertTrue(
+          AgentDefinitionMacro.generateWire[SumAgent] == golem.runtime.WireAgentMetadata.fromModel(metadata),
+          SchemaWire.schemaValueFromWit(units.encodeValue(UnitVariant.enabled)) ==
+            golem.schema.IntoSchema[UnitVariant].toValue(UnitVariant.enabled),
+          SchemaWire.schemaValueFromWit(routed.encodeValue(Routed.mail("mail:ops"))) ==
+            golem.schema.IntoSchema[Routed].toValue(Routed.mail("mail:ops")),
+          units.decode(units.encodeValue(UnitVariant.enabled)) == UnitVariant.enabled,
+          routed.decode(routed.encodeValue(Routed.mail("mail:ops"))) == Routed.mail("mail:ops"),
+          routed.decode(routed.encodeValue(Routed.queue("jobs.queue"))) == Routed.queue("jobs.queue")
         )
       },
       test("UUID parameters, outputs and fields use the native uuid schema") {

@@ -238,7 +238,7 @@ export const Char = Schema.Char.pipe(Schema.annotate({ [witTypeAnnotationKey]: "
 /**
  * Annotation key carrying the *name* of a variant case for a
  * `Schema.Union(...)` member compiled to a generic WIT `variant`. When
- * absent, the codec auto-names cases `case0..caseN`.
+ * absent, the codec rejects an unnamed payload sum.
  *
  * **Example**
  *
@@ -262,8 +262,10 @@ export const variantCaseNameAnnotationKey = "effect-golem/variantCaseName"
  * @since 1.5.0
  * @category combinators
  */
-export const withVariantCaseName = (name: string) =>
-  Schema.annotate({ [variantCaseNameAnnotationKey]: name })
+export const withVariantCaseName =
+  (name: string) =>
+  <S extends Schema.Top>(self: S): S =>
+    self.annotate({ [variantCaseNameAnnotationKey]: name }) as S
 
 /**
  * Annotation key carrying a typed-array hint: `"u8" | "i8" | "u16" | "i16"
@@ -349,6 +351,7 @@ export type WitSchemaNode =
   | { readonly tag: "fixed-list"; readonly length: number }
   | { readonly tag: "map" }
   | { readonly tag: "flags"; readonly names: ReadonlyArray<string> }
+  | { readonly tag: "variant"; readonly cases: Readonly<Record<string, Schema.Top | undefined>> }
   | {
       readonly tag: "discriminated-union"
       readonly branches: ReadonlyArray<DiscriminatedUnionBranch>
@@ -360,6 +363,44 @@ export interface DiscriminatedUnionBranch<S extends Schema.Top = Schema.Top> {
   readonly schema: S
   readonly discriminator: DiscriminatorRule
 }
+
+/**
+ * Explicitly named cases carried as `{ _tag, value }`, without implicit payload unwrapping.
+ * Payloadless cases omit `value`; an empty record or tuple is still a payload.
+ * @since 1.6.0
+ * @category schemas
+ */
+export const Variant = <const Cases extends Record<string, Schema.Top | undefined>>(
+  cases: Cases,
+) => {
+  const members = Object.entries(cases).map(([name, schema]) =>
+    schema === undefined
+      ? Schema.Struct({ _tag: Schema.Literal(name) })
+      : Schema.Struct({ _tag: Schema.Literal(name), value: schema }),
+  )
+  if (members.length === 0) throw new TypeError("A variant requires named cases")
+  return Schema.Union(members as unknown as [Schema.Top, ...Schema.Top[]]).annotate({
+    [witSchemaNodeAnnotationKey]: { tag: "variant", cases },
+  }) as unknown as Schema.Codec<
+    {
+      [Name in keyof Cases & string]: Cases[Name] extends Schema.Top
+        ? { readonly _tag: Name; readonly value: Cases[Name]["Type"] }
+        : { readonly _tag: Name }
+    }[keyof Cases & string],
+    {
+      [Name in keyof Cases & string]: Cases[Name] extends Schema.Top
+        ? { readonly _tag: Name; readonly value: Cases[Name]["Encoded"] }
+        : { readonly _tag: Name }
+    }[keyof Cases & string],
+    Exclude<Cases[keyof Cases], undefined>["DecodingServices"],
+    Exclude<Cases[keyof Cases], undefined>["EncodingServices"]
+  > &
+    WitSchemaKind<"variant">
+}
+
+/** Explicitly payloadless cases carried as strings. @since 1.6.0 @category schemas */
+export const Enum = <const Names extends readonly [string, ...string[]]>(names: Names) =>
+  Schema.Literals(names)
 
 declare const wireKind: unique symbol
 

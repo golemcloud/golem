@@ -36,7 +36,6 @@ import {
   VariantCaseType,
 } from '../internal/schema-model';
 import { SchemaCodec, SchemaWalker } from './codec';
-import { buildUnionVariantCodec, matchesSchemaType } from './union';
 import { registerSchemaWalker } from './adapter';
 import { RecursionRegistry } from './recursion';
 
@@ -377,17 +376,7 @@ function walkUnion(ast: Ast, reg: RecursionRegistry): SchemaCodec {
     return walkTaggedVariant(unwrapped, reg);
   }
 
-  // Plain (non-tagged) union → WIT `variant` with auto-named cases
-  // `case0..caseN-1`. Decode by `caseIndex`; encode disambiguates structurally
-  // over the compiled member types (Effect members are AST nodes, not Standard
-  // Schema values).
-  if (types.length === 0) throw new Error('Effect Schema.Union(...) has no members');
-  const memberCodecs = types.map((m) => walkAst(m, reg));
-  return buildUnionVariantCodec(
-    memberCodecs,
-    (value) => memberCodecs.findIndex((c) => matchesSchemaType(c.graph.defs, c.graph.root, value)),
-    'Effect Schema.Union',
-  );
+  throw new TypeError('A sum requires explicit names or rules; use s.variant or s.union');
 }
 
 /** Required string-literal `_tag` value of a `TypeLiteral`, if present. */
@@ -417,21 +406,28 @@ function walkTaggedVariant(members: Ast[], reg: RecursionRegistry): SchemaCodec 
   const variantCases: VariantCaseType[] = cases.map((c) =>
     variantCase(c.tag, c.payload?.graph.root),
   );
+  const isEnum = cases.every((c) => c.payload === undefined);
+  if (tagToIdx.size !== cases.length) throw new TypeError('Duplicate tagged sum case');
 
   return {
-    graph: { defs, root: t.variant(variantCases) },
+    graph: { defs, root: isEnum ? t.enum(cases.map((c) => c.tag)) : t.variant(variantCases) },
     toValue: (value) => {
       const obj = value as Record<string, unknown> & { _tag: string };
       const i = tagToIdx.get(obj._tag);
       if (i === undefined)
         throw new Error(`Effect tagged union: unknown _tag '${String(obj._tag)}'`);
       const c = cases[i];
+      if (isEnum) return v.enum(i);
       if (!c.payload) return v.variant(i, undefined);
       const { _tag, ...rest } = obj;
       void _tag;
       return v.variant(i, c.payload.toValue(rest));
     },
     fromValue: (sv) => {
+      if (isEnum) {
+        if (sv.tag !== 'enum' || !cases[sv.caseIndex]) throw new TypeError('Unknown enum case');
+        return { _tag: cases[sv.caseIndex].tag };
+      }
       const vv = sv as Extract<SchemaValue, { tag: 'variant' }>;
       const c = cases[vv.caseIndex];
       if (!c.payload || vv.payload === undefined) return { _tag: c.tag };

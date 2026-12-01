@@ -36,6 +36,7 @@ pub struct TypeAttrs {
     pub deprecated: Option<DeprecatedMarker>,
     pub role: Option<String>,
     pub union: bool,
+    pub sum_kind: Option<SumKind>,
     /// `#[schema(transparent)]` — newtype tuple structs with exactly one
     /// field delegate to the inner type instead of getting a graph slot.
     pub transparent: bool,
@@ -48,6 +49,31 @@ pub struct TypeAttrs {
     /// emission. Mutually exclusive with `#[schema(union)]`.
     pub adjacent_tag: Option<String>,
     pub adjacent_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SumKind {
+    Enum,
+    Variant,
+}
+
+impl TypeAttrs {
+    pub fn emits_enum(&self, data: &syn::DataEnum) -> syn::Result<bool> {
+        let all_unit = !data.variants.is_empty()
+            && data
+                .variants
+                .iter()
+                .all(|v| matches!(v.fields, syn::Fields::Unit));
+        match self.sum_kind {
+            Some(SumKind::Enum) if !all_unit => Err(syn::Error::new_spanned(
+                data.enum_token,
+                "schema kind `enum` requires nonempty, payloadless cases",
+            )),
+            Some(SumKind::Enum) => Ok(true),
+            Some(SumKind::Variant) => Ok(false),
+            None => Ok(all_unit),
+        }
+    }
 }
 
 /// Strategy for default field / case naming.
@@ -340,13 +366,20 @@ pub struct FieldEqualsRaw {
     pub literal: Option<String>,
 }
 
-pub fn parse_type_attrs(attrs: &[Attribute]) -> syn::Result<TypeAttrs> {
+pub fn parse_type_attrs(input: &syn::DeriveInput) -> syn::Result<TypeAttrs> {
+    let attrs = &input.attrs;
     let mut out = TypeAttrs::default();
     for attr in attrs.iter().filter(|a| a.path().is_ident(SCHEMA_ATTR)) {
         let metas = nested_metas(attr)?;
         for meta in metas {
             apply_type_meta(&mut out, &meta)?;
         }
+    }
+    if out.sum_kind.is_some() && (!matches!(input.data, syn::Data::Enum(_)) || out.union) {
+        return Err(syn::Error::new_spanned(
+            input,
+            "schema kind requires a non-union Rust enum",
+        ));
     }
     if out.union && (out.adjacent_tag.is_some() || out.adjacent_content.is_some()) {
         return Err(syn::Error::new(
@@ -452,6 +485,24 @@ fn apply_type_meta(out: &mut TypeAttrs, meta: &NestedMeta) -> syn::Result<()> {
                 "example" => out.example.push(value),
                 "deprecated" => out.deprecated = Some(DeprecatedMarker::Message(value)),
                 "role" => out.role = Some(value),
+                "kind" => {
+                    let kind = match value.as_str() {
+                        "enum" => SumKind::Enum,
+                        "variant" => SumKind::Variant,
+                        _ => {
+                            return Err(syn::Error::new_spanned(
+                                nv,
+                                "schema kind must be `enum` or `variant`",
+                            ));
+                        }
+                    };
+                    if out.sum_kind.replace(kind).is_some() {
+                        return Err(syn::Error::new_spanned(
+                            nv,
+                            "schema kind is specified more than once",
+                        ));
+                    }
+                }
                 "rename_all" => {
                     out.rename_all = RenameAll::from_string(&value, nv.span())?;
                 }
