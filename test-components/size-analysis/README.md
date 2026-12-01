@@ -97,7 +97,9 @@ The buckets add up to the uploaded file:
   are split into SDK, dependencies and user code in proportion to the rollup module map. The
   snapshot bucket is the uploaded component's data growth over that reference. It excludes source
   storage already assigned to the bundle; it is not the entire memory image written by Wizer.
-  Changes to names or other sections during injection remain in the runtime bucket, not the bundle.
+  Growth of the memory section counts with the data, because its minimum page count is sized to
+  hold the data and a larger minimum can need a longer encoding. Changes to names or other
+  sections during injection remain in the runtime bucket, not the bundle.
   Optimized builds pass source to the initializer directly, so the reference is not their input.
   Quick builds match the injected reference and have no snapshot bucket.
 - Scala: runtime, one bundle bucket and the snapshot.

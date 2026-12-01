@@ -206,10 +206,10 @@ async fn spawn_inference_server(
     Ok((server, port, handle))
 }
 
-fn jump_count(oplog: &[PublicOplogEntryWithIndex]) -> usize {
+fn revert_count(oplog: &[PublicOplogEntryWithIndex]) -> usize {
     oplog
         .iter()
-        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Jump(_)))
+        .filter(|entry| matches!(entry.entry, PublicOplogEntry::Revert(_)))
         .count()
 }
 
@@ -352,7 +352,7 @@ async fn recover_concurrent_post(
     .await?;
     assert_eq!(server.post_count.load(Ordering::SeqCst), 1);
     assert_eq!(server.get_count.load(Ordering::SeqCst), 1);
-    assert_eq!(jump_count(&before_crash), 0);
+    assert_eq!(revert_count(&before_crash), 0);
 
     if corrupt_recording && !before_first_chunk {
         timeout(Duration::from_secs(20), async {
@@ -531,7 +531,7 @@ fn assert_call_local_recovery(run: &RecoveredRun) {
         );
     }
     assert_eq!(
-        jump_count(&run.oplog),
+        revert_count(&run.oplog),
         0,
         "call-local recovery must not roll back any history"
     );
@@ -989,22 +989,21 @@ async fn retained_upload_reader_reconstructs_after_delivery_in_later_invocation(
     Ok(())
 }
 
-/// The `Start`s that a store task of one invocation records while a later invocation drives it.
-/// They carry the invocation id of the spawning invocation, and their `driver` names the
-/// driving one.
-fn driven_starts(
+/// The `Start`s that a store task of one invocation records after a later invocation started.
+/// They carry the invocation id of the spawning invocation.
+fn resumed_starts(
     oplog: &[PublicOplogEntryWithIndex],
     spawner: OplogIndex,
-    driver_started: OplogIndex,
-) -> Vec<(OplogIndex, Option<OplogIndex>)> {
+    later_started: OplogIndex,
+) -> Vec<OplogIndex> {
     oplog
         .iter()
-        .filter(|entry| entry.oplog_index > driver_started)
+        .filter(|entry| entry.oplog_index > later_started)
         .filter_map(|entry| match &entry.entry {
             PublicOplogEntry::Start(start)
                 if start.invocation_id.is_some_and(|id| id.anchor == spawner) =>
             {
-                Some((entry.oplog_index, start.driver))
+                Some(entry.oplog_index)
             }
             _ => None,
         })
@@ -1013,7 +1012,7 @@ fn driven_starts(
 
 #[test]
 #[test_r::timeout("3m")]
-async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
+async fn retained_upload_reader_resumes_in_the_consuming_invocation_and_replays(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     _tracing: &Tracing,
@@ -1085,14 +1084,10 @@ async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
         .map(|entry| entry.oplog_index)
         .collect();
     let (retaining, releasing) = (started[started.len() - 2], started[started.len() - 1]);
-    let driven = driven_starts(&oplog, retaining, releasing);
+    let resumed = resumed_starts(&oplog, retaining, releasing);
     assert!(
-        !driven.is_empty(),
-        "a store task of the retaining invocation records a Start while the releasing one drives it"
-    );
-    assert!(
-        driven.iter().all(|(_, driver)| *driver == Some(releasing)),
-        "every Start a resumed store task records names its driving invocation: {driven:?}"
+        !resumed.is_empty(),
+        "a store task of the retaining invocation records a Start after the releasing one started"
     );
     executor.check_oplog_is_queryable(&worker_id).await?;
     let recorded_end = oplog.last().expect("the oplog is not empty").oplog_index;
@@ -1118,9 +1113,8 @@ async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
         1,
         "reconstruction must not resend the completed upload"
     );
-    // Replay claims every driven `Start` for the invocation that drives the replayed task and
-    // fails on another recorded driver (`a_claim_driven_by_another_invocation_is_a_divergence`),
-    // so the fresh invocation runs only after the recorded drivers validated.
+    // Replay claims every `Start` the resumed store task recorded under its spawning invocation,
+    // so the fresh invocation runs only after those claims validated.
     let replayed = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     let appended: Vec<_> = replayed
         .iter()
@@ -1130,7 +1124,7 @@ async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
         appended
             .iter()
             .any(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFinished(_))),
-        "the fresh invocation finishes after the replay of the driven Starts"
+        "the fresh invocation finishes after the replay of the resumed Starts"
     );
     assert!(
         appended
@@ -1139,9 +1133,9 @@ async fn retained_upload_reader_records_the_consuming_invocation_as_driver(
         "replay records no failure: {appended:?}"
     );
     assert_eq!(
-        driven_starts(&replayed, retaining, recorded_end),
-        vec![],
-        "replay records no driven Start again"
+        resumed_starts(&replayed, retaining, recorded_end),
+        Vec::<OplogIndex>::new(),
+        "replay records no resumed Start again"
     );
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
@@ -1398,7 +1392,7 @@ async fn post_crash_corrupt_recording_completes_original_scope_with_typed_loss(
             .incomplete
             .is_empty()
     );
-    assert_eq!(jump_count(&run.oplog), 0);
+    assert_eq!(revert_count(&run.oplog), 0);
     assert_eq!(run.result_after_replay, Ok(full_success()));
     assert_eq!((run.after_replay.posts, run.after_replay.gets), (2, 2));
     Ok(())
@@ -1438,7 +1432,7 @@ async fn post_crash_corrupt_recording_delivers_loss_through_a_new_first_child(
             .incomplete
             .is_empty()
     );
-    assert_eq!(jump_count(&run.oplog), 0);
+    assert_eq!(revert_count(&run.oplog), 0);
     assert_eq!(run.result_after_replay, Ok(full_success()));
     assert_eq!((run.after_replay.posts, run.after_replay.gets), (2, 2));
     Ok(())
@@ -1527,7 +1521,7 @@ async fn incomplete_send_resumes_a_body_kept_open_until_response_read(
         partition_starts(&oplog, "http::client::send").counts(),
         (0, 1, 0)
     );
-    assert_eq!(jump_count(&oplog), 0);
+    assert_eq!(revert_count(&oplog), 0);
     drop(executor);
     server.abort();
     Ok(())

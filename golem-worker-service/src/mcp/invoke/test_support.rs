@@ -868,6 +868,7 @@ impl WorkerClient for RecordingWorkerClient {
     async fn lookup_invocations(
         &self,
         _: &AgentId,
+        _: &golem_common::model::IdempotencyScope,
         _: &IdempotencyKey,
         _: Option<String>,
         _: EnvironmentId,
@@ -1229,6 +1230,7 @@ impl InvocationHarness {
             methods,
             dependencies: vec![],
             mode: agent_mode,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
             config: vec![],

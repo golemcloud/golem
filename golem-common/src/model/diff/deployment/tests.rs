@@ -560,6 +560,8 @@ fn remote_host_tool_without_release_identity_is_rejected() {
 #[test]
 fn remote_tool_identity_hash_ignores_the_plugin_installer() {
     let plugin = InstalledPlugin {
+        installation_id: Default::default(),
+        installation_name: "test-installation".to_string(),
         environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
         priority: PluginPriority(0),
         parameters: BTreeMap::from([("level".to_string(), "info".to_string())]),

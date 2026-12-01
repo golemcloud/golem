@@ -983,7 +983,6 @@ fn agent_get_renders_the_failure_class_and_divergence_of_a_failed_update() {
                     parent_start_index: None,
                     invocation_id: None,
                     observational_owner: None,
-                    driver: None,
                     carries_request: true,
                     request: None,
                 }),
@@ -1323,6 +1322,8 @@ fn sample_component_view() -> crate::model::component::ComponentView {
                     value: typed_schema_string("component-config-secret"),
                 }],
                 plugins: vec![golem_common::model::component::InstalledPlugin {
+                    installation_id: Default::default(),
+                    installation_name: "test-installation".to_string(),
                     environment_plugin_grant_id:
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             uuid::Uuid::nil(),
@@ -1499,6 +1500,7 @@ fn sample_agent_type_schema(
         }],
         dependencies: vec![],
         mode: golem_common::model::agent::AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: golem_common::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
         config: vec![golem_common::schema::agent::AgentConfigDeclarationSchema {
@@ -1587,6 +1589,7 @@ fn sample_component_layer_properties() -> crate::model::app::ComponentLayerPrope
         (
             crate::model::cascade::property::vec::VecMergeMode::Append,
             vec![crate::model::app_raw::PluginInstallation {
+                installation_name: "test-installation".to_string(),
                 account: None,
                 name: "plugin".to_string(),
                 version: "1.0.0".to_string(),
@@ -1681,7 +1684,7 @@ fn sample_diff_provision_config(
             golem_common::base_model::json::NormalizedJsonValue(json!(config_secret)),
         )]),
         files_by_path: BTreeMap::new(),
-        plugins_by_grant_id: BTreeMap::new(),
+        plugins_by_installation_name: BTreeMap::new(),
         initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
             lower_positive: Vec::new(),
             lower_negative: Vec::new(),
@@ -1710,12 +1713,8 @@ fn cli_output_schema_validates_schema_native_secret_outputs() {
         secret_type: golem_common::schema::SchemaGraph::anonymous(
             golem_common::schema::SchemaType::string(),
         ),
-        secret_value: Some(
-            golem_common::schema::ExternalSchemaValue::try_from(
-                golem_common::schema::SchemaValue::String("super-secret".to_string()),
-            )
-            .unwrap(),
-        ),
+        has_value: true,
+        destinations: vec!["https://example.com".to_string()],
     };
 
     let outputs = vec![
@@ -1765,8 +1764,9 @@ fn cli_output_schema_validates_schema_native_secret_outputs() {
             .unwrap_or(&output);
 
         assert_eq!(secret_view["secretType"]["root"]["kind"], json!("string"));
-        assert_eq!(secret_view["secretValue"]["kind"], json!("string"));
-        assert_eq!(secret_view["secretValue"]["value"], json!("***"));
+        assert_eq!(secret_view["hasValue"], json!(true));
+        assert_eq!(secret_view["destinations"], json!(["https://example.com"]));
+        assert!(secret_view.get("secretValue").is_none());
     }
 }
 
@@ -1823,7 +1823,6 @@ fn agent_oplog_structured_output_exposes_secret_metadata_without_stdout_bytes() 
             function_name: "golem::entity::invoke".to_string(),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(request),
             durable_function_type: PublicDurableFunctionType::WriteLocal(Empty {}),
             span_started: None,
@@ -2936,9 +2935,9 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
     use golem_common::base_model::retry_policy::{
         ApiImmediatePolicy, ApiPredicate, ApiPredicateTrue, ApiRetryPolicy,
     };
+    use golem_common::model::component::PluginInstallationId;
     use golem_common::model::component::{ComponentRevision, PluginPriority};
     use golem_common::model::environment::EnvironmentId;
-    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
     use golem_common::model::invocation_context::{SpanId, TraceId};
     use golem_common::model::oplog::public_oplog_entry::*;
     use golem_common::model::oplog::*;
@@ -2978,7 +2977,8 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
 
     fn plugin(priority: i32) -> PluginInstallationDescription {
         PluginInstallationDescription {
-            environment_plugin_grant_id: EnvironmentPluginGrantId::new(),
+            installation_id: PluginInstallationId::new(),
+            installation_name: format!("generated-installation-{priority}"),
             plugin_priority: PluginPriority(priority),
             plugin_name: "generated-plugin".to_string(),
             plugin_version: "1.0.0".to_string(),
@@ -3163,6 +3163,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         logical_invocation: InvocationId(Uuid::from_u128(4)),
         observation: StreamConsumerObservation::Guest {
             parent_start_index: Some(OplogIndex::from_u64(4)),
+            invocation: None,
         },
         ordinal: 0,
         read_attempt_ordinal: 2,
@@ -3176,6 +3177,7 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
     let attachment_reobservation = ToolAttachmentReadObservation {
         observation: StreamConsumerObservation::Guest {
             parent_start_index: Some(OplogIndex::from_u64(6)),
+            invocation: None,
         },
         read_attempt_ordinal: 1,
         reobserves: Some(OplogIndex::from_u64(5)),
@@ -3234,7 +3236,6 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             function_name: "wasi:keyvalue/store.{get}".to_string(),
             invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 3)),
             observational_owner: Some(OplogIndex::from_u64(2)),
-            driver: None,
             request: Some(typed_string_value("request")),
             durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
             span_started: Some(PublicSpanStarted {
@@ -3323,15 +3324,13 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             invocation_id: InvocationId(Uuid::from_u128(7)),
             consumed_fuel: 23,
         }),
+        PublicOplogEntry::FilesystemOrderingPoint(FilesystemOrderingPointParams {
+            timestamp: timestamp(),
+            anchor: OplogIndex::from_u64(3),
+            point: 1,
+        }),
         PublicOplogEntry::RecoverySucceeded(RecoverySucceededParams {
             timestamp: timestamp(),
-        }),
-        PublicOplogEntry::Jump(JumpParams {
-            timestamp: timestamp(),
-            jump: OplogRegion {
-                start: OplogIndex::from_u64(1),
-                end: OplogIndex::from_u64(2),
-            },
         }),
         PublicOplogEntry::Interrupted(InterruptedParams {
             timestamp: timestamp(),
@@ -3429,7 +3428,6 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                         parent_start_index: None,
                         invocation_id: None,
                         observational_owner: None,
-                        driver: None,
                         carries_request: false,
                         request: None,
                     },
@@ -3447,7 +3445,6 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
                             ordinal: 1,
                         }),
                         observational_owner: Some(OplogIndex::from_u64(20)),
-                        driver: None,
                         carries_request: true,
                         request: None,
                     },
@@ -3603,10 +3600,12 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
         }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: timestamp(),
+            invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 2)),
             policy: retry_policy,
         }),
         PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
             timestamp: timestamp(),
+            invocation_id: None,
             name: "generated-retry".to_string(),
         }),
         PublicOplogEntry::AgentInvocationFinished(AgentInvocationFinishedParams {
@@ -3851,6 +3850,7 @@ fn arb_agent_type() -> BoxedStrategy<golem_common::schema::agent::AgentTypeSchem
                     methods,
                     dependencies,
                     mode,
+                    serial: true,
                     http_mount,
                     snapshotting,
                     config,
@@ -7147,6 +7147,7 @@ fn arb_manifest_plugin_installation() -> BoxedStrategy<crate::model::app_raw::Pl
     )
         .prop_map(|(account, name, version, parameters)| {
             crate::model::app_raw::PluginInstallation {
+                installation_name: "test-installation".to_string(),
                 account,
                 name,
                 version,
@@ -7305,6 +7306,8 @@ fn arb_installed_plugin() -> BoxedStrategy<golem_common::model::component::Insta
                 oplog_processor_component_revision,
             )| {
                 golem_common::model::component::InstalledPlugin {
+                    installation_id: Default::default(),
+                    installation_name: "test-installation".to_string(),
                     environment_plugin_grant_id:
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             environment_plugin_grant_id,
@@ -7467,7 +7470,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                                         },
                                     ),
                                 )]),
-                                plugins_by_grant_id: BTreeMap::new(),
+                                plugins_by_installation_name: BTreeMap::new(),
                                 initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
                                     lower_negative: Vec::new(),
                                     lower_positive: Vec::new(),
@@ -7492,6 +7495,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                         source: "./fixture.tar".into(),
                         package_digest: format!("sha256:{}", "12".repeat(32)),
                         layer_digest: format!("sha256:{}", "34".repeat(32)),
+                        tool_guest_names: BTreeMap::new(),
                     }),
                     agent_types: BTreeMap::from_iter([
                         (
@@ -7530,7 +7534,7 @@ fn arb_deployment_diff() -> BoxedStrategy<golem_common::model::diff::DeploymentD
                                         },
                                     ),
                                 )]),
-                                plugins_by_grant_id: BTreeMap::new(),
+                                plugins_by_installation_name: BTreeMap::new(),
                                 initial_permissions: golem_common::model::diff::AgentTypeInitialPermission {
                                     lower_negative: Vec::new(),
                                     lower_positive: Vec::new(),
@@ -9256,9 +9260,10 @@ fn arb_secret() -> BoxedStrategy<golem_client::model::AgentSecretDto> {
         proptest::collection::vec(arb_small_string(), 1..4),
         arb_small_u64(),
         arb_secret_type_and_value(),
+        proptest::collection::vec(arb_small_string(), 0..4),
     )
         .prop_map(
-            |(id, environment_id, path, revision, (secret_type, secret_value))| {
+            |(id, environment_id, path, revision, (secret_type, secret_value), destinations)| {
                 golem_client::model::AgentSecretDto {
                     id: golem_common::model::agent_secret::AgentSecretId(id),
                     environment_id: golem_common::model::environment::EnvironmentId(environment_id),
@@ -9266,9 +9271,8 @@ fn arb_secret() -> BoxedStrategy<golem_client::model::AgentSecretDto> {
                     revision: golem_common::model::agent_secret::AgentSecretRevision::new(revision)
                         .expect("generated revision should be valid"),
                     secret_type,
-                    secret_value: secret_value.map(|value| {
-                        golem_common::schema::ExternalSchemaValue::try_from(value).unwrap()
-                    }),
+                    has_value: secret_value.is_some(),
+                    destinations,
                 }
             },
         )

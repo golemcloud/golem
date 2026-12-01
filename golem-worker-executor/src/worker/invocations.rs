@@ -19,7 +19,8 @@ use crate::worker::*;
 use golem_common::model::oplog::OplogErrorKind;
 use golem_common::model::{
     AgentStatus, AgentStatusRecord, InvocationEnd, InvocationId, InvocationOperation,
-    InvocationRequestKey, InvocationResultPosition, OplogIndex, PendingInvocationRef, Timestamp,
+    InvocationRequestKey, InvocationResultPosition, OplogIndex, PendingInvocationRef,
+    RunningInvocation, RunningPhase, Timestamp,
 };
 use std::collections::HashMap;
 
@@ -98,8 +99,15 @@ impl InvocationListEntry {
 
     /// The entry of the running invocation, with the same rules as the result lookup: a retry
     /// marker of the running invocation is not its result while the agent can still retry it.
-    fn of_running(status: &AgentStatusRecord) -> Option<Self> {
-        let running = status.running.as_ref()?;
+    fn of_running(status: &AgentStatusRecord, running: &RunningInvocation) -> Option<Self> {
+        let RunningPhase::Executing {
+            last_change,
+            last_change_at,
+            ..
+        } = running.phase()
+        else {
+            return None;
+        };
         let state = match status.status {
             AgentStatus::Failed if status.last_error_kind != Some(OplogErrorKind::Recovery) => {
                 InvocationState::Failed
@@ -111,12 +119,12 @@ impl InvocationListEntry {
             _ => InvocationState::Running,
         };
         Some(Self {
-            key: running.key,
-            operation: running.request.operation.clone(),
+            key: *running.key(),
+            operation: running.request().operation.clone(),
             state,
-            accepted_at: Some(running.request.accepted_at.rounded()),
-            changed_at: running.last_change_at.rounded(),
-            last_change: running.last_change,
+            accepted_at: Some(running.request().accepted_at.rounded()),
+            changed_at: last_change_at.rounded(),
+            last_change: *last_change,
         })
     }
 }
@@ -410,11 +418,12 @@ pub(crate) fn merge_invocations(
     standalone_invocation_id: Option<InvocationId>,
 ) -> Vec<InvocationListEntry> {
     let mut entries: Vec<InvocationListEntry> = Vec::new();
-    if let Some(running) = &status.running
-        && !answered(&results, &running.key)
-    {
-        results.remove(&running.key);
-        if let Some(entry) = InvocationListEntry::of_running(status) {
+    for running in status.running.executing() {
+        if answered(&results, running.key()) {
+            continue;
+        }
+        results.remove(running.key());
+        if let Some(entry) = InvocationListEntry::of_running(status, running) {
             entries.push(entry);
         }
     }
@@ -423,7 +432,7 @@ pub(crate) fn merge_invocations(
     for pending in &status.pending_invocations {
         if let Some(key) = pending.idempotency_key
             && !results.contains_key(&key)
-            && status.current_idempotency_key() != Some(&key)
+            && !status.is_executing(&key)
         {
             entries.push(InvocationListEntry::of_pending(key, pending, now));
         }

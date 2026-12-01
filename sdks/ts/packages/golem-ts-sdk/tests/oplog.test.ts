@@ -14,7 +14,8 @@ describe('oplog checkpoint enrichment', () => {
       val: {
         timestamp: { seconds: 1700000000n, nanoseconds: 0 },
         plugin: {
-          environmentPluginGrantId: { uuid: { highBits: 0n, lowBits: 3n } },
+          installationId: { uuid: { highBits: 0n, lowBits: 3n } },
+          installationName: 'audit',
           pluginPriority: 0,
           pluginName: 'processor',
           pluginVersion: '1.0',

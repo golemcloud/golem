@@ -276,6 +276,11 @@ async fn test_deleted_environment_default_card_revoke_returns_not_found(deps: &D
 }
 
 #[test]
+async fn test_environment_default_card_ref_names_its_owner_account(deps: &Deps) {
+    crate::repo::common::test_environment_default_card_ref_names_its_owner_account(deps).await;
+}
+
+#[test]
 async fn test_deleted_environment_default_card_is_not_reported_existing(deps: &Deps) {
     crate::repo::common::test_deleted_environment_default_card_is_not_reported_existing(deps).await;
 }

@@ -309,6 +309,10 @@ impl PublicOplogEntry {
                 Self::string_match("CompletionDelivered", &[], query_path, query)
                     || Self::string_match("completion-delivered", &[], query_path, query)
             }
+            PublicOplogEntry::FilesystemOrderingPoint(_) => {
+                Self::string_match("FilesystemOrderingPoint", &[], query_path, query)
+                    || Self::string_match("filesystem-ordering-point", &[], query_path, query)
+            }
             PublicOplogEntry::AgentInvocationStarted(params) => {
                 Self::string_match("agentinvocationstarted", &[], query_path, query)
                     || Self::string_match("invoke", &[], query_path, query)
@@ -436,7 +440,6 @@ impl PublicOplogEntry {
                 Self::string_match("recoverysucceeded", &[], query_path, query)
                     || Self::string_match("recovery-succeeded", &[], query_path, query)
             }
-            PublicOplogEntry::Jump(_params) => Self::string_match("jump", &[], query_path, query),
             PublicOplogEntry::Interrupted(_params) => {
                 Self::string_match("interrupted", &[], query_path, query)
             }
@@ -828,7 +831,9 @@ impl PublicOplogEntry {
             SchemaValue::Char(v) => {
                 Self::string_match(&v.to_string(), path_stack, query_path, query)
             }
-            SchemaValue::String(v) => Self::string_match(v, path_stack, query_path, query),
+            SchemaValue::String(v) | SchemaValue::Json(v) => {
+                Self::string_match(v, path_stack, query_path, query)
+            }
             SchemaValue::Record { fields } => {
                 if let SchemaType::Record {
                     fields: field_types,

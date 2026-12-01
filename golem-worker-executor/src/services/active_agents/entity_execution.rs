@@ -58,7 +58,7 @@ impl EntityFence<'_> {
         for slot in entities {
             slot.wait_drained().await;
         }
-        self.operations.drain_owner_failure_lanes().await;
+        self.operations.remove_owner_failure_operations();
         debug!(%owner_id, "Fenced entity bodies drained");
     }
 }
@@ -296,8 +296,8 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
     ///
     /// Call-surface adapters resolve and pin the activation, append the owner-oplog Start, and then
     /// enter here with its invocation scope. Middleware chain dispatch uses the same hook
-    /// recursively for each layer and the underlying tool; it does not instantiate Stores, acquire
-    /// the owner lane, or register slots itself.
+    /// recursively for each layer and the underlying tool; it does not instantiate Stores, register
+    /// in the owner lane's call graph, or register slots itself.
     pub fn start_entity_invocation<R, F, Finalize, Finalized>(
         &self,
         parent: OwnerInvocationId,
@@ -357,7 +357,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
         scope: EntityInvocationScope,
         owner_component_metadata: Arc<golem_service_base::model::component::Component>,
         mode: EntityCallMode,
-        ticket: OwnerInvocationTicket,
+        graph_registration: OwnerInvocationRegistration,
         invoke: F,
         finalize: Finalize,
     ) -> Result<EntityInvocationHandle<R>, WorkerExecutorError>
@@ -384,111 +384,8 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
             self.executor_tasks.clone(),
             scope,
             mode,
-            ticket,
+            graph_registration,
             invoke,
-            finalize,
-        )
-    }
-
-    /// Starts a sidecar after its operation has already registered and acquired the existing owner
-    /// lane node. The operation retains that permit until its durable terminal is committed.
-    pub(crate) fn start_pre_acquired_entity_invocation<R, F, Finalize, Finalized>(
-        &self,
-        scope: EntityInvocationScope,
-        owner_component_metadata: Arc<golem_service_base::model::component::Component>,
-        mode: EntityCallMode,
-        invoke: F,
-        finalize: Finalize,
-    ) -> Result<EntityInvocationHandle<R>, WorkerExecutorError>
-    where
-        R: Send + 'static,
-        F: EntityInvocationBody<Ctx, R>,
-        Finalize:
-            FnOnce(Result<EntityBodyOutcome<R>, WorkerExecutorError>) -> Finalized + Send + 'static,
-        Finalized:
-            Future<Output = Result<EntityBodyOutcome<R>, WorkerExecutorError>> + Send + 'static,
-    {
-        if !self.accepting_entities.load(Ordering::Acquire) {
-            return Err(WorkerExecutorError::runtime(
-                "Entity admission is fenced by owner lifecycle",
-            ));
-        }
-        if scope.owner_id() != &self.owner_id {
-            return Err(WorkerExecutorError::runtime(
-                "Entity invocation scope does not belong to the active owner",
-            ));
-        }
-        let slot = self.entity_slot_if_accepting(scope.invocation_id().entity())?;
-        let host = InstanceHost::new_entity(
-            &self.primary(),
-            scope.activation(),
-            slot.clone(),
-            owner_component_metadata,
-        )?;
-        start_pre_acquired_entity_invocation(
-            host,
-            slot,
-            self.execution().lane(),
-            self.execution().suspension(),
-            self.executor_tasks.clone(),
-            scope,
-            mode,
-            invoke,
-            finalize,
-        )
-    }
-
-    pub(crate) fn start_native_entity_invocation<R, Run, Finalize, Finalized>(
-        &self,
-        parent: Option<OwnerInvocationId>,
-        scope: EntityInvocationScope,
-        mode: EntityCallMode,
-        run: Run,
-        finalize: Finalize,
-    ) -> Result<EntityInvocationHandle<R>, WorkerExecutorError>
-    where
-        R: Send + 'static,
-        Run: Send + 'static,
-        Run: for<'a> FnOnce(
-            EntityInvocationScope,
-            &'a crate::worker::entity_slot::EntitySlotRegistration,
-            tokio_util::sync::CancellationToken,
-        ) -> Pin<
-            Box<
-                dyn Future<
-                        Output = (
-                            Result<EntityBodyOutcome<R>, WorkerExecutorError>,
-                            Option<Box<dyn RetainedEntityStore>>,
-                        ),
-                    > + Send
-                    + 'a,
-            >,
-        >,
-        Finalize:
-            FnOnce(Result<EntityBodyOutcome<R>, WorkerExecutorError>) -> Finalized + Send + 'static,
-        Finalized:
-            Future<Output = Result<EntityBodyOutcome<R>, WorkerExecutorError>> + Send + 'static,
-    {
-        if !self.accepting_entities.load(Ordering::Acquire) {
-            return Err(WorkerExecutorError::runtime(
-                "Entity admission is fenced by owner lifecycle",
-            ));
-        }
-        if scope.owner_id() != &self.owner_id {
-            return Err(WorkerExecutorError::runtime(
-                "Entity invocation scope does not belong to the active owner",
-            ));
-        }
-        let slot = self.entity_slot_if_accepting(scope.invocation_id().entity())?;
-        start_native_entity_invocation(
-            slot,
-            self.execution().lane(),
-            self.execution().suspension(),
-            self.executor_tasks.clone(),
-            parent,
-            scope,
-            mode,
-            run,
             finalize,
         )
     }
@@ -497,7 +394,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
         &self,
         scope: EntityInvocationScope,
         mode: EntityCallMode,
-        ticket: OwnerInvocationTicket,
+        graph_registration: OwnerInvocationRegistration,
         run: Run,
         finalize: Finalize,
     ) -> Result<EntityInvocationHandle<R>, WorkerExecutorError>
@@ -532,7 +429,7 @@ impl<Ctx: WorkerCtx> ActiveAgent<Ctx> {
             self.executor_tasks.clone(),
             scope,
             mode,
-            ticket,
+            graph_registration,
             run,
             finalize,
         )
