@@ -571,8 +571,9 @@ fn projected_helper_keeps_defs_reachable_from_secret_inner() {
     });
     let value = SchemaValue::Secret(SecretValuePayload {
         secret_id: uuid::Uuid::nil(),
+        environment_id: uuid::Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: None,
-        version: 0,
         resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
         category: None,
     });

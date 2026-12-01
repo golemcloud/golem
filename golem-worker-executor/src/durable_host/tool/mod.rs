@@ -121,7 +121,8 @@ pub use operation::{
 use crate::durable_host::authorization::targets::tool_target;
 use crate::durable_host::concurrent::{
     CallReplayOutcome, Cancellable, DurableCallSession, NotCancellable,
-    authorize_live_permissions_at_serialized_access, reserve_invocation_id_before_await,
+    authorize_live_permissions_at_serialized_access,
+    authorize_live_permissions_at_serialized_access_with, reserve_invocation_id_before_await,
 };
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::durable_host::durable_session::{

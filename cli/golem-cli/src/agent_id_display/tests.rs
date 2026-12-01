@@ -771,8 +771,9 @@ fn capability_values_render_as_redacted_in_every_language() {
     let secret_ty = SchemaType::secret(SecretSpec::default());
     let secret_val = SchemaValue::Secret(SecretValuePayload {
         secret_id: uuid::Uuid::nil(),
+        environment_id: uuid::Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["shhh-do-not-log".to_string()]),
-        version: 0,
         resolved_at: jiff::Timestamp::UNIX_EPOCH,
         category: None,
     });

@@ -21,6 +21,14 @@ pub(super) fn host_response_to_public_value(
         HostResponse::EntityInvocation(HostResponseEntityInvocation { result: Ok(value) }) => {
             Ok(value)
         }
+        HostResponse::SecretDisguised(mut response) => {
+            if let Ok(mapping) = &mut response.result {
+                mapping.redact_stand_in();
+            }
+            HostResponse::SecretDisguised(response)
+                .into_typed_schema_value()
+                .map_err(|error| error.to_string())
+        }
         response => response
             .into_typed_schema_value()
             .map_err(|error| error.to_string()),
@@ -962,6 +970,12 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     reason,
                 },
             )),
+            OplogEntry::SecretStandInCreated { timestamp, mapping } => Ok(
+                PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+                    timestamp,
+                    secret: format!("‹secret {}›", mapping.path.join(".")),
+                }),
+            ),
             OplogEntry::CardDerived {
                 timestamp,
                 card,

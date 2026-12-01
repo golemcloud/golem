@@ -304,8 +304,9 @@ mod host_managed_redaction_tests {
             SchemaGraph::anonymous(SchemaType::secret(Default::default())),
             SchemaValue::Secret(SecretValuePayload {
                 secret_id: uuid::Uuid::nil(),
+                environment_id: uuid::Uuid::nil().into(),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                 config_key: Some(vec!["credential".to_string()]),
-                version: 7,
                 resolved_at: JiffTimestamp::UNIX_EPOCH,
                 category: None,
             }),

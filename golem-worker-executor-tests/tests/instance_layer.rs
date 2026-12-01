@@ -125,6 +125,29 @@ struct FixedSecretsEnvironmentStateService {
 
 #[async_trait]
 impl EnvironmentStateService for FixedSecretsEnvironmentStateService {
+    async fn get_environment_owner(
+        &self,
+        environment_id: golem_common::model::environment::EnvironmentId,
+    ) -> Result<
+        Option<golem_common::model::card::owner::EnvironmentOwnerPattern>,
+        WorkerExecutorError,
+    > {
+        if !self
+            .secrets
+            .values()
+            .any(|secret| secret.environment_id == environment_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            golem_common::model::card::owner::EnvironmentOwnerPattern::Environment {
+                account: "test@golem".into(),
+                application: "test-app".try_into().unwrap(),
+                environment: "test-env".try_into().unwrap(),
+            },
+        ))
+    }
+
     async fn get_agent_deployment(
         &self,
         _environment: golem_common::model::environment::EnvironmentId,
@@ -1200,7 +1223,7 @@ async fn gol838_retained_replay_preparation_is_helped_or_fails_closed(
     Ok(())
 }
 
-async fn initialize_entity(
+pub(crate) async fn initialize_entity(
     instance: &Instance,
     store: &mut Store<TestWorkerCtx>,
     parsed_agent_id: &ParsedAgentKey,
@@ -1277,7 +1300,7 @@ async fn invoke_sleep_p3(
     Ok(())
 }
 
-async fn invoke_entity_method(
+pub(crate) async fn invoke_entity_method(
     instance: &Instance,
     store: &mut Store<TestWorkerCtx>,
     parsed_agent_id: &ParsedAgentKey,
@@ -1846,7 +1869,7 @@ async fn finish_entity_boundary(
     Ok(())
 }
 
-fn middleware_activation(
+pub(crate) fn middleware_activation(
     executable: ExecutableTarget,
     middleware_name: ToolMiddlewareName,
 ) -> EntityActivation {
@@ -2402,8 +2425,9 @@ async fn incomplete_tool_config_tail_reauthorizes_without_rejecting_recorded_rep
     let expected_plaintext = encode_graph(&SchemaGraph::anonymous(SchemaType::string()))?;
     let secret_snapshot = SecretValuePayload {
         secret_id: secret_id.0,
+        environment_id: context.default_environment_id.0.into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["walletSecret".to_string()]),
-        version: AgentSecretRevision::INITIAL.get(),
         resolved_at: jiff::Timestamp::now(),
         category: None,
     };
@@ -2688,8 +2712,9 @@ async fn run_incomplete_tool_reveal_tail_reauthorization(
     let expected = encode_graph(&SchemaGraph::anonymous(SchemaType::string()))?;
     let snapshot = SecretValuePayload {
         secret_id: secret_id.0,
+        environment_id: context.default_environment_id.0.into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["walletSecret".to_string()]),
-        version: AgentSecretRevision::INITIAL.get(),
         resolved_at: jiff::Timestamp::now(),
         category: None,
     };

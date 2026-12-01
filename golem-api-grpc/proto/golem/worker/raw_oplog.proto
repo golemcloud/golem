@@ -84,7 +84,13 @@ message RawOplogEntry {
     RawToolAttachmentControlParameters tool_attachment_control = 68;
     RawSpanClosedParameters span_closed = 69;
     RawMemorySizeReconciledParameters memory_size_reconciled = 71;
+    RawSecretStandInCreatedParameters secret_stand_in_created = 73;
   }
+}
+
+message RawSecretStandInCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  bytes mapping = 2;
 }
 
 // Empty message used for timestamp-only oplog variants.

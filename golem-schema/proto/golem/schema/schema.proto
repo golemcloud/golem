@@ -427,9 +427,22 @@ message UnionValue {
 message SecretValue {
   golem.common.UUID secret_id = 1;
   StringList config_key = 2;
-  uint64 version = 3;
   DatetimeValue resolved_at = 4;
   optional string category = 5;
+  golem.common.UUID environment_id = 6;
+  SecretOwner owner = 7;
+}
+
+message SecretOwner {
+  message Agent {
+    golem.common.UUID agent_id = 1;
+    golem.common.UUID fingerprint = 2;
+  }
+  oneof owner {
+    golem.common.Empty environment = 1;
+    Agent agent = 2;
+    string tool_name = 3;
+  }
 }
 
 message QuotaTokenValue {

@@ -2134,8 +2134,9 @@ fn agent_invocation_result_redacted_debug_hides_capability_material() {
                 SchemaValue::String("svc".to_string()),
                 SchemaValue::Secret(SecretValuePayload {
                     secret_id: uuid::Uuid::nil(),
+                    environment_id: uuid::Uuid::nil().into(),
+                    owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                     config_key: None,
-                    version: 0,
                     resolved_at: jiff::Timestamp::new(0, 0).unwrap(),
                     category: None,
                 }),

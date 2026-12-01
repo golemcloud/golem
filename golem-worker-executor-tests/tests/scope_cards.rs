@@ -14,12 +14,16 @@
 
 use crate::Tracing;
 use crate::durability::assert_snapshot_recovery_loaded;
+use crate::instance_layer::{
+    activation, initialize_entity, invoke_entity_method, middleware_activation,
+    owner_component_metadata, run_synchronous_entity_invocation,
+};
 use crate::tool_discovery::deployment_state;
 use async_trait::async_trait;
 
 use golem_common::base_model::oplog::QueuedCardEvent;
-use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent::{AgentConfigEntryDto, RevertToOplogIndex, RevertWorkerTarget};
+use golem_common::model::agent::{AgentTypeName, ParsedAgentKey};
 use golem_common::model::agent_secret::{
     AgentSecretId, AgentSecretReadMode, AgentSecretRevision, AgentSecretRevisionSelector,
     CanonicalAgentSecretPath,
@@ -29,8 +33,13 @@ use golem_common::model::card::{
     PolymorphicPermissionPattern, StoredCard, parse_permission_fields,
     parse_polymorphic_permission,
 };
-use golem_common::model::component::ComponentId;
+use golem_common::model::component::{ComponentDto, ComponentId};
+use golem_common::model::entity::{
+    AgentEntity, ExecutableTarget, FilesystemCapability, ToolMiddlewareName,
+};
 use golem_common::model::oplog::host_functions::HostFunctionName;
+use golem_common::model::oplog::payload::HostResponseSecretDisguised;
+use golem_common::model::oplog::payload::types::SecretEgressError;
 use golem_common::model::oplog::types::{SerializableP3SocketErrorCode, SerializableRpcError};
 use golem_common::model::oplog::{
     HostRequest, HostRequestGolemRpcCreate, HostResponse, HostResponseFileSystemStat,
@@ -39,8 +48,10 @@ use golem_common::model::oplog::{
     HostResponsePermissionCheck, OplogEntry, OplogIndex, PublicOplogEntry,
     PublicOplogEntryWithIndex, PublicQueuedCardEvent,
 };
+use golem_common::model::tool::ToolName;
 use golem_common::model::{
-    AgentId, AgentStatus, IdempotencyKey, OwnedAgentId, PendingCardEventRef, PromiseId,
+    AgentId, AgentInvocationResult, AgentStatus, IdempotencyKey, OwnedAgentId, PendingCardEventRef,
+    PromiseId,
 };
 use golem_common::schema::{FromSchema, SchemaGraph, SchemaType, SchemaValue};
 use golem_common::{agent_key, data_value};
@@ -56,6 +67,7 @@ use golem_worker_executor::services::card::{
 };
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor::services::oplog::OplogOps;
+use golem_worker_executor::workerctx::WorkerCtx;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides, TestWorkerExecutor,
@@ -161,7 +173,7 @@ fn is_not_permitted(error: &str) -> bool {
 }
 
 #[derive(Default)]
-struct ScopeCardAuthority {
+pub(crate) struct ScopeCardAuthority {
     revoked: AtomicBool,
     check_cards_count: AtomicUsize,
     create_card_count: AtomicUsize,
@@ -262,7 +274,7 @@ impl ScopeCardAuthority {
         self.root_card().map(|card| card.card_id())
     }
 
-    fn add_card(&self, card: StoredCard) {
+    pub(crate) fn add_card(&self, card: StoredCard) {
         self.additional_cards
             .write()
             .expect("additional-card lock poisoned")
@@ -446,8 +458,8 @@ impl ScopeCardAuthority {
     }
 }
 
-struct ScopeCardService {
-    authority: Arc<ScopeCardAuthority>,
+pub(crate) struct ScopeCardService {
+    pub(crate) authority: Arc<ScopeCardAuthority>,
 }
 
 fn card_is_expired(card: &StoredCard) -> bool {
@@ -609,7 +621,7 @@ async fn start_scope_card_executor(
     .await
 }
 
-fn configure_scope_card_root(
+pub(crate) fn configure_scope_card_root(
     authority: &ScopeCardAuthority,
     component: &golem_common::model::component::ComponentDto,
     agent_id: &golem_common::model::agent::ParsedAgentKey,
@@ -8311,23 +8323,19 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
         secret_type: SchemaGraph::anonymous(SchemaType::string()),
         secret_value: Some(SchemaValue::String(secret_value.to_string())),
     });
-    let executor = start_with_overrides(
-        deps,
-        &context,
-        TestExecutorOverrides {
-            create_card_service: Some(Arc::new({
-                let authority = authority.clone();
-                move || {
-                    Arc::new(ScopeCardService {
-                        authority: authority.clone(),
-                    })
-                }
-            })),
-            environment_state_service: Some(environment_state_service.clone()),
-            ..Default::default()
-        },
-    )
-    .await?;
+    let make_overrides = || TestExecutorOverrides {
+        create_card_service: Some(Arc::new({
+            let authority = authority.clone();
+            move || {
+                Arc::new(ScopeCardService {
+                    authority: authority.clone(),
+                })
+            }
+        })),
+        environment_state_service: Some(environment_state_service.clone()),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, make_overrides()).await?;
 
     let denied_component = executor
         .component_dep(&context.default_environment_id, agent_sdk_rust)
@@ -8386,7 +8394,7 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
         .await?;
     let allowed_agent = agent_key!("SecretHandleAgent", "allowed-secret-reveal");
     configure_scope_card_root(&authority, &allowed_component, &allowed_agent)?;
-    executor
+    let allowed_id = executor
         .start_agent(&allowed_component.id, allowed_agent.clone())
         .await?;
     authority.reset_check_cards_count();
@@ -8407,6 +8415,97 @@ async fn secret_reveal_authorizes_before_secret_revision_lookup(
         "stable secret authorization must not refresh card authority"
     );
     assert_eq!(environment_state_service.agent_secret_revision_calls(), 1);
+
+    // An infrastructure outage may reconstruct authority, but must not record a denial.
+    let lookups_before = environment_state_service.environment_owner_calls();
+    environment_state_service.fail_next_environment_owner_lookups(1);
+    let retried = executor
+        .invoke_and_await_agent(
+            &allowed_component,
+            &allowed_agent,
+            "reveal_secret_result",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(retried, Ok(secret_value.to_string()));
+    assert!(environment_state_service.environment_owner_calls() >= lookups_before + 2);
+
+    let reveal_start = executor
+        .get_oplog(&allowed_id, OplogIndex::INITIAL)
+        .await?
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.function_name == HostFunctionName::GolemSecretsReveal.to_string() =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("successful reveal has no durable Start"))?;
+    executor
+        .revert(
+            &allowed_id,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: reveal_start,
+            }),
+        )
+        .await?;
+    drop(executor);
+    environment_state_service.fail_next_environment_owner_lookups(1);
+    let executor = start_with_overrides(deps, &context, make_overrides()).await?;
+    let repaired = executor
+        .invoke_and_await_agent(
+            &allowed_component,
+            &allowed_agent,
+            "secret_id_result",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert!(
+        repaired.is_ok(),
+        "incomplete reveal must recover: {repaired:?}"
+    );
+    let repaired_end = executor
+        .get_oplog(&allowed_id, reveal_start)
+        .await?
+        .into_iter()
+        .find_map(|entry| match entry.entry {
+            PublicOplogEntry::End(end) if end.start_index == reveal_start => end.response,
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("recovery did not finish the reveal"))?;
+    let repaired_end = golem_common::model::oplog::payload::HostResponseSecretRevealed::from_value(
+        repaired_end.value(),
+    )?;
+    assert!(
+        repaired_end.result.is_ok(),
+        "outage was recorded as a denial"
+    );
+
+    let fetches_before = environment_state_service.agent_secret_revision_calls();
+    environment_state_service.remove_environment_owner(context.default_environment_id);
+    let absent = executor
+        .invoke_and_await_agent(
+            &allowed_component,
+            &allowed_agent,
+            "reveal_secret_result",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert!(
+        absent
+            .as_ref()
+            .is_err_and(|error| error.contains("Unavailable"))
+    );
+    assert_eq!(
+        environment_state_service.agent_secret_revision_calls(),
+        fetches_before
+    );
     Ok(())
 }
 
@@ -8600,6 +8699,8 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
         .await?
         .into_typed::<Result<String, String>>()?;
     assert_eq!(before_restart, Ok(secret_digest.to_string()));
+    let owners_before_restart = environment_state_service.environment_owner_calls();
+    assert!(owners_before_restart > 0);
     assert_eq!(
         authority.check_cards_count(),
         0,
@@ -8609,7 +8710,7 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
     assert_eq!(
         environment_state_service.agent_secret_revision_lookups(),
         vec![(
-            AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+            AgentSecretRevisionSelector::Current,
             AgentSecretReadMode::Live,
         )],
     );
@@ -8640,6 +8741,11 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
 
     assert_eq!(after_restart, Ok(secret_digest.to_string()));
     assert_eq!(
+        environment_state_service.environment_owner_calls(),
+        owners_before_restart + 1,
+        "completed reveal replay must not resolve current environment ownership",
+    );
+    assert_eq!(
         authority.check_cards_count(),
         1,
         "snapshot reconstruction must not perform an extra authorization"
@@ -8653,14 +8759,1447 @@ async fn snapshot_restores_admitted_secret_handle_without_reauthorization(
     assert_eq!(
         environment_state_service.agent_secret_revision_lookups(),
         vec![
-            (pinned, AgentSecretReadMode::Live),
+            (
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live
+            ),
             (pinned, AgentSecretReadMode::Historical),
-            (pinned, AgentSecretReadMode::Live),
+            (
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live
+            ),
         ],
         "the persisted success uses Historical; each new reveal uses Live",
     );
     let oplog = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
     assert!(!serde_json::to_string(&oplog)?.contains(secret_value));
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn one_secret_handle_selects_each_live_revision_and_replays_recorded_revisions(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let environments = Arc::new(TestEnvironmentStateService::default());
+    let mut secret = AgentSecret {
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
+        id: AgentSecretId::new(),
+        environment_id: context.default_environment_id,
+        path: CanonicalAgentSecretPath(vec!["secretPath".into()]),
+        revision: AgentSecretRevision::INITIAL,
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: Some(SchemaValue::String("first-revision".into())),
+    };
+    environments.set_agent_secret(secret.clone());
+    let overrides = TestExecutorOverrides {
+        environment_state_service: Some(environments.clone()),
+        configure: Some(Arc::new(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+        })),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, wasm)
+        .store()
+        .await?;
+    let agent = agent_key!("SecretHandleAgent", "revision-rotation");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let metadata = executor
+        .invoke_and_await_agent(&component, &agent, "secret_metadata_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert!(metadata.unwrap().contains("version: None"));
+    let identity = executor
+        .invoke_and_await_agent(&component, &agent, "secret_id_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    let release = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "disguise_cancellation_promise",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<PromiseId>()?;
+    let key = IdempotencyKey::fresh();
+    let input = data_value!(release.clone());
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            "reveal_across_rotation",
+            input.clone(),
+        )
+        .await?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            if history.iter().any(|entry| match &entry.entry {
+                PublicOplogEntry::End(end) => end
+                    .response
+                    .as_ref()
+                    .and_then(|response| {
+                        golem_common::model::oplog::payload::HostResponseSecretRevealed::from_value(
+                            response.value(),
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|response| response.result.is_ok()),
+                _ => false,
+            }) {
+                break anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    executor
+        .wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(20))
+        .await?;
+
+    secret.revision = secret.revision.next()?;
+    secret.secret_value = Some(SchemaValue::String("second-revision".into()));
+    environments.set_agent_secret(secret.clone());
+    executor
+        .complete_promise(&worker.environment_id, &release, vec![1])
+        .await?;
+    let result = executor
+        .invoke_and_await_agent_with_key(&component, &agent, &key, "reveal_across_rotation", input)
+        .await?
+        .into_typed::<Vec<Result<String, String>>>()?;
+    assert_eq!(
+        result,
+        vec![Ok("first-revision".into()), Ok("second-revision".into())]
+    );
+
+    secret.revision = secret.revision.next()?;
+    secret.secret_value = Some(SchemaValue::String("third-revision".into()));
+    environments.set_agent_secret(secret);
+    let before_restart = environments.agent_secret_revision_lookups().len();
+    drop(executor);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let fresh = executor
+        .invoke_and_await_agent(&component, &agent, "reveal_secret_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(fresh, Ok("third-revision".into()));
+    let restored_identity = executor
+        .invoke_and_await_agent(&component, &agent, "secret_id_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert_eq!(
+        identity, restored_identity,
+        "rotation must not change the held secret identity"
+    );
+    let metadata = executor
+        .invoke_and_await_agent(&component, &agent, "secret_metadata_result", data_value!())
+        .await?
+        .into_typed::<Result<String, String>>()?;
+    assert!(metadata.unwrap().contains("version: None"));
+    assert_eq!(
+        &environments.agent_secret_revision_lookups()[before_restart..],
+        &[
+            (
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                AgentSecretReadMode::Historical
+            ),
+            (
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL.next()?),
+                AgentSecretReadMode::Historical
+            ),
+            (
+                AgentSecretRevisionSelector::Current,
+                AgentSecretReadMode::Live
+            ),
+        ],
+        "completed reveals re-materialize their own revisions, not today's current value"
+    );
+    let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let revisions = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) => end
+                .response
+                .as_ref()
+                .and_then(|response| {
+                    golem_common::model::oplog::payload::HostResponseSecretRevealed::from_value(
+                        response.value(),
+                    )
+                    .ok()
+                })
+                .and_then(|response| response.result.ok()),
+            _ => None,
+        })
+        .map(AgentSecretRevision::get)
+        .collect::<Vec<_>>();
+    assert_eq!(revisions, vec![0, 1, 2]);
+    Ok(())
+}
+
+struct SecretDisguiseFixture {
+    context: TestContext,
+    authority: Arc<ScopeCardAuthority>,
+    environments: Arc<TestEnvironmentStateService>,
+    snapshots: SnapshotPolicy,
+    executor: TestWorkerExecutor,
+    component: ComponentDto,
+    agent: ParsedAgentKey,
+    worker: OwnedAgentId,
+}
+
+impl SecretDisguiseFixture {
+    fn overrides(
+        authority: Arc<ScopeCardAuthority>,
+        environments: Arc<TestEnvironmentStateService>,
+        snapshots: SnapshotPolicy,
+    ) -> TestExecutorOverrides {
+        TestExecutorOverrides {
+            configure: Some(Arc::new(move |config| {
+                config.oplog.default_snapshotting = snapshots.clone();
+                config.oplog.max_operations_before_commit = u64::MAX;
+                config.agent_status_flush.enabled = false;
+            })),
+            create_card_service: Some(Arc::new(move || {
+                Arc::new(ScopeCardService {
+                    authority: authority.clone(),
+                })
+            })),
+            environment_state_service: Some(environments),
+            ..Default::default()
+        }
+    }
+
+    async fn new(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        wasm: &PrecompiledComponent,
+        snapshots: SnapshotPolicy,
+    ) -> anyhow::Result<Self> {
+        let context = TestContext::new(last_unique_id);
+        let authority = Arc::new(ScopeCardAuthority::default());
+        let environments = Arc::new(TestEnvironmentStateService::default());
+        environments.set_agent_secret(AgentSecret {
+            owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+            destinations: vec![],
+            id: AgentSecretId::new(),
+            environment_id: context.default_environment_id,
+            path: CanonicalAgentSecretPath(vec!["secretPath".into()]),
+            revision: AgentSecretRevision::INITIAL,
+            secret_type: SchemaGraph::anonymous(SchemaType::string()),
+            secret_value: Some(SchemaValue::String("never-disguised-plaintext".into())),
+        });
+        let executor = crate::fork::start_with_local_resume_and(
+            deps,
+            &context,
+            Self::overrides(authority.clone(), environments.clone(), snapshots.clone()),
+        )
+        .await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, wasm)
+            .unique()
+            .without_default_host_permissions("SecretHandleAgent")
+            .update_agent_provision_config("SecretHandleAgent", |config| {
+                config
+                    .initial_permissions
+                    .lower_bound
+                    .positive
+                    .extend([config_permission("*"), secret_permission("hold", "*")]);
+            })
+            .store()
+            .await?;
+        let agent = agent_key!("SecretHandleAgent", "disguise-recovery");
+        configure_scope_card_root(&authority, &component, &agent)?;
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        Ok(Self {
+            context,
+            authority,
+            environments,
+            snapshots,
+            executor,
+            component,
+            agent,
+            worker,
+        })
+    }
+
+    async fn restart(self, deps: &WorkerExecutorTestDependencies) -> anyhow::Result<Self> {
+        let Self {
+            context,
+            authority,
+            environments,
+            snapshots,
+            executor,
+            component,
+            agent,
+            worker,
+        } = self;
+        drop(executor);
+        let executor = crate::fork::start_with_local_resume_and(
+            deps,
+            &context,
+            Self::overrides(authority.clone(), environments.clone(), snapshots.clone()),
+        )
+        .await?;
+        Ok(Self {
+            context,
+            authority,
+            environments,
+            snapshots,
+            executor,
+            component,
+            agent,
+            worker,
+        })
+    }
+
+    async fn disguise(&self, count: u32) -> anyhow::Result<Vec<String>> {
+        self.executor
+            .invoke_and_await_agent(
+                &self.component,
+                &self.agent,
+                "disguise_secret_results",
+                data_value!(count),
+            )
+            .await?
+            .into_typed::<Vec<Result<String, String>>>()?
+            .into_iter()
+            .map(|result| result.map_err(anyhow::Error::msg))
+            .collect()
+    }
+
+    async fn assert_history(&self, mapping_count: usize) -> anyhow::Result<()> {
+        self.executor
+            .wait_for_status(&self.worker, AgentStatus::Idle, Duration::from_secs(20))
+            .await?;
+        let entries = self.executor.stored_oplog(&self.worker.agent_id).await;
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+                .count(),
+            mapping_count
+        );
+        for (position, entry) in entries.iter().enumerate() {
+            if matches!(
+                entry,
+                OplogEntry::Start {
+                    function_name: HostFunctionName::GolemSecretsDisguise,
+                    ..
+                }
+            ) {
+                let index = OplogIndex::from_u64(position as u64 + 1);
+                assert_eq!(entries.iter().filter(|entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == index)).count(), 1, "every settled disguise Start has one End");
+            }
+        }
+        assert_eq!(
+            self.environments.agent_secret_revision_calls(),
+            0,
+            "disguise checks hold without fetching secret material"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_refuses_tool_and_middleware_guests_without_using_owner_authority(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let token = fixture.disguise(1).await?.remove(0);
+    fixture.assert_history(1).await?;
+    let active = fixture
+        .executor
+        .active_agent(&fixture.worker)
+        .await
+        .unwrap();
+    let metadata =
+        owner_component_metadata(&active, fixture.component.id, fixture.component.revision).await?;
+    let executable = ExecutableTarget::new(fixture.component.id, fixture.component.revision);
+    let tool = ToolName::try_from("disguise-probe").unwrap();
+    let middleware = ToolMiddlewareName::try_from("disguise-probe").unwrap();
+    let occurrences = [
+        (
+            AgentEntity::Tool(tool.clone()),
+            activation(
+                executable.clone(),
+                "test:disguise-probe",
+                fixture.agent.agent_type.clone(),
+                tool,
+                fixture.context.account_id,
+                FilesystemCapability::Incapable,
+            ),
+        ),
+        (
+            AgentEntity::ToolMiddleware(middleware.clone()),
+            middleware_activation(executable, middleware),
+        ),
+    ];
+    for (entity, activation) in occurrences {
+        let environments = fixture.environments.clone();
+        let result = run_synchronous_entity_invocation(
+            &active,
+            metadata.clone(),
+            &fixture.worker,
+            &entity,
+            Arc::new(activation),
+            move |instance, store, caller| {
+                Box::pin(async move {
+                    let agent = store.data().parsed_agent_id().unwrap();
+                    initialize_entity(instance, store, &agent, caller.clone()).await?;
+                    let lookups = environments.environment_owner_calls();
+                    let result = invoke_entity_method(
+                        instance,
+                        store,
+                        &agent,
+                        caller,
+                        "disguise_secret_results",
+                        data_value!(1_u32).value().clone(),
+                    )
+                    .await?;
+                    assert_eq!(environments.environment_owner_calls(), lookups);
+                    Ok(result)
+                })
+            },
+        )
+        .await?;
+        let AgentInvocationResult::AgentMethod { output } = result else {
+            panic!("entity guest did not return a method result: {result:?}");
+        };
+        let results = Vec::<Result<String, String>>::from_value(&output)?;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_err(), "entity guest must observe refusal");
+    }
+    assert_eq!(fixture.disguise(1).await?, vec![token]);
+    fixture.assert_history(1).await?;
+    let history = fixture
+        .executor
+        .get_oplog(&fixture.worker, OplogIndex::INITIAL)
+        .await?;
+    let refusals = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::End(end) => end.response.as_ref(),
+            _ => None,
+        })
+        .filter_map(|response| HostResponseSecretDisguised::from_value(response.value()).ok())
+        .filter_map(|response| response.result.err())
+        .collect::<Vec<_>>();
+    assert_eq!(refusals, vec![SecretEgressError::UnsupportedInvocation; 2]);
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_creator_cancellation_keeps_the_commit_owned_until_settlement(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for with_waiter in [false, true] {
+        let fixture =
+            SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled)
+                .await?;
+        let release = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &fixture.agent,
+                "disguise_cancellation_promise",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<PromiseId>()?;
+        let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+        let mut commit = fixture
+            .executor
+            .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
+                matches!(entry, OplogEntry::SecretStandInCreated { .. })
+            })
+            .await;
+        let mut calling = Box::pin(fixture.executor.invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "disguise_cancel_creator",
+            data_value!(release.clone(), with_waiter),
+        ));
+        tokio::select! {
+            _ = commit.entered() => {}
+            result = &mut calling => panic!("disguise finished before its commit: {result:?}"),
+        }
+        let mut completing = Box::pin(fixture.executor.complete_promise(
+            &fixture.component.environment_id,
+            &release,
+            vec![1],
+        ));
+        let canceled = async {
+            loop {
+                let event = events.recv().await.expect("guest event stream stays open");
+                if let Ok(golem_common::model::AgentEvent::StdOut { bytes, .. }) =
+                    golem_common::model::AgentEvent::try_from(event)
+                    && String::from_utf8_lossy(&bytes).contains("disguise creator canceled")
+                {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(canceled);
+        let mut completion_finished = false;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! {
+                _ = &mut canceled => {}
+                result = &mut completing => {
+                    result?;
+                    completion_finished = true;
+                    (&mut canceled).await;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        if with_waiter {
+            assert!(
+                futures::poll!(&mut calling).is_pending(),
+                "a follower must not observe an uncommitted token"
+            );
+        }
+        commit.release();
+        if !completion_finished {
+            (&mut completing).await?;
+        }
+        drop(completing);
+        let (canceled, follower) = calling
+            .await?
+            .into_typed::<(bool, Option<Result<String, String>>)>()?;
+        assert!(canceled, "the real guest dropped its initiating future");
+        if with_waiter {
+            assert_eq!(follower, Some(Ok(fixture.disguise(1).await?.remove(0))));
+        } else {
+            assert_eq!(follower, None);
+        }
+        fixture
+            .executor
+            .wait_for_status(&fixture.worker, AgentStatus::Idle, Duration::from_secs(20))
+            .await?;
+        let entries = fixture
+            .executor
+            .stored_oplog(&fixture.worker.agent_id)
+            .await;
+        let mapping_index = entries
+            .iter()
+            .position(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+            .unwrap();
+        let settlement_index = entries
+            .iter()
+            .rposition(|entry| matches!(entry, OplogEntry::AgentInvocationSettled { .. }))
+            .unwrap();
+        assert!(
+            mapping_index < settlement_index,
+            "the Store-owned mint is part of the invocation drain"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| matches!(entry, OplogEntry::Cancelled { .. }))
+        );
+        let token = fixture.disguise(1).await?.remove(0);
+        let fixture = fixture.restart(deps).await?;
+        assert_eq!(fixture.disguise(1).await?, vec![token]);
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_concurrent_commit_precedes_observation_and_survives_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+    let mut commit = fixture
+        .executor
+        .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
+            matches!(entry, OplogEntry::SecretStandInCreated { .. })
+        })
+        .await;
+    let mut disguising = Box::pin(fixture.disguise(3));
+    tokio::select! {
+        _ = commit.entered() => {}
+        result = &mut disguising => panic!("disguise returned before its mapping commit: {result:?}"),
+    }
+    assert!(futures::poll!(&mut disguising).is_pending());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(event) = events.recv().await {
+                if let Ok(golem_common::model::AgentEvent::StdOut { bytes, .. }) =
+                    golem_common::model::AgentEvent::try_from(event)
+                    && String::from_utf8_lossy(&bytes).contains("disguise call completed")
+                {
+                    return;
+                }
+            }
+            panic!("guest event stream ended while its commit was blocked");
+        })
+        .await
+        .is_err(),
+        "no individual call may complete before the shared mapping commit"
+    );
+    assert!(
+        !fixture
+            .executor
+            .stored_oplog(&fixture.worker.agent_id)
+            .await
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+    );
+    commit.release();
+    let tokens = disguising.await?;
+    assert_eq!(tokens.len(), 3);
+    assert!(
+        tokens.iter().all(|token| token == &tokens[0]),
+        "concurrent authorized calls share one committed token"
+    );
+    fixture.assert_history(1).await?;
+    let owner_lookups = fixture.environments.environment_owner_calls();
+    let fixture = fixture.restart(deps).await?;
+    let saved = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Option<String>>()?;
+    assert_eq!(saved, Some(tokens[0].clone()));
+    assert_eq!(
+        fixture.environments.environment_owner_calls(),
+        owner_lookups,
+        "completed disguise replay performs no current authority lookup"
+    );
+    assert_eq!(fixture.disguise(1).await?, vec![tokens[0].clone()]);
+    fixture.assert_history(1).await?;
+    fixture
+        .executor
+        .queue_card_revocation(
+            &fixture.worker.agent_id,
+            fixture.authority.root_card_id().expect("fixture root card"),
+        )
+        .await?;
+    let refused = fixture
+        .disguise(1)
+        .await
+        .expect_err("live reuse must check hold again");
+    assert!(refused.to_string().contains("HoldDenied"));
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_snapshot_callbacks_refuse_mints_and_reuse_committed_tokens(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture = SecretDisguiseFixture::new(
+        last_unique_id,
+        deps,
+        wasm,
+        SnapshotPolicy::EveryNInvocation { count: 1 },
+    )
+    .await?;
+    let initial = crate::hot_update::wait_for_snapshot_after(
+        &fixture.executor,
+        &fixture.worker,
+        OplogIndex::INITIAL,
+    )
+    .await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "check_disguise_during_snapshots",
+            data_value!(),
+        )
+        .await?;
+    crate::hot_update::wait_for_snapshot_after(&fixture.executor, &fixture.worker, initial).await?;
+    fixture.assert_history(0).await?;
+    let fixture = fixture.restart(deps).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+    let saved = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Option<String>>()?;
+    assert_eq!(saved, None);
+    assert_snapshot_recovery_loaded(&mut events).await;
+    fixture.assert_history(0).await?;
+    let token = fixture.disguise(1).await?.remove(0);
+    let mint_index = fixture
+        .executor
+        .stored_oplog(&fixture.worker.agent_id)
+        .await
+        .iter()
+        .position(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+        .map(|position| OplogIndex::from_u64(position as u64 + 1))
+        .unwrap();
+    crate::hot_update::wait_for_snapshot_after(&fixture.executor, &fixture.worker, mint_index)
+        .await?;
+    let fixture = fixture.restart(deps).await?;
+    let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+    let saved = fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Option<String>>()?;
+    assert_eq!(saved, Some(token.clone()));
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert_eq!(fixture.disguise(1).await?, vec![token]);
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_snapshot_and_retained_suffix_preserve_the_mapping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for restore_before_mint in [false, true] {
+        let fixture = SecretDisguiseFixture::new(
+            last_unique_id,
+            deps,
+            wasm,
+            SnapshotPolicy::EveryNInvocation { count: 1 },
+        )
+        .await?;
+        let initial_snapshot = crate::hot_update::wait_for_snapshot_after(
+            &fixture.executor,
+            &fixture.worker,
+            OplogIndex::INITIAL,
+        )
+        .await?;
+        let token = fixture.disguise(1).await?.remove(0);
+        let mint_snapshot = crate::hot_update::wait_for_snapshot_after(
+            &fixture.executor,
+            &fixture.worker,
+            initial_snapshot,
+        )
+        .await?;
+        if restore_before_mint {
+            fixture
+                .executor
+                .reject_automatic_snapshots(&fixture.worker.agent_id, [mint_snapshot])
+                .await?;
+        }
+        let fixture = fixture.restart(deps).await?;
+        let mut events = fixture.executor.capture_output(&fixture.worker).await?;
+        let saved = fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &fixture.agent,
+                "saved_secret_stand_in",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<Option<String>>()?;
+        assert_snapshot_recovery_loaded(&mut events).await;
+        assert_eq!(
+            saved,
+            Some(token.clone()),
+            "snapshot memory or its replayed suffix restores the observed token"
+        );
+        assert_eq!(fixture.disguise(1).await?, vec![token]);
+        fixture.assert_history(1).await?;
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_repairs_a_lost_end_using_the_committed_mapping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let (entered, release) = fixture.executor.gate_next_oplog_function_end(
+        &fixture.worker.agent_id,
+        HostFunctionName::GolemSecretsDisguise,
+        true,
+    );
+    let invocation = fixture.disguise(3);
+    let lose_end = async {
+        entered
+            .await
+            .expect("disguise reaches its End after committing the mapping");
+        let mappings = fixture
+            .executor
+            .stored_oplog(&fixture.worker.agent_id)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                OplogEntry::SecretStandInCreated { mapping, .. } => Some(mapping),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mappings.len(), 1);
+        let token = mappings[0].stand_in.clone();
+        release.send(()).expect("the unrecorded End is still gated");
+        token
+    };
+    let (tokens, committed_token) = tokio::join!(invocation, lose_end);
+    assert_eq!(
+        tokens?,
+        vec![committed_token; 3],
+        "repair must not mint a second token after the committed hint"
+    );
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_restart_before_hint_commit_discards_the_pending_token(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let mut gate = fixture
+        .executor
+        .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
+            matches!(entry, OplogEntry::SecretStandInCreated { .. })
+        })
+        .await;
+    let key = IdempotencyKey::fresh();
+    fixture
+        .executor
+        .invoke_agent_with_key(
+            &fixture.component,
+            &fixture.agent,
+            &key,
+            "disguise_secret_results",
+            data_value!(3u32),
+        )
+        .await?;
+    gate.entered().await;
+    let OplogEntry::SecretStandInCreated { mapping, .. } = gate.entry() else {
+        panic!("expected a pending mapping hint");
+    };
+    assert!(
+        !fixture
+            .executor
+            .stored_oplog(&fixture.worker.agent_id)
+            .await
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+    );
+    gate.abort();
+    let stopped = fixture
+        .executor
+        .shutdown_and_wait_for_invocation_loops()
+        .await
+        .expect_err("the injected pre-commit storage failure stops the status actor");
+    assert!(
+        stopped
+            .to_string()
+            .contains("test checkpoint abandoned at executor shutdown"),
+        "unexpected shutdown failure: {stopped:#}"
+    );
+    drop(gate);
+    let fixture = fixture.restart(deps).await?;
+    let results = fixture
+        .executor
+        .invoke_and_await_agent_with_key(
+            &fixture.component,
+            &fixture.agent,
+            &key,
+            "disguise_secret_results",
+            data_value!(3u32),
+        )
+        .await?
+        .into_typed::<Vec<Result<String, String>>>()?;
+    assert_eq!(results.len(), 3);
+    let token = results[0].as_ref().unwrap();
+    assert_ne!(
+        token, &mapping.stand_in,
+        "the uncommitted reservation was discarded with its Store"
+    );
+    assert_eq!(results, vec![Ok(token.clone()); 3]);
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_read_only_refuses_mint_but_reuses_a_committed_mapping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let read_only = async || {
+        fixture
+            .executor
+            .invoke_and_await_agent(
+                &fixture.component,
+                &fixture.agent,
+                "disguise_secret_read_only",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<Vec<Result<String, String>>>()
+    };
+    let refused = read_only().await?;
+    assert_eq!(refused.len(), 1);
+    assert!(
+        refused[0]
+            .as_ref()
+            .unwrap_err()
+            .contains("StandInUnavailable")
+    );
+    fixture.assert_history(0).await?;
+    let token = fixture.disguise(1).await?.remove(0);
+    assert_eq!(read_only().await?, vec![Ok(token)]);
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_committed_end_replays_before_completion_delivery(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+    let mut gate = fixture
+        .executor
+        .gate_next_call_end(&fixture.worker.agent_id, true)
+        .await;
+    let key = IdempotencyKey::fresh();
+    fixture
+        .executor
+        .invoke_agent_with_key(
+            &fixture.component,
+            &fixture.agent,
+            &key,
+            "disguise_secret_results",
+            data_value!(1u32),
+        )
+        .await?;
+    gate.entered().await;
+    let start = gate.start_index();
+    let entries = fixture
+        .executor
+        .stored_oplog(&fixture.worker.agent_id)
+        .await;
+    assert!(matches!(
+        &entries[start.as_u64() as usize - 1],
+        OplogEntry::Start {
+            function_name: HostFunctionName::GolemSecretsDisguise,
+            ..
+        }
+    ));
+    assert!(entries.iter().any(
+        |entry| matches!(entry, OplogEntry::End { start_index, .. } if *start_index == start)
+    ));
+    assert!(!entries.iter().any(|entry| matches!(entry, OplogEntry::CompletionDelivered { start_index, .. } if *start_index == start)));
+    let token = entries
+        .iter()
+        .find_map(|entry| match entry {
+            OplogEntry::SecretStandInCreated { mapping, .. } => Some(mapping.stand_in.clone()),
+            _ => None,
+        })
+        .expect("the mapping is committed before End");
+    let owner_lookups = fixture.environments.environment_owner_calls();
+    gate.abort();
+    fixture
+        .executor
+        .shutdown_and_wait_for_invocation_loops()
+        .await?;
+    drop(gate);
+    let fixture = fixture.restart(deps).await?;
+    let result = fixture
+        .executor
+        .invoke_and_await_agent_with_key(
+            &fixture.component,
+            &fixture.agent,
+            &key,
+            "disguise_secret_results",
+            data_value!(1u32),
+        )
+        .await?
+        .into_typed::<Vec<Result<String, String>>>()?;
+    assert_eq!(result, vec![Ok(token)]);
+    assert_eq!(
+        fixture.environments.environment_owner_calls(),
+        owner_lookups,
+        "an End without delivery replays its recorded decision"
+    );
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_refused_commit_publishes_no_token_or_success(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let mut commit = fixture
+        .executor
+        .gate_before_next_oplog_commit(&fixture.worker.agent_id, |entry| {
+            matches!(entry, OplogEntry::SecretStandInCreated { .. })
+        })
+        .await;
+    let mut disguising = Box::pin(fixture.disguise(3));
+    tokio::select! {
+        _ = commit.entered() => {}
+        result = &mut disguising => panic!("disguise escaped its uncommitted hint: {result:?}"),
+    }
+    assert!(futures::poll!(&mut disguising).is_pending());
+    golem_worker_executor_test_utils::take_agent_oplog_over_at_epoch(
+        deps,
+        &fixture.context,
+        &fixture.worker,
+        1,
+    )
+    .await?;
+    commit.release();
+    let error = tokio::time::timeout(Duration::from_secs(20), disguising)
+        .await?
+        .expect_err("a refused mapping commit must not return a token");
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("ShardingNotReady") || error.contains("Sharding not ready"),
+        "{error}"
+    );
+    let entries = fixture
+        .executor
+        .stored_oplog(&fixture.worker.agent_id)
+        .await;
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. })),
+        "the refused mapping is not recoverable"
+    );
+    assert_eq!(fixture.environments.agent_secret_revision_calls(), 0);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while fixture.executor.worker_is_cached(&fixture.worker).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let assigned = fixture
+        .executor
+        .client
+        .clone()
+        .assign_shards(
+            golem_api_grpc::proto::golem::workerexecutor::v1::AssignShardsRequest {
+                shard_epochs: vec![
+                    golem_api_grpc::proto::golem::shardmanager::ShardEpochEntry {
+                        shard_id: Some(golem_api_grpc::proto::golem::shardmanager::ShardId {
+                            value: 0,
+                        }),
+                        epoch: 1,
+                    },
+                ],
+                number_of_shards: 1,
+                revision: 1,
+                incarnation_id: "5eed0000-0000-4000-8000-000000000001".into(),
+                executor_count: 1,
+            },
+        )
+        .await?
+        .into_inner();
+    assert!(matches!(assigned.result, Some(golem_api_grpc::proto::golem::workerexecutor::v1::assign_shards_response::Result::Success(_))), "{assigned:?}");
+    let recovered = fixture.disguise(3).await?;
+    assert_eq!(recovered, vec![recovered[0].clone(); 3]);
+    fixture.assert_history(1).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("5m")]
+async fn secret_disguise_fork_keeps_historical_holder_and_mints_a_fork_token(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    for snapshots in [false, true] {
+        let fixture = SecretDisguiseFixture::new(
+            last_unique_id,
+            deps,
+            wasm,
+            if snapshots {
+                SnapshotPolicy::EveryNInvocation { count: 1 }
+            } else {
+                SnapshotPolicy::Disabled
+            },
+        )
+        .await?;
+        let source_token = fixture.disguise(1).await?.remove(0);
+        fixture.assert_history(1).await?;
+        if snapshots {
+            let hint = fixture
+                .executor
+                .stored_oplog(&fixture.worker.agent_id)
+                .await
+                .iter()
+                .position(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+                .unwrap();
+            crate::hot_update::wait_for_snapshot_after(
+                &fixture.executor,
+                &fixture.worker,
+                OplogIndex::from_u64(hint as u64 + 1),
+            )
+            .await?;
+        }
+        let cutoff = fixture.executor.oplog_max_index(&fixture.worker).await?;
+        let fork = fixture
+            .executor
+            .fork_worker(&fixture.worker, cutoff)
+            .await?;
+        let mut events = fixture.executor.capture_output(&fork).await?;
+        let historical = crate::agent::invoke_and_await_agent_by_id(
+            &fixture.executor,
+            &fixture.component,
+            &fork,
+            None,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?
+        .into_typed::<Option<String>>()?;
+        assert_eq!(
+            historical,
+            Some(source_token.clone()),
+            "copied completed calls deliver the source token without request divergence"
+        );
+        if snapshots {
+            assert_snapshot_recovery_loaded(&mut events).await;
+        }
+        let fresh = crate::agent::invoke_and_await_agent_by_id(
+            &fixture.executor,
+            &fixture.component,
+            &fork,
+            None,
+            "disguise_secret_results",
+            data_value!(1u32),
+        )
+        .await?
+        .into_typed::<Vec<Result<String, String>>>()?;
+        let fresh = fresh
+            .into_iter()
+            .next()
+            .unwrap()
+            .map_err(anyhow::Error::msg)?;
+        assert_ne!(
+            fresh, source_token,
+            "a live fork disguise cannot reuse its source holder's token"
+        );
+        fixture
+            .executor
+            .wait_for_status(&fork, AgentStatus::Idle, Duration::from_secs(20))
+            .await?;
+        let mappings = fixture
+            .executor
+            .stored_oplog(&fork.agent_id)
+            .await
+            .into_iter()
+            .filter_map(|entry| match entry {
+                OplogEntry::SecretStandInCreated { mapping, .. } => Some(mapping),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(mappings.len(), 2);
+        assert_eq!(mappings[0].holder, fixture.worker.agent_id);
+        assert_eq!(mappings[0].stand_in, source_token);
+        assert_eq!(mappings[1].holder, fork.agent_id);
+        assert_eq!(mappings[1].stand_in, fresh);
+        assert_eq!(
+            mappings[0].identity, mappings[1].identity,
+            "forking changes the holder, not the secret owner"
+        );
+        let fixture = fixture.restart(deps).await?;
+        let (checked, completed) = tokio::sync::oneshot::channel();
+        let environments = fixture.environments.clone();
+        fixture.executor.probe_next_instance_preparation(
+        &fork.agent_id,
+        |_| Box::pin(async { Ok(()) }),
+        move |store| Box::pin(async move {
+            use golem_worker_executor::durable_host::{
+                DurableWorkerCtxView, SecretEgressOperation, SecretEgressResolution,
+                SecretEgressSource, resolve_secret,
+            };
+            use golem_common::model::oplog::payload::types::SecretEgressError;
+
+            store.run_concurrent(async move |accessor| {
+                let accessor = accessor.with_getter(|ctx| ctx.durable_ctx_mut());
+                let owners_before = environments.environment_owner_calls();
+                for token in [source_token, format!("golem_secret_{}", "00".repeat(32)), "not-a-token".into()] {
+                    assert_eq!(
+                        resolve_secret(&accessor, SecretEgressSource::StandIn(&token), SecretEgressOperation::<()>::Disguise).await?,
+                        Err(SecretEgressError::StandInUnavailable),
+                        "a reconstructed live fork must refuse inherited, forged and malformed tokens"
+                    );
+                    assert_eq!(
+                        resolve_secret(&accessor, SecretEgressSource::StandIn(&token), SecretEgressOperation::HostClient {
+                            destination: golem_common::model::card::network_target::http_target("https://api.example.com").unwrap().into(),
+                            location: (),
+                        }).await?,
+                        Err(SecretEgressError::StandInUnavailable),
+                    );
+                }
+                assert_eq!(environments.environment_owner_calls(), owners_before,
+                    "token refusal precedes owner lookup for both operations");
+                assert_eq!(
+                    resolve_secret(&accessor, SecretEgressSource::StandIn(&fresh), SecretEgressOperation::<()>::Disguise).await?,
+                    Ok(SecretEgressResolution::Disguise),
+                    "the fork's newly authorized token resolves after another real restart"
+                );
+                assert_eq!(environments.environment_owner_calls(), owners_before + 1);
+                Ok::<_, WorkerExecutorError>(())
+            }).await.map_err(|error| WorkerExecutorError::runtime(format!("fork resolver probe failed: {error}")))??;
+            checked.send(()).unwrap();
+            Ok(())
+        }),
+    );
+        crate::agent::invoke_and_await_agent_by_id(
+            &fixture.executor,
+            &fixture.component,
+            &fork,
+            None,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_secs(10), completed)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("fork reconstruction did not run the armed resolver probe")
+            })??;
+        assert_eq!(fixture.environments.agent_secret_revision_calls(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_revert_before_mint_forgets_the_old_mapping(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+    fixture.assert_history(0).await?;
+    let before_mint = fixture.executor.oplog_max_index(&fixture.worker).await?;
+    let original = fixture.disguise(1).await?.remove(0);
+    fixture.assert_history(1).await?;
+    fixture
+        .executor
+        .revert(
+            &fixture.worker,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: before_mint,
+            }),
+        )
+        .await?;
+    let fixture = fixture.restart(deps).await?;
+    let replacement = fixture.disguise(1).await?.remove(0);
+    assert_ne!(
+        replacement, original,
+        "a reverted mapping must not seed the reconstructed Store"
+    );
+    assert_eq!(fixture.disguise(1).await?, vec![replacement]);
+    fixture.assert_history(2).await?;
+    Ok(())
+}
+
+#[test]
+#[timeout("3m")]
+async fn secret_disguise_public_history_redacts_tokens_and_retained_hint_repairs_the_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] wasm: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let fixture =
+        SecretDisguiseFixture::new(last_unique_id, deps, wasm, SnapshotPolicy::Disabled).await?;
+    let token = fixture.disguise(1).await?.remove(0);
+    fixture.assert_history(1).await?;
+    let fixture = fixture.restart(deps).await?;
+    fixture
+        .executor
+        .invoke_and_await_agent(
+            &fixture.component,
+            &fixture.agent,
+            "saved_secret_stand_in",
+            data_value!(),
+        )
+        .await?;
+    let history = fixture
+        .executor
+        .get_oplog(&fixture.worker, OplogIndex::INITIAL)
+        .await?;
+    let starts = history
+        .iter()
+        .filter_map(|entry| match &entry.entry {
+            PublicOplogEntry::Start(start)
+                if start.function_name == "golem::secrets::disguise::disguise" =>
+            {
+                Some(entry.oplog_index)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 1);
+    let direct = history
+        .iter()
+        .filter(|entry| match &entry.entry {
+            PublicOplogEntry::SecretStandInCreated(_) => true,
+            PublicOplogEntry::End(end) => starts.contains(&end.start_index),
+            _ => false,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(direct.len(), 2);
+    let rendered = serde_json::to_string(&direct)?;
+    assert!(!rendered.contains(&token));
+    assert!(rendered.contains("‹secret secretPath›"));
+    assert!(!serde_json::to_string(&history)?.contains("never-disguised-plaintext"));
+    for query in [
+        "secretstandincreated",
+        "secret-stand-in-created",
+        "secret:secretPath",
+    ] {
+        let found = fixture
+            .executor
+            .search_oplog(&fixture.worker, query)
+            .await?;
+        assert!(
+            found
+                .iter()
+                .any(|entry| matches!(entry.entry, PublicOplogEntry::SecretStandInCreated(_)))
+        );
+        assert!(!serde_json::to_string(&found)?.contains(&token));
+    }
+    // The fixture deliberately returns the token as ordinary guest data. Only the dedicated
+    // hint and host result are redacted; general string scanning belongs to the transport.
+    let token_matches = fixture
+        .executor
+        .search_oplog(&fixture.worker, &token)
+        .await?;
+    assert!(token_matches.iter().all(|found| {
+        !direct
+            .iter()
+            .any(|entry| entry.oplog_index == found.oplog_index)
+    }));
+    let hint = history
+        .iter()
+        .find(|entry| matches!(entry.entry, PublicOplogEntry::SecretStandInCreated(_)))
+        .unwrap()
+        .oplog_index;
+    fixture
+        .executor
+        .revert(
+            &fixture.worker,
+            RevertWorkerTarget::RevertToOplogIndex(RevertToOplogIndex {
+                last_oplog_index: hint,
+            }),
+        )
+        .await?;
+    let fixture = fixture.restart(deps).await?;
+    assert_eq!(fixture.disguise(1).await?, vec![token]);
+    let mappings = fixture
+        .executor
+        .stored_oplog(&fixture.worker.agent_id)
+        .await
+        .into_iter()
+        .filter(|entry| matches!(entry, OplogEntry::SecretStandInCreated { .. }))
+        .count();
+    assert_eq!(
+        mappings, 1,
+        "the retained hint repairs the incomplete call without reminting"
+    );
+    assert_eq!(fixture.environments.agent_secret_revision_calls(), 0);
     Ok(())
 }
 

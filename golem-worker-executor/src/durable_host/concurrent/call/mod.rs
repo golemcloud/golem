@@ -601,7 +601,32 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     where
         Pair::Req: TryFrom<HostRequest, Error = String>,
     {
-        let entry = ctx.state.oplog.read(self.start_idx).await?;
+        self.load_recorded_request(ctx.state.oplog.clone()).await
+    }
+
+    pub(crate) async fn recorded_request_access<T, D, Ctx>(
+        &self,
+        store: &Accessor<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> Result<Pair::Req, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+        Pair::Req: TryFrom<HostRequest, Error = String>,
+    {
+        let oplog = store.with(|mut access| get_ctx(access.data_mut()).state.oplog.clone());
+        self.load_recorded_request(oplog).await
+    }
+
+    async fn load_recorded_request(
+        &self,
+        oplog: Arc<dyn crate::services::oplog::Oplog>,
+    ) -> Result<Pair::Req, WorkerExecutorError>
+    where
+        Pair::Req: TryFrom<HostRequest, Error = String>,
+    {
+        let entry = oplog.read(self.start_idx).await?;
         let OplogEntry::Start {
             request: Some(request),
             ..
@@ -613,17 +638,12 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 format!("Start with request at {}", self.start_idx),
             ));
         };
-        let request = ctx
-            .state
-            .oplog
-            .download_payload(request)
-            .await
-            .map_err(|error| {
-                WorkerExecutorError::runtime(format!(
-                    "failed to load durable call request at {}: {error}",
-                    self.start_idx
-                ))
-            })?;
+        let request = oplog.download_payload(request).await.map_err(|error| {
+            WorkerExecutorError::runtime(format!(
+                "failed to load durable call request at {}: {error}",
+                self.start_idx
+            ))
+        })?;
         Pair::Req::try_from(request).map_err(|actual| {
             WorkerExecutorError::unexpected_oplog_entry(
                 self.start_idx,

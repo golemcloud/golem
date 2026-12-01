@@ -116,6 +116,7 @@ where
         | OplogEntry::CompletionDelivered { .. }
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::SnapshotConfirmed { .. }
+        | OplogEntry::SecretStandInCreated { .. }
         | OplogEntry::SpanClosed { .. } => {}
     }
     Ok(())

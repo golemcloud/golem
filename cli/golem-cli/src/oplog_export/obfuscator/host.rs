@@ -495,6 +495,9 @@ fn pair_graphs(name: &HostFunctionName) -> Option<PairGraphs> {
         HostFunctionName::GolemSecretsReveal => {
             pair::<host_functions::GolemSecretsReveal>(Bare::Neither)
         }
+        HostFunctionName::GolemSecretsDisguise => {
+            pair::<host_functions::GolemSecretsDisguise>(Bare::Neither)
+        }
         HostFunctionName::GolemApiDeriveCard => {
             pair::<host_functions::GolemApiDeriveCard>(Bare::Neither)
         }

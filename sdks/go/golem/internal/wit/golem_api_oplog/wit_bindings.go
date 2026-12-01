@@ -2072,6 +2072,16 @@ type RawOplogProcessorCheckpointParameters struct {
 	Delivery                witTypes.Option[[]uint8]
 }
 
+type RawSecretStandInCreatedParameters struct {
+	Timestamp wasi_clocks_0_3_0_system_clock.Instant
+	Mapping   []uint8
+}
+
+type SecretStandInCreatedParameters struct {
+	Timestamp wasi_clocks_0_3_0_system_clock.Instant
+	Secret    string
+}
+
 const (
 	// The initial agent oplog entry
 	OplogEntryCreate uint8 = 0
@@ -2185,7 +2195,8 @@ const (
 	// The store holds the named filesystem snapshot; the `snapshot` entry with the same name is usable
 	OplogEntrySnapshotConfirmed uint8 = 52
 	// The agent released a host resource and its span closed; the release is not a durable call
-	OplogEntrySpanClosed uint8 = 53
+	OplogEntrySpanClosed           uint8 = 53
+	OplogEntrySecretStandInCreated uint8 = 54
 )
 
 type OplogEntry struct {
@@ -2521,6 +2532,12 @@ func (self OplogEntry) SpanClosed() RawSpanClosedParameters {
 	}
 	return self.value.(RawSpanClosedParameters)
 }
+func (self OplogEntry) SecretStandInCreated() RawSecretStandInCreatedParameters {
+	if self.tag != OplogEntrySecretStandInCreated {
+		panic("tag mismatch")
+	}
+	return self.value.(RawSecretStandInCreatedParameters)
+}
 
 func MakeOplogEntryCreate(value RawCreateParameters) OplogEntry {
 	return OplogEntry{OplogEntryCreate, value}
@@ -2684,6 +2701,9 @@ func MakeOplogEntrySnapshotConfirmed(value SnapshotConfirmedParameters) OplogEnt
 func MakeOplogEntrySpanClosed(value RawSpanClosedParameters) OplogEntry {
 	return OplogEntry{OplogEntrySpanClosed, value}
 }
+func MakeOplogEntrySecretStandInCreated(value RawSecretStandInCreatedParameters) OplogEntry {
+	return OplogEntry{OplogEntrySecretStandInCreated, value}
+}
 
 const (
 	// The initial agent oplog entry
@@ -2798,7 +2818,8 @@ const (
 	// The store holds the named filesystem snapshot; the `snapshot` entry with the same name is usable
 	PublicOplogEntrySnapshotConfirmed uint8 = 52
 	// The agent released a host resource and its span closed; the release is not a durable call
-	PublicOplogEntrySpanClosed uint8 = 53
+	PublicOplogEntrySpanClosed           uint8 = 53
+	PublicOplogEntrySecretStandInCreated uint8 = 54
 )
 
 type PublicOplogEntry struct {
@@ -3134,6 +3155,12 @@ func (self PublicOplogEntry) SpanClosed() SpanClosedParameters {
 	}
 	return self.value.(SpanClosedParameters)
 }
+func (self PublicOplogEntry) SecretStandInCreated() SecretStandInCreatedParameters {
+	if self.tag != PublicOplogEntrySecretStandInCreated {
+		panic("tag mismatch")
+	}
+	return self.value.(SecretStandInCreatedParameters)
+}
 
 func MakePublicOplogEntryCreate(value CreateParameters) PublicOplogEntry {
 	return PublicOplogEntry{PublicOplogEntryCreate, value}
@@ -3297,6 +3324,9 @@ func MakePublicOplogEntrySnapshotConfirmed(value SnapshotConfirmedParameters) Pu
 func MakePublicOplogEntrySpanClosed(value SpanClosedParameters) PublicOplogEntry {
 	return PublicOplogEntry{PublicOplogEntrySpanClosed, value}
 }
+func MakePublicOplogEntrySecretStandInCreated(value SecretStandInCreatedParameters) PublicOplogEntry {
+	return PublicOplogEntry{PublicOplogEntrySecretStandInCreated, value}
+}
 
 const (
 	OplogReadErrorPermissionDenied uint8 = 0
@@ -3426,7 +3456,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 	for index, element := range slice {
 		base := unsafe.Add(result, index*(328+30*4))
 		*(*int64)(unsafe.Add(unsafe.Pointer(base), 0)) = int64((element).F0)
-		wasm_lower_1_t439(pinner, (element).F1, unsafe.Add(unsafe.Pointer(base), 8))
+		wasm_lower_1_t441(pinner, (element).F1, unsafe.Add(unsafe.Pointer(base), 8))
 
 	}
 
@@ -3437,7 +3467,7 @@ func EnrichOplogEntries(environmentId golem_api_host.EnvironmentId, agentId gole
 		result1 := make([]PublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))
 		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))); index++ {
 			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), index*(320+30*4))
-			result0 := wasm_lift_1_t440(unsafe.Add(unsafe.Pointer(base), 0))
+			result0 := wasm_lift_1_t442(unsafe.Add(unsafe.Pointer(base), 0))
 
 			result1 = append(result1, result0)
 		}
@@ -3486,7 +3516,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 			result0 := make([]PublicOplogEntry, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 			for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4)))); index++ {
 				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(320+30*4))
-				result := wasm_lift_1_t440(unsafe.Add(unsafe.Pointer(base), 0))
+				result := wasm_lift_1_t442(unsafe.Add(unsafe.Pointer(base), 0))
 
 				result0 = append(result0, result)
 			}
@@ -3498,7 +3528,7 @@ func (self *GetOplog) GetNext() witTypes.Result[witTypes.Option[[]PublicOplogEnt
 
 		result2 = witTypes.Ok[witTypes.Option[[]PublicOplogEntry], OplogReadError](option)
 	case 1:
-		result1 := wasm_lift_1_t441(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t443(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result2 = witTypes.Err[witTypes.Option[[]PublicOplogEntry], OplogReadError](result1)
 	default:
@@ -3544,7 +3574,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 			result0 := make([]witTypes.Tuple2[uint64, PublicOplogEntry], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 			for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4)))); index++ {
 				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))), index*(328+30*4))
-				result := wasm_lift_1_t440(unsafe.Add(unsafe.Pointer(base), 8))
+				result := wasm_lift_1_t442(unsafe.Add(unsafe.Pointer(base), 8))
 
 				result0 = append(result0, witTypes.Tuple2[uint64, PublicOplogEntry]{F0: uint64(*(*int64)(unsafe.Add(unsafe.Pointer(base), 0))), F1: result})
 			}
@@ -3556,7 +3586,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 
 		result2 = witTypes.Ok[witTypes.Option[[]witTypes.Tuple2[uint64, PublicOplogEntry]], OplogReadError](option)
 	case 1:
-		result1 := wasm_lift_1_t441(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result1 := wasm_lift_1_t443(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result2 = witTypes.Err[witTypes.Option[[]witTypes.Tuple2[uint64, PublicOplogEntry]], OplogReadError](result1)
 	default:
@@ -3568,7 +3598,7 @@ func (self *SearchOplog) GetNext() witTypes.Result[witTypes.Option[[]witTypes.Tu
 }
 
 //go:noinline
-func wasm_lower_1_t439(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Pointer) {
+func wasm_lower_1_t441(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Pointer) {
 
 	switch value.Tag() {
 	case OplogEntryCreate:
@@ -3841,6 +3871,11 @@ func wasm_lower_1_t439(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(53))
 		wasm_lower_1_t408(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
+	case OplogEntrySecretStandInCreated:
+		payload := value.SecretStandInCreated()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(54))
+		wasm_lower_1_t439(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
+
 	default:
 		panic("unreachable")
 	}
@@ -3848,7 +3883,7 @@ func wasm_lower_1_t439(pinner *runtime.Pinner, value OplogEntry, dst unsafe.Poin
 }
 
 //go:noinline
-func wasm_lift_1_t440(src unsafe.Pointer) PublicOplogEntry {
+func wasm_lift_1_t442(src unsafe.Pointer) PublicOplogEntry {
 	var variant PublicOplogEntry
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -4121,6 +4156,11 @@ func wasm_lift_1_t440(src unsafe.Pointer) PublicOplogEntry {
 
 		variant = MakePublicOplogEntrySpanClosed(result52)
 
+	case 54:
+		result53 := wasm_lift_1_t440(unsafe.Add(unsafe.Pointer(src), 8))
+
+		variant = MakePublicOplogEntrySecretStandInCreated(result53)
+
 	default:
 		panic("unreachable")
 	}
@@ -4129,7 +4169,7 @@ func wasm_lift_1_t440(src unsafe.Pointer) PublicOplogEntry {
 }
 
 //go:noinline
-func wasm_lift_1_t441(src unsafe.Pointer) OplogReadError {
+func wasm_lift_1_t443(src unsafe.Pointer) OplogReadError {
 	var variant OplogReadError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -5184,6 +5224,16 @@ func wasm_lower_1_t408(pinner *runtime.Pinner, value RawSpanClosedParameters, ds
 }
 
 //go:noinline
+func wasm_lower_1_t439(pinner *runtime.Pinner, value RawSecretStandInCreatedParameters, dst unsafe.Pointer) {
+	wasm_lower_1_t113(nil, (value).Timestamp, unsafe.Add(unsafe.Pointer(dst), 0))
+	data := unsafe.Pointer(unsafe.SliceData((value).Mapping))
+	pinner.Pin(data)
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (16 + 1*4))) = uint32(uint32(len((value).Mapping)))
+	*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 16)) = uint32(uintptr(uintptr(data)))
+
+}
+
+//go:noinline
 func wasm_lift_1_t324(src unsafe.Pointer) CreateParameters {
 	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
 	result0 := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), 16))
@@ -5950,6 +6000,14 @@ func wasm_lift_1_t384(src unsafe.Pointer) SpanClosedParameters {
 	result0 := wasm_lift_1_t264(unsafe.Add(unsafe.Pointer(src), 32))
 
 	return SpanClosedParameters{Timestamp: result, ResourceStartIndex: option, SpanFinished: result0}
+}
+
+//go:noinline
+func wasm_lift_1_t440(src unsafe.Pointer) SecretStandInCreatedParameters {
+	result := wasm_lift_1_t113(unsafe.Add(unsafe.Pointer(src), 0))
+	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 16))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (16 + 1*4))))
+
+	return SecretStandInCreatedParameters{Timestamp: result, Secret: value0}
 }
 
 //go:noinline

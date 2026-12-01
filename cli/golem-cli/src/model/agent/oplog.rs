@@ -1109,6 +1109,14 @@ impl TextOutput for PublicOplogEntry {
                     format_id(&format!("{:?}", params.reason))
                 ));
             }
+            PublicOplogEntry::SecretStandInCreated(params) => {
+                logln(format_message_highlight("SECRET STAND-IN CREATED"));
+                logln(format!(
+                    "{pad}at:                {}",
+                    format_id(&params.timestamp)
+                ));
+                logln(format!("{pad}secret:            {}", params.secret));
+            }
             PublicOplogEntry::CardDerived(params) => {
                 logln(format_message_highlight("CARD DERIVED"));
                 logln(format!(
@@ -2145,8 +2153,9 @@ mod tests {
                 fields: vec![
                     SchemaValue::Secret(SecretValuePayload {
                         secret_id,
+                        environment_id: uuid::Uuid::nil().into(),
+                        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
                         config_key: Some(vec!["database".to_string(), "password".to_string()]),
-                        version: 7,
                         resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
                         category: Some("api-key".to_string()),
                     }),
@@ -2184,13 +2193,13 @@ mod tests {
                     &secret_id.to_string(),
                     "database",
                     "password",
-                    "\"version\":7",
                     "\"resolvedAt\":\"2023-11-14T22:13:20Z\"",
                     "\"category\":\"api-key\"",
                     "<redacted: quota-token>",
                     "<redacted: permission-card>",
                 ],
             );
+            assert!(!rendered.contains("\"version\":"));
             assert!(!rendered.contains("<redacted: secret>"));
             assert!(!rendered.contains("secretValue"));
             assert!(!rendered.contains("private-quota-resource"));
@@ -2202,19 +2211,22 @@ mod tests {
     fn oplog_secret_reveal_payloads_show_audit_metadata_without_secret_values() {
         let secret_id = uuid::Uuid::from_u128(3);
         let request = HostRequestSecretReveal {
-            secret_id,
+            identity: golem_common::base_model::oplog::secret::SecretStandInIdentity {
+                environment_id: golem_common::model::environment::EnvironmentId(uuid::Uuid::nil()),
+                owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+                secret_id,
+            },
             expected_type: SchemaGraph::anonymous(SchemaType::string()),
         }
         .into_typed_schema_value()
         .expect("secret reveal request must be schema-encodable");
         let response = HostResponseSecretRevealed {
             secret_id,
-            pinned_revision: 11,
             resolved_at: SerializableDateTime {
                 seconds: 1_700_000_004,
                 nanoseconds: 0,
             },
-            result: Ok(()),
+            result: Ok(golem_common::model::agent_secret::AgentSecretRevision::new(11).unwrap()),
             audit: SecretRevealAudit {
                 calling_agent: golem_common::model::AgentId::from_parts(7, 1),
                 config_key: Some(vec!["database".to_string(), "password".to_string()]),

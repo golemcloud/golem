@@ -748,6 +748,7 @@ pub struct AgentStatusRecord {
     pub invocation_results: InvocationResultMembership,
     pub received_card_transfers: ReceivedCardTransferIndex,
     pub source_card_transfers: SourceCardTransferIndex,
+    pub secret_stand_ins: Vec<crate::base_model::oplog::secret::SecretStandInMapping>,
     pub entity_replay_progress: EntityReplayProgress,
     /// The links from addresses to the hostnames that the address lookups of the primary Store
     /// returned them for. A Store that starts takes them, so its hostname grants match the same
@@ -848,6 +849,7 @@ impl Default for AgentStatusRecord {
             invocation_results: InvocationResultMembership::default(),
             received_card_transfers: ReceivedCardTransferIndex::default(),
             source_card_transfers: SourceCardTransferIndex::default(),
+            secret_stand_ins: Vec::new(),
             entity_replay_progress: EntityReplayProgress::default(),
             resolved_names: super::ResolvedNameIndex::default(),
             durable_stream_sessions: DurableStreamSessionIndex::default(),

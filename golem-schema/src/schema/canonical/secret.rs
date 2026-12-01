@@ -16,11 +16,11 @@
 //!
 //! - Text form: `secret:<json-snapshot>`. The `secret:` prefix is required on
 //!   both encode and decode.
-//! - JSON form: `{ "secretId": "...", "version": n, "resolvedAt": "..." }`
-//!   with optional `configKey` and `category`.
+//! - JSON form includes `secretId`, `environmentId`, `owner` and `resolvedAt`
+//!   with optional `configKey` and `category`. Both IDs are hyphenated UUID strings.
 
 use crate::schema::canonical::error::ParseError;
-use crate::schema::schema_value::SecretValuePayload;
+use crate::schema::schema_value::{SecretOwner, SecretValuePayload};
 use serde_json::{Map, Value};
 
 const TEXT_PREFIX: &str = "secret:";
@@ -50,13 +50,20 @@ pub fn to_json(payload: &SecretValuePayload) -> Result<Value, ParseError> {
         "secretId".to_string(),
         Value::String(payload.secret_id.to_string()),
     );
+    obj.insert(
+        "environmentId".to_string(),
+        Value::String(payload.environment_id.uuid.hyphenated().to_string()),
+    );
+    obj.insert(
+        "owner".to_string(),
+        serde_json::to_value(&payload.owner).map_err(|e| ParseError::BadFormat(e.to_string()))?,
+    );
     if let Some(config_key) = &payload.config_key {
         obj.insert(
             "configKey".to_string(),
             Value::Array(config_key.iter().cloned().map(Value::String).collect()),
         );
     }
-    obj.insert("version".to_string(), Value::Number(payload.version.into()));
     obj.insert(
         "resolvedAt".to_string(),
         Value::String(payload.resolved_at.to_string()),
@@ -82,6 +89,39 @@ pub fn from_json(value: &Value) -> Result<SecretValuePayload, ParseError> {
         })?
         .parse()
         .map_err(|e: uuid::Error| ParseError::BadFormat(e.to_string()))?;
+    let environment_id = obj
+        .get("environmentId")
+        .ok_or(ParseError::MissingField("environmentId"))?
+        .as_str()
+        .ok_or(ParseError::TypeField {
+            expected: "string",
+            field: Some("environmentId"),
+        })?
+        .parse::<uuid::Uuid>()
+        .map_err(|e| ParseError::BadFormat(e.to_string()))?
+        .into();
+    let owner_value = obj.get("owner").ok_or(ParseError::MissingField("owner"))?;
+    let owner = serde_json::from_value(owner_value.clone())
+        .map_err(|e| ParseError::BadFormat(e.to_string()))?;
+    for key in owner_value
+        .as_object()
+        .ok_or(ParseError::TypeField {
+            expected: "object",
+            field: Some("owner"),
+        })?
+        .keys()
+    {
+        let allowed = match owner {
+            SecretOwner::Environment => key == "kind",
+            SecretOwner::Agent { .. } => {
+                matches!(key.as_str(), "kind" | "agent_id" | "fingerprint")
+            }
+            SecretOwner::Tool { .. } => matches!(key.as_str(), "kind" | "tool_name"),
+        };
+        if !allowed {
+            return Err(ParseError::ExtraField(format!("owner.{key}")));
+        }
+    }
     let config_key = match obj.get("configKey") {
         Some(Value::Array(items)) => Some(
             items
@@ -102,14 +142,6 @@ pub fn from_json(value: &Value) -> Result<SecretValuePayload, ParseError> {
         }
         None => None,
     };
-    let version = obj
-        .get("version")
-        .ok_or(ParseError::MissingField("version"))?
-        .as_u64()
-        .ok_or(ParseError::TypeField {
-            expected: "u64",
-            field: Some("version"),
-        })?;
     let resolved_at = obj
         .get("resolvedAt")
         .ok_or(ParseError::MissingField("resolvedAt"))?
@@ -133,15 +165,16 @@ pub fn from_json(value: &Value) -> Result<SecretValuePayload, ParseError> {
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
-            "secretId" | "configKey" | "version" | "resolvedAt" | "category"
+            "secretId" | "environmentId" | "owner" | "configKey" | "resolvedAt" | "category"
         ) {
             return Err(ParseError::ExtraField(key.clone()));
         }
     }
     Ok(SecretValuePayload {
         secret_id,
+        environment_id,
+        owner,
         config_key,
-        version,
         resolved_at,
         category,
     })
@@ -157,16 +190,28 @@ mod tests {
         (
             any::<u128>(),
             prop::option::of(prop::collection::vec("[A-Za-z0-9_-]{1,12}", 0..3)),
-            any::<u64>(),
             prop::option::of("[A-Za-z0-9_-]{1,12}"),
+            0u8..3,
         )
-            .prop_map(|(id, config_key, version, category)| SecretValuePayload {
-                secret_id: uuid::Uuid::from_u128(id),
-                config_key,
-                version,
-                resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
-                category,
-            })
+            .prop_map(
+                |(id, config_key, category, owner_kind)| SecretValuePayload {
+                    secret_id: uuid::Uuid::from_u128(id),
+                    environment_id: uuid::Uuid::from_u128(id.rotate_left(17)).into(),
+                    owner: match owner_kind {
+                        0 => crate::schema::schema_value::SecretOwner::Environment,
+                        1 => crate::schema::schema_value::SecretOwner::Agent {
+                            agent_id: uuid::Uuid::from_u128(id.rotate_left(7)),
+                            fingerprint: uuid::Uuid::from_u128(id.rotate_left(31)),
+                        },
+                        _ => crate::schema::schema_value::SecretOwner::Tool {
+                            tool_name: "audit".into(),
+                        },
+                    },
+                    config_key,
+                    resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
+                    category,
+                },
+            )
     }
 
     proptest! {
@@ -184,6 +229,15 @@ mod tests {
             let j = to_json(&p).expect("to_json");
             let back = from_json(&j).expect("from_json");
             prop_assert_eq!(back, p);
+        }
+
+        #[cfg(feature = "protobuf")]
+        #[test]
+        fn protobuf_round_trip(p in payload_strategy()) {
+            let value = crate::schema::schema_value::SchemaValue::Secret(p);
+            let encoded = crate::proto::golem::schema::SchemaValue::try_from(value.clone()).expect("to_proto");
+            let decoded = crate::schema::schema_value::SchemaValue::try_from(encoded).expect("from_proto");
+            prop_assert_eq!(decoded, value);
         }
     }
 
@@ -225,7 +279,8 @@ mod tests {
     fn json_extra_field_rejected() {
         let v = serde_json::json!({
             "secretId": uuid::Uuid::nil().to_string(),
-            "version": 0,
+            "environmentId": uuid::Uuid::nil().to_string(),
+            "owner": { "kind": "environment" },
             "resolvedAt": "1970-01-01T00:00:00Z",
             "extra": true
         });
@@ -242,5 +297,58 @@ mod tests {
                 field: Some("secretId"),
             })
         );
+    }
+
+    #[test]
+    fn json_identity_shape_and_strict_nested_owner() {
+        use crate::schema::schema_value::SecretOwner;
+        let payload = SecretValuePayload {
+            secret_id: uuid::Uuid::from_u128(1),
+            environment_id: uuid::Uuid::from_u128(2).into(),
+            owner: SecretOwner::Agent {
+                agent_id: uuid::Uuid::from_u128(3),
+                fingerprint: uuid::Uuid::from_u128(4),
+            },
+            config_key: None,
+            resolved_at: jiff::Timestamp::UNIX_EPOCH,
+            category: None,
+        };
+        let expected = serde_json::json!({
+            "secretId": "00000000-0000-0000-0000-000000000001",
+            "environmentId": "00000000-0000-0000-0000-000000000002",
+            "owner": {
+                "kind": "agent",
+                "agent_id": "00000000-0000-0000-0000-000000000003",
+                "fingerprint": "00000000-0000-0000-0000-000000000004"
+            },
+            "resolvedAt": "1970-01-01T00:00:00Z"
+        });
+        assert_eq!(to_json(&payload).unwrap(), expected);
+        assert_eq!(from_json(&expected).unwrap(), payload);
+
+        let mut object_environment = expected.clone();
+        object_environment["environmentId"] = serde_json::json!({
+            "uuid": "00000000-0000-0000-0000-000000000002"
+        });
+        assert_eq!(
+            from_json(&object_environment),
+            Err(ParseError::TypeField {
+                expected: "string",
+                field: Some("environmentId"),
+            })
+        );
+        for owner in [
+            serde_json::json!({"kind": "environment", "tool_name": "unexpected"}),
+            serde_json::json!({"kind": "agent", "agent_id": uuid::Uuid::nil(), "fingerprint": uuid::Uuid::nil(), "extra": true}),
+            serde_json::json!({"kind": "tool", "tool_name": "audit", "agent_id": uuid::Uuid::nil()}),
+            serde_json::json!({"kind": "agent", "agent_id": uuid::Uuid::nil()}),
+        ] {
+            let mut invalid = expected.clone();
+            invalid["owner"] = owner;
+            assert!(
+                from_json(&invalid).is_err(),
+                "accepted malformed owner: {invalid}"
+            );
+        }
     }
 }

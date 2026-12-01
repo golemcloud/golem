@@ -257,6 +257,7 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::CancelPendingInvocation { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
+            | OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. } => None,
         };
 

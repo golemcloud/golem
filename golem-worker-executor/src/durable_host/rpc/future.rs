@@ -22,7 +22,7 @@ use super::{
 use crate::durable_host::DurabilityHost;
 use crate::durable_host::DurableWorkerCtx;
 use crate::durable_host::concurrent::DeferredCallReplayOutcome;
-use crate::durable_host::concurrent::authorize_live_permissions_at_serialized_access;
+use crate::durable_host::concurrent::authorize_live_permissions_at_serialized_access_with;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::concurrent::try_agent_auth_ctx_at_serialized_access;
 use crate::durable_host::durability::ClassifiedHostError;
@@ -151,17 +151,38 @@ where
     U: Send + 'static,
     Ctx: WorkerCtx,
 {
-    let targets = match &result {
+    let (targets, bypass) = match &result {
         Ok(value) => {
-            accessor.with(|mut access| secret_hold_targets_for_value(access.get(), value))?
+            let (environments, environment_id) = accessor.with(|mut access| {
+                let ctx = access.get();
+                (
+                    ctx.state.environment_state_service.clone(),
+                    ctx.owner_component_metadata().environment_id,
+                )
+            });
+            match secret_hold_targets_for_value(environments.as_ref(), environment_id, value).await
+            {
+                Ok(targets) => targets,
+                Err(WorkerExecutorError::PermissionDenied { .. }) => {
+                    return Ok(Err(InternalRpcError::Denied {
+                        details: "permission denied".into(),
+                    }));
+                }
+                Err(error) => return Err(error),
+            }
         }
         Err(_) => return Ok(result),
     };
     if targets.is_empty() {
         return Ok(result);
     }
-    match authorize_live_permissions_at_serialized_access(accessor, accessor.getter(), &targets)
-        .await?
+    match authorize_live_permissions_at_serialized_access_with(
+        accessor,
+        accessor.getter(),
+        &targets,
+        bypass,
+    )
+    .await?
     {
         Ok(_) => Ok(result),
         Err(_) => Ok(Err(InternalRpcError::Denied {

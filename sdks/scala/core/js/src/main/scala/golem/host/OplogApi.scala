@@ -569,6 +569,9 @@ object OplogApi {
     final case class SnapshotConfirmed(ts: ContextApi.DateTime, filesystemSnapshot: String) extends OplogEntry {
       def timestamp: ContextApi.DateTime = ts
     }
+    final case class SecretStandInCreated(ts: ContextApi.DateTime, secret: String) extends OplogEntry {
+      def timestamp: ContextApi.DateTime = ts
+    }
     final case class SpanClosed(
       ts: ContextApi.DateTime,
       resourceStartIndex: Option[OplogIndex],
@@ -705,6 +708,9 @@ object OplogApi {
         case "snapshot-confirmed" =>
           val sc = v.asInstanceOf[JsSnapshotConfirmedParameters]
           SnapshotConfirmed(ts = parseDateTime(sc.timestamp), filesystemSnapshot = sc.filesystemSnapshot)
+        case "secret-stand-in-created" =>
+          val sc = v.asInstanceOf[JsSecretStandInCreatedParameters]
+          SecretStandInCreated(ts = parseDateTime(sc.timestamp), secret = sc.secret)
         case "span-closed" =>
           val sc = v.asInstanceOf[JsSpanClosedParameters]
           SpanClosed(

@@ -36,6 +36,7 @@ export type Datetime = OplogTypes.Datetime;
 export type SchemaValueTree = OplogTypes.SchemaValueTree;
 export type ComponentRevision = OplogTypes.ComponentRevision;
 export type OplogIndex = OplogTypes.OplogIndex;
+export type SecretStandInCreatedParameters = OplogTypes.SecretStandInCreatedParameters;
 export type SnapshotBasedUpdateParameters = OplogTypes.SnapshotBasedUpdateParameters;
 export type Attribute = OplogTypes.Attribute;
 export type AttributeValue = OplogTypes.AttributeValue;
@@ -214,6 +215,7 @@ export type PublicOplogEntry =
   | { tag: 'snapshot'; val: SnapshotParameters }
   | { tag: 'snapshot-confirmed'; val: SnapshotConfirmedParameters }
   | { tag: 'span-closed'; val: SpanClosedParameters }
+  | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters };
 
 // Wrapping helpers

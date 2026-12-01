@@ -310,7 +310,7 @@ impl ForwardingOplogState {
         }
 
         let batch_count = (batch_end.as_u64() - batch_start.as_u64() + 1) as usize;
-        let entries = match self.read_batch(batch_start, batch_count).await {
+        let entries = match self.read_processor_batch(batch_start, batch_count).await {
             Ok(entries) => entries,
             Err(error) => {
                 tracing::error!(
@@ -576,6 +576,60 @@ impl ForwardingOplogState {
                 }
             }
         }
+    }
+
+    /// Keeps recovery records intact while withholding stand-ins from processor guests.
+    async fn read_processor_batch(
+        &self,
+        start: OplogIndex,
+        count: usize,
+    ) -> Result<Vec<OplogEntry>, String> {
+        use crate::services::oplog::OplogOps;
+        use golem_common::model::oplog::host_functions::HostFunctionName;
+        use golem_common::model::oplog::{HostResponse, OplogPayload};
+
+        let mut entries = self
+            .read_batch(start, count)
+            .await
+            .map_err(|error| error.to_string())?;
+        for entry in &mut entries {
+            match entry {
+                OplogEntry::SecretStandInCreated { mapping, .. } => mapping.redact_stand_in(),
+                OplogEntry::End {
+                    start_index,
+                    response: Some(payload),
+                    ..
+                }
+                | OplogEntry::Cancelled {
+                    start_index,
+                    partial: Some(payload),
+                    ..
+                } => {
+                    // Read only the Start metadata for unrelated calls, not their potentially large payloads.
+                    let parent = self
+                        .read_batch(*start_index, 1)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let Some(OplogEntry::Start { function_name, .. }) = parent.first() else {
+                        return Err("oplog processor response has no Start".into());
+                    };
+                    if *function_name == HostFunctionName::GolemSecretsDisguise {
+                        let mut response = self.inner.download_payload(payload.clone()).await?;
+                        let HostResponse::SecretDisguised(disguised) = &mut response else {
+                            return Err(
+                                "oplog processor disguise response has an invalid type".into()
+                            );
+                        };
+                        if let Ok(mapping) = &mut disguised.result {
+                            mapping.redact_stand_in();
+                        }
+                        *payload = OplogPayload::Inline(Box::new(response));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(entries)
     }
 
     /// Read `count` entries starting at `start` from the buffer if available,

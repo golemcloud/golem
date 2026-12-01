@@ -1248,8 +1248,9 @@ fn value_fields_only_with_keep_flags() {
 fn host_managed_values_redacted() {
     let secret = SchemaValue::Secret(golem_common::schema::SecretValuePayload {
         secret_id: Uuid::from_u128(99),
+        environment_id: Uuid::nil().into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["MARKERKEY".into()]),
-        version: 1,
         resolved_at: jiff::Timestamp::now(),
         category: Some("MARKERCAT".into()),
     });
@@ -1266,6 +1267,39 @@ fn host_managed_values_redacted() {
         assert!(output.contains("redacted"));
         assert_no_marker(&output, "MARKER");
         assert!(!output.contains(&Uuid::from_u128(99).to_string()));
+    }
+}
+
+#[test]
+fn secret_disguise_result_never_exports_the_stand_in() {
+    use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+    use golem_common::model::oplog::HostResponseSecretDisguised;
+    use golem_common::schema::schema_value::SecretOwner;
+
+    let stand_in = format!("golem_secret_{}", "0123456789abcdef".repeat(4));
+    let value = response(HostResponse::SecretDisguised(HostResponseSecretDisguised {
+        result: Ok(SecretStandInMapping {
+            holder_environment_id: Uuid::from_u128(17).into(),
+            holder: agent_id("holder"),
+            identity: SecretStandInIdentity {
+                environment_id: Uuid::from_u128(19).into(),
+                owner: SecretOwner::Environment,
+                secret_id: Uuid::from_u128(23),
+            },
+            path: vec!["service".into(), "token".into()],
+            stand_in: stand_in.clone(),
+        }),
+    }));
+    for keep in all_keep() {
+        let output = json(
+            &rendered(
+                keep,
+                &end(4, value.clone()),
+                Some(fqfn::<host_functions::GolemSecretsDisguise>()),
+            )
+            .entry,
+        );
+        assert!(!output.contains(&stand_in), "{output}");
     }
 }
 

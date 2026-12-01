@@ -483,8 +483,9 @@ pub(crate) mod replay_divergence_test_values {
     pub(crate) fn divergence_with_nested_capabilities() -> ReplayDivergence {
         let secret = SchemaValue::Secret(SecretValuePayload {
             secret_id: uuid::Uuid::nil(),
+            environment_id: uuid::Uuid::nil().into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: Some(vec!["credential".to_string()]),
-            version: 3,
             resolved_at: jiff::Timestamp::UNIX_EPOCH,
             category: None,
         });

@@ -1333,19 +1333,45 @@ fn secret_schema(_spec: &SecretSpec) -> Map<String, Value> {
             obj_inline([("type", Value::String("string".to_string()))]),
         ),
     ]);
-    let version = obj_inline([
-        ("type", Value::String("integer".to_string())),
-        ("minimum", Value::Number(0.into())),
-    ]);
+    let owner = serde_json::json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": { "kind": { "const": "environment" } },
+                "required": ["kind"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "agent" },
+                    "agent_id": { "type": "string", "format": "uuid" },
+                    "fingerprint": { "type": "string", "format": "uuid" }
+                },
+                "required": ["kind", "agent_id", "fingerprint"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "tool" },
+                    "tool_name": { "type": "string" }
+                },
+                "required": ["kind", "tool_name"],
+                "additionalProperties": false
+            }
+        ]
+    });
     let resolved_at = obj_inline([
         ("type", Value::String("string".to_string())),
         ("format", Value::String("date-time".to_string())),
     ]);
     let category = obj_inline([("type", Value::String("string".to_string()))]);
     let mut properties = Map::new();
+    properties.insert("environmentId".to_string(), secret_id.clone());
+    properties.insert("owner".to_string(), owner);
     properties.insert("secretId".to_string(), secret_id);
     properties.insert("configKey".to_string(), config_key);
-    properties.insert("version".to_string(), version);
     properties.insert("resolvedAt".to_string(), resolved_at);
     properties.insert("category".to_string(), category);
     let mut m = Map::new();
@@ -1355,7 +1381,8 @@ fn secret_schema(_spec: &SecretSpec) -> Map<String, Value> {
         "required".to_string(),
         Value::Array(vec![
             Value::String("secretId".to_string()),
-            Value::String("version".to_string()),
+            Value::String("environmentId".to_string()),
+            Value::String("owner".to_string()),
             Value::String("resolvedAt".to_string()),
         ]),
     );

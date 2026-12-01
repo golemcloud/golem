@@ -221,12 +221,20 @@ fn secret_emits_canonical_object_shape() {
     assert_eq!(schema["type"], json!("object"));
     assert_eq!(schema["properties"]["secretId"]["type"], json!("string"));
     assert_eq!(schema["properties"]["secretId"]["format"], json!("uuid"));
+    assert_eq!(
+        schema["properties"]["environmentId"]["type"],
+        json!("string")
+    );
+    assert_eq!(
+        schema["properties"]["environmentId"]["format"],
+        json!("uuid")
+    );
     assert_eq!(schema["properties"]["configKey"]["type"], json!("array"));
     assert_eq!(
         schema["properties"]["configKey"]["items"]["type"],
         json!("string")
     );
-    assert_eq!(schema["properties"]["version"]["type"], json!("integer"));
+    assert!(schema["properties"].get("version").is_none());
     assert_eq!(schema["properties"]["resolvedAt"]["type"], json!("string"));
     assert_eq!(
         schema["properties"]["resolvedAt"]["format"],
@@ -236,8 +244,44 @@ fn secret_emits_canonical_object_shape() {
     assert_eq!(schema["additionalProperties"], json!(false));
     let required = schema["required"].as_array().unwrap();
     assert!(required.contains(&Value::String("secretId".to_string())));
-    assert!(required.contains(&Value::String("version".to_string())));
+    assert!(required.contains(&Value::String("environmentId".to_string())));
+    assert!(required.contains(&Value::String("owner".to_string())));
     assert!(required.contains(&Value::String("resolvedAt".to_string())));
+
+    let validator = jsonschema::draft202012::new(&schema).expect("compile secret schema");
+    let id = "00000000-0000-0000-0000-000000000001";
+    for owner in [
+        json!({ "kind": "environment" }),
+        json!({ "kind": "agent", "agent_id": id, "fingerprint": id }),
+        json!({ "kind": "tool", "tool_name": "weather" }),
+    ] {
+        let canonical = json!({
+            "secretId": id,
+            "environmentId": "00000000-0000-0000-0000-000000000002",
+            "owner": owner,
+            "resolvedAt": "2023-11-14T22:13:20Z"
+        });
+        assert!(validator.is_valid(&canonical), "{canonical}");
+        assert!(golem_schema::schema::canonical::secret::from_json(&canonical).is_ok());
+        for field in ["environmentId", "owner"] {
+            let mut missing = canonical.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(!validator.is_valid(&missing), "{missing}");
+        }
+        let mut obsolete = canonical.clone();
+        obsolete["version"] = json!(7);
+        assert!(!validator.is_valid(&obsolete));
+        for invalid_owner in [
+            json!({ "kind": "environment", "tool_name": "weather" }),
+            json!({ "kind": "agent", "agent_id": id }),
+            json!({ "kind": "tool" }),
+            json!({ "kind": "unknown" }),
+        ] {
+            let mut invalid = canonical.clone();
+            invalid["owner"] = invalid_owner;
+            assert!(!validator.is_valid(&invalid), "{invalid}");
+        }
+    }
 }
 
 #[test]

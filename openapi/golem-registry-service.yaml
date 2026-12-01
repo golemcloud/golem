@@ -21057,6 +21057,44 @@ components:
               title: Canonical representation of an agent secret path (segments are each camelCase)
               items:
                 type: string
+    SecretOwner:
+      type: object
+      oneOf:
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - environment
+      - type: object
+        required:
+        - kind
+        - agent_id
+        - fingerprint
+        properties:
+          kind:
+            type: string
+            enum:
+            - agent
+          agent_id:
+            type: string
+            format: uuid
+          fingerprint:
+            type: string
+            format: uuid
+      - type: object
+        required:
+        - kind
+        - tool_name
+        properties:
+          kind:
+            type: string
+            enum:
+            - tool
+          tool_name:
+            type: string
     SecretSpec:
       type: object
       properties:
@@ -21069,20 +21107,22 @@ components:
       type: object
       required:
       - secretId
-      - version
+      - environmentId
+      - owner
       - resolvedAt
       properties:
         secretId:
           type: string
           format: uuid
+        environmentId:
+          $ref: '#/components/schemas/EnvironmentId'
+        owner:
+          $ref: '#/components/schemas/SecretOwner'
         configKey:
           type: array
           items:
             type: string
           nullable: true
-        version:
-          type: integer
-          format: uint64
         resolvedAt:
           type: string
           format: date-time

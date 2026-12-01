@@ -264,8 +264,9 @@ fn sample_snapshot() -> QuotaTokenValuePayload {
 fn sample_secret_snapshot() -> SecretValuePayload {
     SecretValuePayload {
         secret_id: uuid::Uuid::from_u64_pair(3, 4),
+        environment_id: uuid::Uuid::from_u128(5).into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["db".to_string(), "password".to_string()]),
-        version: 7,
         resolved_at: JiffTimestamp::new(1_700_000_010, 0).unwrap(),
         category: Some("api-key".to_string()),
     }

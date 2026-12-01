@@ -2201,10 +2201,7 @@ fn tool_response_secret_hold_admission_payload_pair_roundtrips() {
         },
     );
     assert_host_payload_pair_roundtrip::<host_functions::GolemToolResponseSecretHoldAdmission>(
-        HostRequestGolemToolResponseSecretHoldAdmission {
-            value,
-            targets: Vec::new(),
-        },
+        HostRequestGolemToolResponseSecretHoldAdmission { value },
         HostResponseGolemToolResponseSecretHoldAdmission { admitted: false },
     );
 }
@@ -2274,12 +2271,16 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
     };
     use crate::schema::schema_value::SecretValuePayload;
 
-    let auth = Some(SecretValuePayload {
-        secret_id: uuid::Uuid::from_u128(37),
-        config_key: Some(vec!["external".to_string(), "credential".to_string()]),
-        version: 9,
-        resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
-        category: None,
+    let auth = Some(DurableStreamAuth {
+        secret: SecretValuePayload {
+            secret_id: uuid::Uuid::from_u128(37),
+            environment_id: uuid::Uuid::from_u128(38).into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
+            config_key: Some(vec!["external".to_string(), "credential".to_string()]),
+            resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
+            category: None,
+        },
+        revision: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
     });
     let reader = HostRequestDurableStreamReaderNew {
         options: DurableStreamReaderOptions {
@@ -2299,10 +2300,28 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
     let bytes = desert_rust::serialize_to_byte_vec(&HostRequest::from(reader.clone())).unwrap();
     assert_eq!(
         desert_rust::deserialize::<HostRequest>(&bytes).unwrap(),
-        reader.into()
+        reader.clone().into()
+    );
+    let mut refused_reader = reader.clone();
+    refused_reader.auth.as_mut().unwrap().revision = Err(DurableStreamError::new(
+        DurableStreamErrorKind::PermissionDenied,
+        "Durable stream access denied",
+    ));
+    let refused_id = refused_reader
+        .options
+        .resource_id(refused_reader.auth.as_ref())
+        .unwrap();
+    assert_ne!(refused_id, reader_id);
+    assert_host_payload_pair_schema_roundtrip::<host_functions::GolemAgentDurableStreamReaderNew>(
+        refused_reader,
+        HostResponseDurableStreamResource {
+            resource_id: refused_id,
+        },
     );
     let read = HostRequestDurableStreamRead {
         resource_id: reader_id,
+        options: reader.options,
+        auth: reader.auth,
         checkpoint: DurableStreamCheckpoint {
             offset: "opaque-17".to_string(),
             cursor: Some("cursor-23".to_string()),
@@ -2349,10 +2368,12 @@ fn external_durable_stream_payloads_preserve_checkpoints_and_producer_identity()
     let bytes = desert_rust::serialize_to_byte_vec(&HostRequest::from(writer.clone())).unwrap();
     assert_eq!(
         desert_rust::deserialize::<HostRequest>(&bytes).unwrap(),
-        writer.into()
+        writer.clone().into()
     );
     let append = HostRequestDurableStreamAppend {
         resource_id: writer_id,
+        options: writer.options,
+        auth: writer.auth,
         payload: DurableStreamAppendPayload::Json(vec![
             "[7,3]".to_string(),
             "9007199254740993".to_string(),
@@ -2385,19 +2406,39 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
     };
     let auth = SecretValuePayload {
         secret_id: uuid::Uuid::from_u128(37),
+        environment_id: uuid::Uuid::from_u128(38).into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(vec!["external".into(), "credential".into()]),
-        version: 9,
         resolved_at: jiff::Timestamp::new(1_700_000_000, 0).unwrap(),
         category: Some("streams".into()),
     };
-    let id = reader.resource_id(Some(&auth)).unwrap();
-    let mut reconstructed_auth = auth.clone();
-    reconstructed_auth.resolved_at += jiff::SignedDuration::from_secs(123);
+    let descriptor = DurableStreamAuth {
+        secret: auth.clone(),
+        revision: Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL),
+    };
+    let id = reader.resource_id(Some(&descriptor)).unwrap();
+    let mut reconstructed_auth = descriptor.clone();
+    reconstructed_auth.secret.resolved_at += jiff::SignedDuration::from_secs(123);
     assert_eq!(reader.resource_id(Some(&reconstructed_auth)).unwrap(), id);
     assert_ne!(reader.resource_id(None).unwrap(), id);
+    reconstructed_auth.revision = Ok(crate::model::agent_secret::AgentSecretRevision::INITIAL
+        .next()
+        .unwrap());
+    assert_ne!(reader.resource_id(Some(&reconstructed_auth)).unwrap(), id);
+    reconstructed_auth.revision = Err(DurableStreamError::new(
+        DurableStreamErrorKind::Unavailable,
+        "unavailable",
+    ));
+    assert_ne!(reader.resource_id(Some(&reconstructed_auth)).unwrap(), id);
     for altered in [
         SecretValuePayload {
-            version: 10,
+            environment_id: uuid::Uuid::from_u128(39).into(),
+            ..auth.clone()
+        },
+        SecretValuePayload {
+            owner: golem_schema::schema::schema_value::SecretOwner::Tool {
+                tool_name: "other".into(),
+            },
             ..auth.clone()
         },
         SecretValuePayload {
@@ -2413,6 +2454,10 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
             ..auth.clone()
         },
     ] {
+        let altered = DurableStreamAuth {
+            secret: altered,
+            ..descriptor.clone()
+        };
         assert_ne!(reader.resource_id(Some(&altered)).unwrap(), id);
     }
     for altered in [
@@ -2429,7 +2474,7 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
             ..reader.clone()
         },
     ] {
-        assert_ne!(altered.resource_id(Some(&auth)).unwrap(), id);
+        assert_ne!(altered.resource_id(Some(&descriptor)).unwrap(), id);
     }
     let writer = DurableStreamWriterOptions {
         url: reader.url,
@@ -2438,7 +2483,7 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
         producer_epoch: 13,
         timeout_ms: reader.timeout_ms,
     };
-    let writer_id = writer.resource_id(Some(&auth)).unwrap();
+    let writer_id = writer.resource_id(Some(&descriptor)).unwrap();
     assert_ne!(writer_id, id);
     for altered in [
         DurableStreamWriterOptions {
@@ -2462,7 +2507,7 @@ fn external_durable_stream_resource_identity_covers_descriptor_and_pinned_creden
             ..writer.clone()
         },
     ] {
-        assert_ne!(altered.resource_id(Some(&auth)).unwrap(), writer_id);
+        assert_ne!(altered.resource_id(Some(&descriptor)).unwrap(), writer_id);
     }
 }
 
