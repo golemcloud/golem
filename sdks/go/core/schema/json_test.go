@@ -506,6 +506,17 @@ func TestUnionSelectsByDiscriminator(t *testing.T) {
 	mustReject(t, root, `7`, "matches no declared union branch")
 	mustReject(t, root, `"seven"`, "matches no declared union branch")
 	mustReject(t, root, `true`, "matches no declared union branch")
+	kind := "mail"
+	root = typ(UnionType{Branches: []UnionBranch{
+		{Tag: "mail", Body: typ(RecordType{Fields: []NamedField{
+			{Name: "kind", Body: typ(StringType{})},
+			{Name: "address", Body: typ(StringType{})},
+		}}), Discriminator: FieldEqualsRule{FieldName: "kind", Literal: &kind}},
+	}})
+	if got := roundTrip(t, root, `{"kind":"mail","address":"ops"}`); got != `{"address":"ops","kind":"mail"}` {
+		t.Errorf("an object union value round-tripped to %s", got)
+	}
+	mustReject(t, root, `{"kind":"queue","address":"ops"}`, "matches no declared union branch")
 }
 
 func TestDatetimeIsRFC3339(t *testing.T) {

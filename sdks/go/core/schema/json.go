@@ -1047,6 +1047,13 @@ func (p *packer) build(t SchemaType, value any, path string) (SchemaValue, error
 }
 
 func matchesJSONDiscriminator(rule DiscriminatorRule, value any) bool {
+	if raw, ok := value.(json.RawMessage); ok {
+		var err error
+		value, err = decodePackJSON(raw, true)
+		if err != nil {
+			return false
+		}
+	}
 	text, hasText := value.(string)
 	switch d := rule.(type) {
 	case PrefixRule:
@@ -1066,6 +1073,13 @@ func matchesJSONDiscriminator(rule DiscriminatorRule, value any) bool {
 		field, present := obj[d.FieldName]
 		if d.Literal == nil {
 			return present
+		}
+		if raw, ok := field.(json.RawMessage); ok {
+			var err error
+			field, err = decodePackJSON(raw, false)
+			if err != nil {
+				return false
+			}
 		}
 		text, ok := field.(string)
 		return ok && text == *d.Literal
