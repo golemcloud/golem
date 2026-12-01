@@ -1,3 +1,5 @@
+/// <reference types="node" />
+
 // Snapshot ergonomics: typed `state` schema (scoped + validated),
 // config exclusion, and custom `save`/`restore` factories.
 
@@ -897,10 +899,10 @@ describe('snapshot — custom SQLite connections', () => {
       defineAgent({
         name,
         id: { name: z.string() },
-        snapshotting: { state: z.object({}) },
+        snapshotting: { state: z.object({ label: z.string() }) },
         methods: {},
       }).implement({
-        init: () => ({ db }),
+        init: () => ({ label: 'initial', db }),
         methods: {},
         snapshot: {
           warmDatabases,
@@ -914,12 +916,12 @@ describe('snapshot — custom SQLite connections', () => {
               }
               return constants.SQLITE_OK;
             });
-            return { db };
+            return { label: 'restored', db };
           },
         },
       });
 
-      const restored = restore(name, new TextEncoder().encode('{}'));
+      const restored = restore(name, new TextEncoder().encode('{"label":"restored"}'));
       if (warmDatabases && denyCatalog) {
         await expect(restored).rejects.toThrow(/sqlite_master.*prohibited/);
       } else {

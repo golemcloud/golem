@@ -198,6 +198,8 @@ A custom `snapshot` block can override the default serialization. The restore co
 
 The SDK warms SQLite connections it opens during restore. It does not warm connections returned by a custom `load` unless you set `warmDatabases: true` in the same `snapshot` block as the byte-based `load` hook. Warm-up reads the SQLite catalog and, for file-backed databases, reads all pages when they fit in the page cache. The connection's authorizer must allow these operations. Explicit multipart loaders manage their connections themselves.
 
+Consider opting in when the oplog tail expects a warm cache: a cold connection can make different filesystem calls during replay, causing recovery to fall back to an older snapshot or full replay.
+
 ## Restoration Is Read-Only
 
 Snapshot loading is a specially supported SDK lifecycle operation, not an agent method. Golem runs `load` in read-only mode and does not write anything it does to the oplog. Decoding, local computation, fresh randomness, config reads, and other permitted reads can be used to build the returned state. Mutating host operations and outgoing HTTP or agent RPC calls are rejected before they take effect.
