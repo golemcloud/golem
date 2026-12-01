@@ -10,7 +10,6 @@
 use std::{
     collections::BTreeMap,
     fs,
-    iter::Peekable,
     path::{Component, Path, PathBuf},
     sync::LazyLock,
 };
@@ -19,6 +18,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_zip::tokio::read::fs::ZipFileReader;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use componentize_py::prepared::Prepared;
+use regex::Regex;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -34,93 +34,81 @@ pub fn sdk_version() -> &'static str {
 }
 
 /// Converts a Golem version, such as `1.6.4-rc.2`, to the normalized PEP 440
-/// form that wheel builds write, such as `1.6.4rc2`. A version that PEP 440
-/// cannot express, such as `1.6.0-rc2.2`, is returned unchanged; building the
-/// wheel fails on it.
+/// form that wheel builds write, such as `1.6.4rc2`. It follows the version
+/// grammar and normalization of the `packaging` library, which hatchling
+/// uses. A version that PEP 440 cannot express, such as `1.6.0-rc2.2`, is
+/// returned unchanged; building the wheel fails on it.
 fn python_version(version: &str) -> String {
-    let (version, local) = match version.split_once('+') {
-        Some((version, local)) => (version, Some(local)),
-        None => (version, None),
+    static PEP_440: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?ix)^\s*v?
+            (?:(?P<epoch>[0-9]+)!)?
+            (?P<release>[0-9]+(?:\.[0-9]+)*)
+            (?:[-_.]?(?P<pre_l>alpha|a|beta|b|preview|pre|c|rc)[-_.]?(?P<pre_n>[0-9]+)?)?
+            (?:-(?P<post_n1>[0-9]+)|[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?)?
+            (?:[-_.]?(?P<dev_l>dev)[-_.]?(?P<dev_n>[0-9]+)?)?
+            (?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?
+            \s*$",
+        )
+        .expect("the PEP 440 pattern is valid")
+    });
+    // A number without leading zeros; a missing number counts as 0.
+    let number = |digits: Option<&str>| match digits.map(|d| d.trim_start_matches('0')) {
+        None | Some("") => "0".to_owned(),
+        Some(digits) => digits.to_owned(),
     };
-    let (release, pre) = match version.split_once('-') {
-        Some((release, pre)) => (release, Some(pre)),
-        None => (version, None),
+    let Some(parts) = PEP_440.captures(version) else {
+        return version.to_owned();
     };
-    let unchanged = || {
-        let mut original = version.to_owned();
-        if let Some(local) = local {
-            original.push('+');
-            original.push_str(local);
-        }
-        original
-    };
-    if release.is_empty() || !release.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return unchanged();
+    let text = |name: &str| parts.name(name).map(|m| m.as_str());
+    let mut normalized = String::new();
+    if let Some(epoch) = text("epoch").map(|epoch| number(Some(epoch)))
+        && epoch != "0"
+    {
+        normalized.push_str(&epoch);
+        normalized.push('!');
     }
-    let mut normalized = release.to_owned();
-    if let Some(pre) = pre {
-        // Runs of letters and of digits, without the `.`, `-` and `_` separators.
-        let mut tokens: Vec<String> = Vec::new();
-        let mut previous: Option<bool> = None;
-        for c in pre.chars() {
-            if matches!(c, '.' | '-' | '_') {
-                previous = None;
-                continue;
-            }
-            if !c.is_ascii_alphanumeric() {
-                return unchanged();
-            }
-            let digit = c.is_ascii_digit();
-            if previous == Some(digit) {
-                tokens
-                    .last_mut()
-                    .expect("a run is open")
-                    .push(c.to_ascii_lowercase());
-            } else {
-                tokens.push(c.to_ascii_lowercase().to_string());
-            }
-            previous = Some(digit);
-        }
-        let mut tokens = tokens.iter().map(String::as_str).peekable();
-        let label = match tokens.peek().copied() {
-            Some("a" | "alpha") => Some("a"),
-            Some("b" | "beta") => Some("b"),
-            Some("c" | "rc" | "pre" | "preview") => Some("rc"),
-            _ => None,
-        };
-        if let Some(label) = label {
-            tokens.next();
-            normalized.push_str(label);
-            normalized.push_str(&pre_release_number(&mut tokens));
-        }
-        if tokens.peek() == Some(&"dev") {
-            tokens.next();
-            normalized.push_str(".dev");
-            normalized.push_str(&pre_release_number(&mut tokens));
-        } else if label.is_none() {
-            return unchanged();
-        }
-        if tokens.next().is_some() {
-            return unchanged();
-        }
+    let release = text("release").expect("the pattern requires a release");
+    normalized.push_str(
+        &release
+            .split('.')
+            .map(|part| number(Some(part)))
+            .collect::<Vec<_>>()
+            .join("."),
+    );
+    if let Some(label) = text("pre_l") {
+        normalized.push_str(match label.to_ascii_lowercase().as_str() {
+            "a" | "alpha" => "a",
+            "b" | "beta" => "b",
+            _ => "rc",
+        });
+        normalized.push_str(&number(text("pre_n")));
     }
-    if let Some(local) = local {
+    if text("post_n1").is_some() || text("post_l").is_some() {
+        normalized.push_str(".post");
+        normalized.push_str(&number(text("post_n1").or(text("post_n2"))));
+    }
+    if text("dev_l").is_some() {
+        normalized.push_str(".dev");
+        normalized.push_str(&number(text("dev_n")));
+    }
+    if let Some(local) = text("local") {
         normalized.push('+');
-        normalized.push_str(&local.to_ascii_lowercase().replace(['-', '_'], "."));
+        normalized.push_str(
+            &local
+                .split(['-', '_', '.'])
+                .map(|part| {
+                    if part.chars().all(|c| c.is_ascii_digit()) {
+                        number(Some(part))
+                    } else {
+                        part.to_ascii_lowercase()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("."),
+        );
     }
     normalized
-}
-
-/// Takes the number after a pre-release label, without leading zeros; a label
-/// without a number counts as 0.
-fn pre_release_number<'a>(tokens: &mut Peekable<impl Iterator<Item = &'a str>>) -> String {
-    match tokens.next_if(|token| token.chars().all(|c| c.is_ascii_digit())) {
-        Some(digits) => match digits.trim_start_matches('0') {
-            "" => "0".to_owned(),
-            number => number.to_owned(),
-        },
-        None => "0".to_owned(),
-    }
 }
 
 const PACKAGE: &str = "golem/";
@@ -310,8 +298,9 @@ mod tests {
 
     #[test]
     fn python_versions_match_wheel_builds() {
-        // The expected values are the versions in the file names of wheels
-        // that hatchling 1.33.0 builds for these project versions.
+        // The expected values are the versions that `packaging` 25.0 gives;
+        // hatchling 1.33.0 wheels for the post-release and local cases have the
+        // same versions in their file names.
         for (version, expected) in [
             ("0.0.0", "0.0.0"),
             ("1.6.4", "1.6.4"),
@@ -324,6 +313,16 @@ mod tests {
             ("2.0.0-rc.1.dev.2", "2.0.0rc1.dev2"),
             ("2.0.0-pre.3", "2.0.0rc3"),
             ("2.0.0+build.1", "2.0.0+build.1"),
+            ("1.7.0-1", "1.7.0.post1"),
+            ("1.7.0-0", "1.7.0.post0"),
+            ("1.7.0-post", "1.7.0.post0"),
+            ("1.7.0-r1", "1.7.0.post1"),
+            ("1.7.0-rev.2", "1.7.0.post2"),
+            ("1.7.0-rc.1-1", "1.7.0rc1.post1"),
+            ("1.7.0-rc.1.post.2", "1.7.0rc1.post2"),
+            ("1.7.0-1.dev.3", "1.7.0.post1.dev3"),
+            ("2.0.0+build.01", "2.0.0+build.1"),
+            ("2.0.0+Build-007_x", "2.0.0+build.7.x"),
             // Not a PEP 440 version: hatchling rejects it, so it stays as is.
             ("1.6.0-rc2.2", "1.6.0-rc2.2"),
         ] {

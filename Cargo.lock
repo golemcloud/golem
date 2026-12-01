@@ -4606,6 +4606,7 @@ dependencies = [
  "base64 0.22.1",
  "componentize-py",
  "golem-common",
+ "regex",
  "sha2 0.10.9",
  "tempfile",
  "test-r",
