@@ -1,0 +1,364 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! An oplog processor that an application installs from a file package: its pinned selection,
+//! its delivery to one agent at a time, and the commands that toggle it.
+
+use crate::Tracing;
+use crate::app::{TestContext, cmd, flag};
+use crate::workspace_path;
+use axum::Router;
+use axum::body::Bytes;
+use axum::routing::post;
+use golem_cli::{fs, versions};
+use indoc::formatdoc;
+use serde_json::Value;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use test_r::{inherit_test_dep, test, timeout};
+
+inherit_test_dep!(Tracing);
+
+const PROCESSOR_COMPONENT: &str = "oplog:processor";
+const INSTALLATION: &str = "audit";
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What the oplog processor test component posts for each batch of one agent's oplog.
+#[derive(Clone, Debug, serde::Deserialize)]
+struct Batch {
+    source_worker_id: String,
+    invocations: Vec<Invocation>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct Invocation {
+    fn_name: String,
+}
+
+/// The processor's callback endpoint. It keeps every batch it receives.
+struct Callbacks {
+    url: String,
+    batches: Arc<Mutex<Vec<Batch>>>,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+impl Callbacks {
+    async fn start() -> Self {
+        let batches: Arc<Mutex<Vec<Batch>>> = Arc::default();
+        let received = batches.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = Router::new().route(
+            "/callback",
+            post(move |body: Bytes| async move {
+                received
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&body).unwrap());
+                "ok"
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self {
+            url: format!("http://127.0.0.1:{port}/callback"),
+            batches,
+            _server: server,
+        }
+    }
+
+    /// The names of the methods that the processor was told about for one agent, in delivery order.
+    fn methods_of(&self, agent_id: &str) -> Vec<String> {
+        self.batches
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|batch| batch.source_worker_id == agent_id)
+            .flat_map(|batch| &batch.invocations)
+            .map(|invocation| invocation.fn_name.replace('_', "-"))
+            .collect()
+    }
+
+    async fn wait_for_method(&self, agent_id: &str, method: &str) {
+        let start = tokio::time::Instant::now();
+        while !self.methods_of(agent_id).iter().any(|m| m == method) {
+            assert!(
+                start.elapsed() < DELIVERY_TIMEOUT,
+                "{method} of {agent_id} was not delivered: {:?}",
+                self.methods_of(agent_id)
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+fn environment(version: &str) -> String {
+    formatdoc! {r#"
+        manifestVersion: {version}
+        environments:
+          local:
+            server: local
+    "#, version = version}
+}
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    let path = workspace_path().join("test-components").join(name);
+    assert!(path.is_file(), "build test-components/{name} first");
+    path
+}
+
+/// Packs the prebuilt processor Wasm as version `version` of the package `audit-processor`.
+async fn pack_processor(ctx: &mut TestContext, version: &str, output: &str) {
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+            {environment}app: audit-processor-publisher
+            package: {{ name: audit-processor, version: {version} }}
+            components:
+              {PROCESSOR_COMPONENT}:
+                componentWasm: processor.wasm
+        "#, environment = environment(versions::sdk::MANIFEST)},
+    )
+    .unwrap();
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(
+        ctx.cli(["package", "pack", "--output", output])
+            .await
+            .success_or_dump()
+    );
+}
+
+async fn json(ctx: &TestContext, args: &[&str]) -> Vec<Value> {
+    let mut args = args.to_vec();
+    args.extend([flag::FORMAT, "json"]);
+    let output = ctx.cli(args).await;
+    assert!(output.success_or_dump());
+    output.stdout_json()
+}
+
+/// How the deployment reports the processor component, as `golem component get` prints it.
+async fn deployed_installation(ctx: &TestContext) -> Value {
+    let components = json(ctx, &[cmd::COMPONENT, "get", PROCESSOR_COMPONENT]).await;
+    components
+        .into_iter()
+        .next()
+        .expect("the processor component")
+}
+
+async fn toggle(ctx: &TestContext, command: &str, agent: &str) -> Value {
+    json(
+        ctx,
+        &[cmd::AGENT, command, "--processor-name", INSTALLATION, agent],
+    )
+    .await
+    .into_iter()
+    .next()
+    .expect("the toggle result")
+}
+
+fn lock_and_manifest(dir: &Path) -> (String, String) {
+    (
+        std::fs::read_to_string(dir.join("golem.lock")).unwrap(),
+        std::fs::read_to_string(dir.join("golem.yaml")).unwrap(),
+    )
+}
+
+#[test]
+#[timeout("20 minutes")]
+async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_pinned()
+-> anyhow::Result<()> {
+    let processor = fixture("oplog_processor_release.wasm");
+    let counters = fixture("it_agent_counters_release.wasm");
+
+    let mut ctx = TestContext::new();
+    ctx.start_server().await;
+    let callbacks = Callbacks::start().await;
+
+    // The publisher packs the processor twice: version 1.0.0, and a distinct newer 1.1.0.
+    fs::create_dir_all(ctx.cwd_path_join("publisher"))?;
+    ctx.cd("publisher");
+    std::fs::copy(&processor, ctx.cwd_path_join("processor.wasm"))?;
+    pack_processor(&mut ctx, "1.0.0", "processor-1.0.0.tar").await;
+    pack_processor(&mut ctx, "1.1.0", "processor-1.1.0.tar").await;
+    ctx.cd("..");
+
+    // The installer installs 1.0.0 only, and installs the package's component as the `audit`
+    // processor of the Counter agent type.
+    fs::create_dir_all(ctx.cwd_path_join("installer"))?;
+    ctx.cd("installer");
+    let installer = ctx.cwd_path_join(".");
+    std::fs::copy(&counters, ctx.cwd_path_join("component.wasm"))?;
+    std::fs::copy(
+        ctx.cwd_path_join("../publisher/processor-1.0.0.tar"),
+        ctx.cwd_path_join("processor.tar"),
+    )?;
+    fs::write_str(
+        ctx.cwd_path_join("golem.yaml"),
+        formatdoc! {r#"
+            {environment}app: installer
+            components:
+              it:agent-counters:
+                componentWasm: component.wasm
+            agents:
+              Counter:
+                plugins:
+                  - installationName: {INSTALLATION}
+                    component: {PROCESSOR_COMPONENT}
+                    parameters:
+                      callback-url: {callback_url}
+        "#, environment = environment(versions::sdk::MANIFEST), callback_url = callbacks.url},
+    )?;
+    assert!(
+        ctx.cli(["install", "./processor.tar"])
+            .await
+            .success_or_dump()
+    );
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+
+    // Two agents of the type, each with an `increment` before anything is toggled.
+    let mut agent_ids = Vec::new();
+    for name in ["toggled", "bystander"] {
+        let key = format!(r#"Counter("{name}")"#);
+        let created = json(&ctx, &[cmd::AGENT, cmd::CREATE, &key, "--keyed"]).await;
+        let agent_id = created
+            .iter()
+            .find_map(|doc| doc["agentId"].as_str().map(str::to_owned))
+            .expect("agent create reports the agent ID");
+        assert!(
+            ctx.cli([cmd::AGENT, cmd::INVOKE, &key, "increment"])
+                .await
+                .success_or_dump()
+        );
+        callbacks.wait_for_method(&agent_id, "increment").await;
+        agent_ids.push((key, agent_id));
+    }
+    let (toggled_key, toggled_id) = agent_ids[0].clone();
+    let (bystander_key, bystander_id) = agent_ids[1].clone();
+
+    // The inactive interval: `count` runs while `audit` is deactivated for one agent only.
+    let off = toggle(&ctx, "deactivate-processor", &toggled_key).await;
+    assert_eq!(off["activated"], false);
+    assert_eq!(off["processor"], INSTALLATION);
+    for key in [&toggled_key, &bystander_key] {
+        assert!(
+            ctx.cli([cmd::AGENT, cmd::INVOKE, key, "count"])
+                .await
+                .success_or_dump()
+        );
+    }
+    callbacks.wait_for_method(&bystander_id, "count").await;
+
+    let on = toggle(&ctx, "activate-processor", &toggled_key).await;
+    assert_eq!(on["activated"], true);
+    for key in [&toggled_key, &bystander_key] {
+        assert!(
+            ctx.cli([cmd::AGENT, cmd::INVOKE, key, "component_version"])
+                .await
+                .success_or_dump()
+        );
+    }
+    callbacks
+        .wait_for_method(&toggled_id, "component-version")
+        .await;
+    callbacks
+        .wait_for_method(&bystander_id, "component-version")
+        .await;
+
+    // Delivery is in order, so the later `component-version` shows that `count` is not late.
+    let tail = |methods: Vec<String>| methods.into_iter().filter(|m| m != "agent-initialization");
+    assert_eq!(
+        tail(callbacks.methods_of(&toggled_id)).collect::<Vec<_>>(),
+        ["increment", "component-version"],
+        "the inactive interval is not backfilled"
+    );
+    assert_eq!(
+        tail(callbacks.methods_of(&bystander_id)).collect::<Vec<_>>(),
+        ["increment", "count", "component-version"],
+        "the other agent keeps receiving"
+    );
+
+    // Pinning. A newer package that is only available changes nothing on build and redeploy.
+    let pinned = lock_and_manifest(&installer);
+    assert!(pinned.0.contains("1.0.0"), "{}", pinned.0);
+    let installed = deployed_installation(&ctx).await;
+    std::fs::copy(
+        ctx.cwd_path_join("../publisher/processor-1.1.0.tar"),
+        ctx.cwd_path_join("processor-1.1.0.tar"),
+    )?;
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    assert_eq!(lock_and_manifest(&installer), pinned);
+    assert_eq!(deployed_installation(&ctx).await, installed);
+
+    // A different package at the pinned path is not taken. A warm build keeps the pinned
+    // package, which the digest-keyed cache holds, and a build with a cold cache refuses it.
+    std::fs::copy(
+        ctx.cwd_path_join("processor-1.1.0.tar"),
+        ctx.cwd_path_join("processor.tar"),
+    )?;
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    assert_eq!(lock_and_manifest(&installer), pinned);
+    assert_eq!(deployed_installation(&ctx).await, installed);
+
+    let cold = tempfile::tempdir()?;
+    for file in [
+        "golem.yaml",
+        "golem.lock",
+        "processor.tar",
+        "component.wasm",
+    ] {
+        std::fs::copy(installer.join(file), cold.path().join(file))?;
+    }
+    let refused = tokio::process::Command::new(&ctx.golem_cli_path)
+        .arg("--config-dir")
+        .arg(cold.path().join("config"))
+        .args([cmd::BUILD, flag::YES])
+        .current_dir(cold.path())
+        .output()
+        .await?;
+    let refusal = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        !refused.status.success() && refusal.contains("digest"),
+        "{refusal}"
+    );
+
+    // The explicit way to take the newer package is installing it. Only then the pin changes.
+    std::fs::copy(
+        ctx.cwd_path_join("../publisher/processor-1.0.0.tar"),
+        ctx.cwd_path_join("processor.tar"),
+    )?;
+    assert!(
+        ctx.cli(["install", "./processor-1.1.0.tar"])
+            .await
+            .success_or_dump()
+    );
+    let (lock, manifest) = lock_and_manifest(&installer);
+    assert!(lock.contains("1.1.0") && !lock.contains("1.0.0"), "{lock}");
+    assert!(manifest.contains("processor-1.1.0.tar"), "{manifest}");
+    assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
+    assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
+    let updated = deployed_installation(&ctx).await;
+    assert_eq!(installed["componentRevision"], 0);
+    assert_eq!(
+        updated["componentRevision"], 1,
+        "the newer package deploys as a new revision of the processor component"
+    );
+    Ok(())
+}
