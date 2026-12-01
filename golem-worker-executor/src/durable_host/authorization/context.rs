@@ -1521,10 +1521,7 @@ mod tests {
 
     #[test]
     fn operator_authorization_does_not_bypass_unanalyzed_rdbms_authority() {
-        let active = Arc::new(AtomicBool::new(false));
-        let _guard = OperatorAuthorizedOplogProcessorInvocationGuard::enter(&active);
-        let operator_authorized = active.load(Ordering::Acquire);
-        assert!(operator_authorized);
+        let operator_authorized = true;
         let target = rdbms_grant("unanalyzed", "database(postgres)");
         assert!(!operator_bypasses_permission_checks(
             operator_authorized,

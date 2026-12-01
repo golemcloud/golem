@@ -718,3 +718,107 @@ async fn a_result_and_terminal_committed_between_the_reads_are_both_read() {
     );
     assert_eq!(finished, Some(Ok(())));
 }
+
+#[test]
+async fn an_undecodable_stored_result_is_a_read_error_at_its_entry() {
+    use crate::services::oplog::OplogReadSource;
+    use golem_common::base_model::durable_stream::{
+        StreamSessionRecord, StreamSessionRemoteResultRecord,
+    };
+
+    let (streams, _state, _handle) = routed_stream_session(SessionStreamRole::Output).await;
+    streams
+        .producer
+        .append_session_record(
+            None,
+            StreamSessionRecord::RemoteResult(StreamSessionRemoteResultRecord {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                session_key: streams.session_reference.clone(),
+                result: vec![0xff],
+                stream_mappings: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+    let entry = streams.oplog.current_oplog_index().await;
+    assert!(entry > OplogIndex::from_u64(3));
+    let tail = entry;
+
+    let error = persisted_invocation_result(&streams, false)
+        .await
+        .expect_err("an undecodable stored result must not be read as a result");
+    let SessionError::Unreadable(unreadable) = &error else {
+        panic!("the stored result must fail its agent, got {error:?}");
+    };
+    assert_eq!(unreadable.agent_id, *streams.producer.agent_id());
+    let OplogReadError::Corruption { source, detail } = &unreadable.error else {
+        panic!("an undecodable result is corrupt history, got {unreadable:?}");
+    };
+    assert_eq!(*source, OplogReadSource::Other("durable invocation result"));
+    assert!(
+        detail.starts_with(&format!(
+            "invalid durable invocation result at oplog index {entry}: "
+        )),
+        "{detail}"
+    );
+    assert_eq!(streams.oplog.current_oplog_index().await, tail);
+}
+
+/// The read error of a Prepared input that does not decode names the entry and the input. It does
+/// not show the decoder text, because that text can hold stored values.
+#[test]
+fn an_undecodable_prepared_input_names_its_entry_without_the_decoder_text() {
+    use crate::durable_host::durable_stream::tests::identity;
+    use crate::services::oplog::OplogReadSource;
+    use golem_common::model::component::ComponentRevision;
+    use golem_common::model::durable_stream::{
+        StartAttemptDescriptor, StreamSessionExpiryPolicy, StreamSessionPreparedRecord,
+    };
+
+    let identity = identity();
+    let prepared = StreamSessionPreparedRecord {
+        format_version: DURABLE_STREAM_FORMAT_VERSION,
+        session_key: identity.invocation.idempotency_key,
+        public_session_id: identity.invocation.idempotency_key.to_string(),
+        route_scope: None,
+        expiry_policy: StreamSessionExpiryPolicy::None,
+        expiry_deadline_millis: None,
+        attempt: StartAttemptDescriptor {
+            format_version: DURABLE_STREAM_FORMAT_VERSION,
+            session_key: identity.invocation.clone(),
+            attachment_id: AttachmentId::primary(
+                identity.environment_id,
+                &identity.agent_id,
+                &identity.invocation.idempotency_key,
+            )
+            .unwrap(),
+            expected_callee_fingerprint: identity.fingerprint,
+            attempt_id: AttemptId::fresh(),
+            invocation: PersistedStreamInvocationDescriptor {
+                format_version: DURABLE_STREAM_FORMAT_VERSION,
+                session_key: identity.invocation.clone(),
+                target_component_revision: ComponentRevision::INITIAL,
+                target: PersistedInvocationTarget::AgentMethod {
+                    method_name: "run".into(),
+                },
+                invocation_value: vec![0x0a, 0x7f, 0x13, 0x37],
+                stream_handles: Vec::new(),
+                execution_config: vec![],
+                effective_identity: vec![],
+            },
+            effective_identity: vec![],
+            live_join_buffer_events: 8,
+        },
+        stream_mappings: vec![],
+    };
+
+    let error = resumed_input_schema(&prepared)
+        .expect_err("the stored input does not decode")
+        .at(OplogIndex::from_u64(43));
+    assert_eq!(error.agent_id, identity.invocation.callee);
+    let OplogReadError::Corruption { source, detail } = &error.error else {
+        panic!("an undecodable input is corrupt history, got {error:?}");
+    };
+    assert_eq!(*source, OplogReadSource::Other("prepared session input"));
+    assert_eq!(detail, "invalid prepared session input at oplog index 43");
+}

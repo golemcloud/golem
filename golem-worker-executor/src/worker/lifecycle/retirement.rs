@@ -299,15 +299,19 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         match recorded {
             Ok(_) => {
                 if matches!(pending.kind, InterruptKind::Interrupt(_))
-                    && let Some(key) = status.current_idempotency_key()
+                    && let Some(key) = status
+                        .running
+                        .executing()
+                        .next()
+                        .map(|running| running.key())
                 {
                     self.store_invocation_failure(key, &TrapType::Interrupt(pending.kind))
                         .await;
                 } else if matches!(pending.kind, InterruptKind::Interrupt(_))
-                    && status.settling_invocation.is_some()
+                    && let Some(settling) = status.running.settling().next()
                 {
                     self.store_queued_invocation_failures(
-                        status.settling_invocation.as_ref(),
+                        Some(settling.key()),
                         &TrapType::Interrupt(pending.kind),
                     )
                     .await;

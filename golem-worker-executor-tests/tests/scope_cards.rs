@@ -913,6 +913,165 @@ async fn lent_scope_card_handles_are_refused_after_the_callee_export_return_live
     Ok(())
 }
 
+/// The checks that `SharedScopeAgent::scope_checks` returns: the holder's, each other
+/// invocation's, and those of the holder's background work after its return.
+type SharedScopeChecks = (
+    Vec<(String, bool)>,
+    Vec<Vec<(String, bool)>>,
+    Vec<(String, bool)>,
+);
+
+/// The card gate on an agent that is not serial: invocation A keeps the handle of the scope card
+/// lent to it in the shared agent value. A can use it before and after an await and in its
+/// background work until its return. Invocation B, which runs while A waits, is refused through
+/// the same handle, and so is every invocation after A's return and A's own background work after
+/// it. A real executor restart while A waits replays the same decisions, and a restart after the
+/// end replays them again.
+#[test]
+#[timeout("3m")]
+#[tracing::instrument]
+async fn a_lent_scope_card_is_refused_to_other_invocations_of_a_non_serial_agent(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("host_api_tests")] host_api_tests: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let authority = Arc::new(ScopeCardAuthority::default());
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, host_api_tests)
+        .update_agent_provision_config("ScopeCardAgent", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .extend(scope_card_initial_permissions());
+        })
+        .update_agent_provision_config("SharedScopeAgent", |config| {
+            config
+                .initial_permissions
+                .lower_bound
+                .positive
+                .extend(scope_card_initial_permissions());
+        })
+        .store()
+        .await?;
+    let caller = agent_key!("ScopeCardAgent", "card-gate-caller");
+    let witness_name = "card-gate-witness";
+    let witness = agent_key!("ScopeCardAgent", witness_name);
+    let target_name = "card-gate-target";
+    let target = agent_key!("SharedScopeAgent", target_name);
+    configure_scope_card_root(&authority, &component, &caller)?;
+    executor.start_agent(&component.id, caller.clone()).await?;
+    executor.start_agent(&component.id, witness.clone()).await?;
+    let target_worker = executor.start_agent(&component.id, target.clone()).await?;
+
+    let invoke_target = async |executor: &TestWorkerExecutor,
+                               method: &str,
+                               params: golem_common::schema::TypedSchemaValue|
+           -> anyhow::Result<golem_test_framework::dsl::AgentResult> {
+        executor
+            .invoke_and_await_agent(&component, &target, method, params)
+            .await
+    };
+    let use_held_scope = async |executor: &TestWorkerExecutor| -> anyhow::Result<()> {
+        let checks = invoke_target(executor, "use_held_scope", data_value!(witness_name))
+            .await?
+            .into_typed::<Vec<(String, bool)>>()?;
+        assert!(
+            checks.iter().all(|(_, holds)| *holds),
+            "another invocation used the held card: {checks:?}"
+        );
+        Ok(())
+    };
+    let scope_checks = async |executor: &TestWorkerExecutor| -> anyhow::Result<SharedScopeChecks> {
+        invoke_target(executor, "scope_checks", data_value!())
+            .await?
+            .into_typed::<SharedScopeChecks>()
+    };
+    const POLL_TIMEOUT: Duration = Duration::from_secs(20);
+    const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+    let release = invoke_target(&executor, "create_release", data_value!())
+        .await?
+        .into_typed::<PromiseId>()?;
+    executor
+        .invoke_agent(
+            &component,
+            &caller,
+            "lend_scope_to_shared",
+            data_value!(target_name, witness_name, release.clone()),
+        )
+        .await?;
+    let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
+    while !invoke_target(&executor, "holds_lent_scope", data_value!())
+        .await?
+        .into_typed::<bool>()?
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the shared agent never received the lent card"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+
+    use_held_scope(&executor).await?;
+
+    drop(executor);
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    use_held_scope(&executor).await?;
+    executor
+        .complete_promise(&executor.context.default_environment_id, &release, vec![1])
+        .await?;
+    let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
+    let checks = loop {
+        let checks = scope_checks(&executor).await?;
+        if !checks.2.is_empty() {
+            break checks;
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "the holder's background work never ran after its return: {checks:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
+    use_held_scope(&executor).await?;
+
+    let (holder, _, after_return) = &checks;
+    assert_eq!(
+        holder
+            .iter()
+            .map(|(check, _)| check.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "lending the lent card before an await is permitted",
+            "lending the lent card after an await is permitted",
+            "lending the lent card in background work before the return is permitted",
+        ]
+    );
+    assert!(
+        holder.iter().all(|(_, holds)| *holds),
+        "the holder could not use its lent card before its return: {holder:?}"
+    );
+    assert!(
+        after_return.iter().all(|(_, holds)| *holds),
+        "the holder's background work used the lent card after the return: {after_return:?}"
+    );
+    let checks = scope_checks(&executor).await?;
+    assert_eq!(checks.1.len(), 3, "each use of the held card is recorded");
+
+    drop(executor);
+    let executor = start_scope_card_executor(deps, &context, authority.clone()).await?;
+    assert_eq!(
+        scope_checks(&executor).await?,
+        checks,
+        "replay reproduces the recorded decisions"
+    );
+    executor.check_oplog_is_queryable(&target_worker).await?;
+    Ok(())
+}
+
 /// A crash during the drain, while the export's return hides the lent scope card, must not drop
 /// the roots of the still-installed card. The lent card has a root that expires. After a real
 /// executor restart, replay reaches its tail in background work that runs after the cut-off,
@@ -9056,6 +9215,7 @@ async fn p2_and_p3_environment_replay_uses_the_recorded_filtered_result(
 mod dns_records;
 mod moonbit;
 mod socket_policy;
+mod unreadable_card_replay;
 
 const CARD_LIVENESS_FUNCTION: &str = "golem::permissions::types::card-liveness";
 

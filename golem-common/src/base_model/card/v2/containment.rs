@@ -327,7 +327,7 @@ impl Grant {
     /// Whether this grant's recipient admits the principal with `pair`. A recipient that still
     /// holds a placeholder admits no Golem principal.
     pub fn admits(&self, pair: &Pair, directory: &dyn Directory) -> bool {
-        self.recipient == Recipient::Any
+        *self.recipient() == Recipient::Any
             || Holder::of_pair(pair, directory)
                 .is_some_and(|holder| recipient_admits(self, &holder, directory))
     }
@@ -708,7 +708,7 @@ fn owner_contains(parent: &Grant, child: &Grant, directory: &dyn Directory) -> b
 
 /// The one principal that a grant's recipient admits, when the recipient names exactly one.
 fn single_holder(grant: &Grant, directory: &dyn Directory) -> Option<Holder> {
-    match &grant.recipient {
+    match grant.recipient() {
         Recipient::Set(patterns) => match patterns.as_slice() {
             [only] => exact_holder(only, &grant.agent_fingerprints, directory),
             _ => None,
@@ -827,7 +827,7 @@ fn pattern_covers(
 }
 
 fn recipient_covers(parent: &Grant, child: &Grant, directory: &dyn Directory) -> bool {
-    match (&parent.recipient, &child.recipient) {
+    match (parent.recipient(), child.recipient()) {
         (Recipient::Any, _) => true,
         (Recipient::Set(_), Recipient::Any) => false,
         (Recipient::Set(parents), Recipient::Set(children)) => children.iter().all(|c| {
@@ -845,7 +845,7 @@ fn recipient_covers(parent: &Grant, child: &Grant, directory: &dyn Directory) ->
 }
 
 fn recipient_admits(grant: &Grant, holder: &Holder, directory: &dyn Directory) -> bool {
-    match &grant.recipient {
+    match grant.recipient() {
         Recipient::Any => true,
         Recipient::Set(patterns) => patterns
             .iter()

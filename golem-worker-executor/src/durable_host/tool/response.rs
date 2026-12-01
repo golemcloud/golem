@@ -339,20 +339,15 @@ pub(super) fn first_output_limit_error(
 }
 
 pub(super) fn publish_output_completions(
-    stage_attachments: bool,
     stdout_completion_only: bool,
     stderr_completion_only: bool,
     stdout: Option<&AttachmentController>,
     stderr: Option<&AttachmentController>,
 ) {
-    if (stage_attachments || stdout_completion_only)
-        && let Some(stdout) = stdout
-    {
+    if stdout_completion_only && let Some(stdout) = stdout {
         stdout.publish_completion();
     }
-    if (stage_attachments || stderr_completion_only)
-        && let Some(stderr) = stderr
-    {
+    if stderr_completion_only && let Some(stderr) = stderr {
         stderr.publish_completion();
     }
 }

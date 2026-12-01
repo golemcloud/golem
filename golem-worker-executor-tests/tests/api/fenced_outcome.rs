@@ -163,6 +163,13 @@ async fn selected_writer_fence(
         assigned.result,
         Some(assign_shards_response::Result::Success(_))
     ));
+    if failure {
+        // The assignment's recovery runs the uncommitted invocation, which traps and fails the
+        // agent. Wait for that, so the retry always meets the recorded failure.
+        executor
+            .wait_for_status(&id, AgentStatus::Failed, Duration::from_secs(30))
+            .await?;
+    }
     let retried = executor
         .invoke_and_await_agent_with_key(
             &component,
@@ -178,7 +185,8 @@ async fn selected_writer_fence(
             retried.expect_err("the new owner must record the guest failure")
         );
         assert!(
-            rendered.contains("Component trapped"),
+            rendered.contains("Previous invocation failed")
+                && rendered.contains("value is too large"),
             "the fresh owner must publish the actual guest trap, got {rendered}"
         );
     } else {
