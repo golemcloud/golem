@@ -25557,6 +25557,57 @@ components:
       required:
       - timestamp
       - observation
+    A2aDetails:
+      title: A2aDetails
+      description: The A2A handler declaration of an agent type.
+      type: object
+      properties:
+        handler:
+          description: Name of the method that handles A2A messages.
+          type: string
+        accepts:
+          description: Media types the handler accepts. Empty when not declared.
+          default: []
+          type: array
+          items:
+            type: string
+        produces:
+          description: Media types the handler produces. Empty when not declared.
+          default: []
+          type: array
+          items:
+            type: string
+        skills:
+          default: []
+          type: array
+          items:
+            $ref: '#/components/schemas/A2aSkill'
+      required:
+      - handler
+    A2aSkill:
+      title: A2aSkill
+      description: One skill listed on the agent type's A2A Agent Card.
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        tags:
+          default: []
+          type: array
+          items:
+            type: string
+        examples:
+          default: []
+          type: array
+          items:
+            type: string
+      required:
+      - id
+      - name
     Account:
       title: Account
       type: object
@@ -26429,6 +26480,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentConfigDeclarationSchema'
+        a2a:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/A2aDetails'
+          - nullable: true
       required:
       - type_name
       - kind

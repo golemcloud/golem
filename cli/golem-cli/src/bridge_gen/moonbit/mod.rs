@@ -1611,9 +1611,9 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                     writer.line("errdefer value.release_resources(@model_host.resource_drops())");
                 }
                 if ephemeral {
-                    writer.line(format!("let decoded = {decode} catch {{"));
+                    writer.line(format!("let decoded = try {{ {decode} }} catch {{"));
                 } else {
-                    writer.line(format!("{decode} catch {{"));
+                    writer.line(format!("try {{ {decode} }} catch {{"));
                 }
                 writer.indent();
                 writer.line(format!(
@@ -1660,7 +1660,7 @@ fn guest_decode_unstructured_binary(value : @model.SchemaValue) -> UnstructuredB
                 ));
                 writer.dedent();
                 writer.line("}");
-                writer.line(format!("{decode} catch {{"));
+                writer.line(format!("try {{ {decode} }} catch {{"));
                 writer.indent();
                 writer.line(format!(
                     "error => raise @common.AgentError::InvalidType({} + repr(error))",
@@ -3773,6 +3773,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         };
         let dir = TempDir::new().unwrap();
         let target = Utf8Path::from_path(dir.path()).unwrap();
@@ -3840,6 +3841,7 @@ mod tests {
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
+            a2a: None,
         };
         let dir = TempDir::new().unwrap();
         let target = Utf8Path::from_path(dir.path()).unwrap();

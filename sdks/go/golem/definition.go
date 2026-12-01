@@ -121,6 +121,9 @@ func (d *definitions) discover() ([]common.AgentType, []engine.DefError) {
 			errs = append(errs, engine.DefError{Agent: name, Detail: err.Error()})
 			continue
 		}
+		if problem := e.a2aProblem(); problem != "" {
+			errs = append(errs, engine.DefError{Agent: name, Detail: problem})
+		}
 		for _, reason := range invalids {
 			// reason already names the offending type (e.g. "int has a
 			// platform-dependent width; …").

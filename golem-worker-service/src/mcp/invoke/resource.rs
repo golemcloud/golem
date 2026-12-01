@@ -22,7 +22,10 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::caller::Caller;
 use golem_common::schema::agent::OutputSchema;
 use golem_common::schema::graph::SchemaGraph;
-use golem_common::schema::multimodal::multimodal_variant_cases;
+use golem_common::schema::multimodal::{
+    BinaryPartContent, StandardPart, is_standard_multimodal_schema_type, multimodal_variant_cases,
+    standard_multimodal_from_value,
+};
 use golem_common::schema::schema_type::SchemaType;
 use golem_common::schema::schema_value::{
     BinaryValuePayload, SchemaValue, TextValuePayload, VariantValuePayload,
@@ -173,6 +176,14 @@ fn map_agent_response_to_resource_contents(
         return Ok(vec![]);
     };
 
+    if is_standard_multimodal_schema_type(graph, ty).map_err(internal_error)? {
+        let parts = standard_multimodal_from_value(&value).map_err(internal_error)?;
+        return Ok(parts
+            .into_iter()
+            .map(|part| standard_part_to_resource_content(part, uri))
+            .collect());
+    }
+
     // Multimodal output: `list<variant<… Role::Multimodal>>`.
     if let Some(cases) = multimodal_variant_cases(graph, ty).map_err(internal_error)? {
         let elements = match value {
@@ -264,6 +275,55 @@ fn schema_value_to_resource_content(
         text: json_value.to_string(),
         meta: None,
     })
+}
+
+/// Render a standard part into MCP `ResourceContents`: text as a
+/// `text/plain` resource, inline bytes as a blob, a URL as a `text/uri-list`
+/// resource (a resource read cannot redirect), and data as an
+/// `application/json` text resource. The media type of a text, inline binary
+/// or data part, when present, replaces these defaults.
+fn standard_part_to_resource_content(part: StandardPart, uri: &str) -> ResourceContents {
+    let uri = uri.to_string();
+    match part {
+        StandardPart::Text { text, annotations } => ResourceContents::TextResourceContents {
+            uri,
+            mime_type: Some(
+                annotations
+                    .media_type
+                    .unwrap_or_else(|| "text/plain".to_string()),
+            ),
+            text,
+            meta: None,
+        },
+        StandardPart::Binary {
+            content: BinaryPartContent::Inline(bytes),
+            annotations,
+        } => ResourceContents::BlobResourceContents {
+            uri,
+            mime_type: annotations.media_type,
+            blob: base64::engine::general_purpose::STANDARD.encode(bytes),
+            meta: None,
+        },
+        StandardPart::Binary {
+            content: BinaryPartContent::Url(url),
+            ..
+        } => ResourceContents::TextResourceContents {
+            uri,
+            mime_type: Some("text/uri-list".to_string()),
+            text: url,
+            meta: None,
+        },
+        StandardPart::Data { data, annotations } => ResourceContents::TextResourceContents {
+            uri,
+            mime_type: Some(
+                annotations
+                    .media_type
+                    .unwrap_or_else(|| "application/json".to_string()),
+            ),
+            text: data,
+            meta: None,
+        },
+    }
 }
 
 /// Render a raw `Text` / `Binary` value into MCP `ResourceContents` (text or
@@ -591,6 +651,58 @@ mod tests {
         );
         assert!(
             matches!(&contents[1], ResourceContents::BlobResourceContents { blob, .. } if blob == "AQID")
+        );
+    }
+
+    #[test]
+    fn standard_multimodal_returns_one_content_per_part() {
+        use golem_common::schema::multimodal::{
+            PartAnnotations, standard_multimodal_schema_type, standard_multimodal_value,
+        };
+        let output = OutputSchema::Single(Box::new(standard_multimodal_schema_type()));
+        let response = standard_multimodal_value(&[
+            StandardPart::Text {
+                text: "snow report".to_string(),
+                annotations: Default::default(),
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Inline(vec![1, 2, 3]),
+                annotations: PartAnnotations {
+                    media_type: Some("image/png".to_string()),
+                    ..Default::default()
+                },
+            },
+            StandardPart::Binary {
+                content: BinaryPartContent::Url("https://example.com/map.png".to_string()),
+                annotations: Default::default(),
+            },
+            StandardPart::Data {
+                data: r#"{"cm":12}"#.to_string(),
+                annotations: Default::default(),
+            },
+        ]);
+        let contents =
+            map_agent_response_to_resource_contents(&graph(), &output, Some(response), TEST_URI)
+                .unwrap();
+        let text = |mime_type: &str, text: &str| ResourceContents::TextResourceContents {
+            uri: TEST_URI.to_string(),
+            mime_type: Some(mime_type.to_string()),
+            text: text.to_string(),
+            meta: None,
+        };
+        assert_eq!(
+            contents,
+            vec![
+                text("text/plain", "snow report"),
+                ResourceContents::BlobResourceContents {
+                    uri: TEST_URI.to_string(),
+                    mime_type: Some("image/png".to_string()),
+                    blob: "AQID".to_string(),
+                    meta: None,
+                },
+                text("text/uri-list", "https://example.com/map.png"),
+                text("application/json", r#"{"cm":12}"#),
+            ]
         );
     }
 

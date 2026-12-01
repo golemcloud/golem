@@ -728,6 +728,7 @@ impl ResidentWorker {
                     http_mount: None,
                     snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
                     config: Vec::new(),
+                    a2a: None,
                 }],
                 BTreeMap::from([(
                     parsed.agent_type.clone(),
@@ -1786,6 +1787,7 @@ async fn a_repeated_durable_session_start_reuses_its_prepared_attempt_and_refuse
             http_mount: None,
             snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
             config: Vec::new(),
+            a2a: None,
         }],
         Default::default(),
     );

@@ -94,6 +94,7 @@ fn make_agent_type(name: &str, fields: Vec<(&str, SchemaType)>) -> AgentTypeSche
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
+        a2a: None,
     }
 }
 

@@ -12062,6 +12062,57 @@ paths:
       operationId: restore_tool_middleware_release
 components:
   schemas:
+    A2aDetails:
+      type: object
+      title: A2aDetails
+      description: The A2A handler declaration of an agent type.
+      required:
+      - handler
+      properties:
+        handler:
+          type: string
+          description: Name of the method that handles A2A messages.
+        accepts:
+          type: array
+          description: Media types the handler accepts. Empty when not declared.
+          default: []
+          items:
+            type: string
+        produces:
+          type: array
+          description: Media types the handler produces. Empty when not declared.
+          default: []
+          items:
+            type: string
+        skills:
+          type: array
+          default: []
+          items:
+            $ref: '#/components/schemas/A2aSkill'
+    A2aSkill:
+      type: object
+      title: A2aSkill
+      description: One skill listed on the agent type's A2A Agent Card.
+      required:
+      - id
+      - name
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        tags:
+          type: array
+          default: []
+          items:
+            type: string
+        examples:
+          type: array
+          default: []
+          items:
+            type: string
     Account:
       type: object
       title: Account
@@ -12969,6 +13020,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentConfigDeclarationSchema'
+        a2a:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/A2aDetails'
+          - nullable: true
     ApiAddDelayPolicy:
       type: object
       title: ApiAddDelayPolicy

@@ -51,7 +51,7 @@ func (EnOrDe) Languages() []string { return []string{"en", "de"} }
 // ContentIn carries unstructured and multimodal content.
 type ContentIn struct {
 	Doc   golem.UnstructuredText[EnOrDe]
-	Media golem.Multimodal
+	Media golem.MultimodalOf[golem.Modality]
 }
 
 // EchoContent returns the content it was sent.
@@ -216,7 +216,7 @@ func init() {
 	ops.Handle(Content, func(*golem.Context[opsState], golem.Unit) string {
 		out := EchoContent.MustCall(Source.Upsert(SourceID{Name: "content"}), ContentIn{
 			Doc: golem.UnstructuredText[EnOrDe]{Text: "hallo", Language: "de"},
-			Media: golem.Multimodal{
+			Media: golem.MultimodalOf[golem.Modality]{
 				golem.TextModality{Value: golem.UnstructuredText[golem.AnyLanguage]{URL: "https://example.com/a.txt"}},
 				golem.BinaryModality{Value: golem.UnstructuredBinary[golem.AnyMimeType]{Data: []byte{1, 2}, MimeType: "image/png"}},
 			},

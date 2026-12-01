@@ -4023,6 +4023,7 @@ dependencies = [
  "a2a-pb",
  "bytes",
  "futures",
+ "golem-schema",
  "poem",
  "serde",
  "serde_json",

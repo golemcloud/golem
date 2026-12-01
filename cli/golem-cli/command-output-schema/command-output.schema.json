@@ -9159,7 +9159,31 @@
         "serial": { "type": "boolean" },
         "http_mount": { "oneOf": [{ "$ref": "#/definitions/HttpMountDetails" }, { "type": "null" }] },
         "snapshotting": { "$ref": "#/definitions/Snapshotting" },
-        "config": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclaration" } }
+        "config": { "type": "array", "items": { "$ref": "#/definitions/AgentConfigDeclaration" } },
+        "a2a": { "$ref": "#/definitions/A2aDetails" }
+      },
+      "additionalProperties": false
+    },
+    "A2aDetails": {
+      "type": "object",
+      "required": ["handler"],
+      "properties": {
+        "handler": { "type": "string" },
+        "accepts": { "type": "array", "items": { "type": "string" } },
+        "produces": { "type": "array", "items": { "type": "string" } },
+        "skills": { "type": "array", "items": { "$ref": "#/definitions/A2aSkill" } }
+      },
+      "additionalProperties": false
+    },
+    "A2aSkill": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "examples": { "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
     },

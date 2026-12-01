@@ -5003,6 +5003,7 @@ mod rejection_mapping_tests {
                 http_mount: None,
                 snapshotting: Snapshotting::Disabled(Empty {}),
                 config: vec![],
+                a2a: None,
             }],
             BTreeMap::new(),
         );

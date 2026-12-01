@@ -1639,6 +1639,22 @@ fn external_rest_generation_uses_native_null_float_and_local_result_validation()
 }
 
 #[test]
+fn a2a_handler_clients_compile_in_both_modes() {
+    for mode in [
+        TypeScriptBridgeMode::ExternalRest,
+        TypeScriptBridgeMode::GuestWasmRpc,
+    ] {
+        let dir = TempDir::new().unwrap();
+        let target = Utf8Path::from_path(dir.path()).unwrap();
+        generate_and_compile_with_mode(
+            crate::bridge_gen::fixtures::a2a_handler_agent("typescript"),
+            target,
+            mode,
+        );
+    }
+}
+
+#[test]
 fn external_streaming_multimodal_constructor_and_method_compile() {
     let dir = TempDir::new().unwrap();
     let target = Utf8Path::from_path(dir.path()).unwrap();
