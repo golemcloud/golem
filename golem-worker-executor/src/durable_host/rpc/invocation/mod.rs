@@ -286,6 +286,7 @@ fn operation_verb(operation: InvocationHandleOperation) -> &'static str {
         InvocationHandleOperation::Status => "invocation-status",
         InvocationHandleOperation::Await => "invocation-await",
         InvocationHandleOperation::Cancel => "invocation-cancel",
+        InvocationHandleOperation::RegisterWaiter => "invocation-register-waiter",
         InvocationHandleOperation::Unspecified => "invocation-handle",
     }
 }

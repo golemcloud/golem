@@ -128,6 +128,10 @@ impl SqliteKeyValueStorage {
                 owned_agent_id,
                 fingerprint,
             } => format!("promises:{}:{fingerprint}", owned_agent_id.storage_key()),
+            KeyValueStorageNamespace::RpcWaiters {
+                owned_agent_id,
+                fingerprint,
+            } => format!("rpc-waiters:{}:{fingerprint}", owned_agent_id.storage_key()),
             KeyValueStorageNamespace::Schedule => "schedule".to_string(),
             KeyValueStorageNamespace::UserDefined {
                 environment_id,

@@ -387,6 +387,12 @@ impl WorkerService for DefaultWorkerService {
             "promises",
         )
         .await?;
+        self.remove_all_fields(
+            owned_agent_id,
+            crate::services::rpc_waiters::rpc_waiters_namespace(owned_agent_id, fingerprint),
+            "RPC waiters",
+        )
+        .await?;
 
         let shard_assignment = self
             .shard_service
@@ -401,6 +407,68 @@ impl WorkerService for DefaultWorkerService {
                 owned_agent_id: owned_agent_id.clone(),
                 fingerprint,
             },
+        )
+        .await
+    }
+
+    async fn register_rpc_waiter(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        invocation: &InvocationId,
+        waiter: crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<bool, WorkerExecutorError> {
+        self.run_excluding_removal(
+            &owned_agent_id.agent_id,
+            Box::pin(async move {
+                // A removal that finished before the gate was taken leaves no identity of this
+                // incarnation; a row written now would never be removed.
+                let identity = self.resolve_agent_identity(owned_agent_id).await?;
+                if !identity.is_some_and(|identity| identity.fingerprint == fingerprint) {
+                    return Ok(false);
+                }
+                crate::services::rpc_waiters::register(
+                    self.key_value_storage.as_ref(),
+                    crate::services::rpc_waiters::rpc_waiters_namespace(
+                        owned_agent_id,
+                        fingerprint,
+                    ),
+                    invocation,
+                    waiter,
+                )
+                .await
+                .map(|()| true)
+            }),
+        )
+        .await
+    }
+
+    async fn unregister_rpc_waiter(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        invocation: &InvocationId,
+        waiter: &crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        crate::services::rpc_waiters::unregister(
+            self.key_value_storage.as_ref(),
+            crate::services::rpc_waiters::rpc_waiters_namespace(owned_agent_id, fingerprint),
+            invocation,
+            waiter,
+        )
+        .await
+    }
+
+    async fn take_rpc_waiters(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        fingerprint: AgentFingerprint,
+        invocation: &InvocationId,
+    ) -> Result<Vec<crate::services::rpc_waiters::RpcWaiter>, WorkerExecutorError> {
+        crate::services::rpc_waiters::take(
+            self.key_value_storage.as_ref(),
+            crate::services::rpc_waiters::rpc_waiters_namespace(owned_agent_id, fingerprint),
+            invocation,
         )
         .await
     }

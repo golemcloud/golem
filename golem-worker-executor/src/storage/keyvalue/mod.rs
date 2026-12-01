@@ -1064,6 +1064,12 @@ pub enum KeyValueStorageNamespace {
         owned_agent_id: OwnedAgentId,
         fingerprint: AgentFingerprint,
     },
+    /// The agents that wait on the result of an invocation of one agent incarnation, one field
+    /// per invocation. Waking them is a hint, so losing a field only delays a waiter.
+    RpcWaiters {
+        owned_agent_id: OwnedAgentId,
+        fingerprint: AgentFingerprint,
+    },
     Schedule,
     UserDefined {
         environment_id: EnvironmentId,

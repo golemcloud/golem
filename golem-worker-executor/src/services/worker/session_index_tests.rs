@@ -1309,6 +1309,35 @@ impl WorkerService for ScriptedCoverage {
     ) -> Result<bool, WorkerExecutorError> {
         unimplemented!()
     }
+
+    async fn register_rpc_waiter(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _invocation: &golem_common::model::InvocationId,
+        _waiter: crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<bool, WorkerExecutorError> {
+        unimplemented!()
+    }
+
+    async fn unregister_rpc_waiter(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _invocation: &golem_common::model::InvocationId,
+        _waiter: &crate::services::rpc_waiters::RpcWaiter,
+    ) -> Result<(), WorkerExecutorError> {
+        unimplemented!()
+    }
+
+    async fn take_rpc_waiters(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _fingerprint: AgentFingerprint,
+        _invocation: &golem_common::model::InvocationId,
+    ) -> Result<Vec<crate::services::rpc_waiters::RpcWaiter>, WorkerExecutorError> {
+        unimplemented!()
+    }
 }
 
 /// At a fork marker after the indexed coverage, the fold of a stream session suffix reads the

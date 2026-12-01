@@ -138,6 +138,13 @@ impl RedisKeyValueStorage {
                 "promises:{}:{fingerprint}",
                 owned_agent_id.storage_key()
             )),
+            KeyValueStorageNamespace::RpcWaiters {
+                owned_agent_id,
+                fingerprint,
+            } => Some(format!(
+                "rpc-waiters:{}:{fingerprint}",
+                owned_agent_id.storage_key()
+            )),
             KeyValueStorageNamespace::Schedule => None,
             KeyValueStorageNamespace::UserDefined {
                 environment_id,
