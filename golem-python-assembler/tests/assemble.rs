@@ -922,7 +922,7 @@ async fn builds_from_the_sdk_wheel() -> Result<()> {
 async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
     let original = wheel_files(&sdk_wheel()).await?;
     type Edit = fn(&mut Vec<(String, Vec<u8>)>);
-    let cases: [(&str, Edit, String); 6] = [
+    let cases: [(&str, Edit, String); 7] = [
         (
             "corrupt SDK source",
             |files| file(files, "golem/_registry.py").push(b'#'),
@@ -965,6 +965,15 @@ async fn rejects_mismatched_and_corrupt_wheels() -> Result<()> {
                 fix_record(files);
             },
             "the wheel contains the unsafe path `golem/../../escape.py`".to_string(),
+        ),
+        (
+            "names that differ only in case",
+            |files| {
+                let source = file(files, "golem/_registry.py").clone();
+                files.push(("golem/_REGISTRY.py".into(), source));
+                fix_record(files);
+            },
+            "the wheel contains `golem/_REGISTRY.py` twice, ignoring case".to_string(),
         ),
     ];
     let dir = tempfile::tempdir()?;
