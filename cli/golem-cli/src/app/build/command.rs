@@ -103,7 +103,6 @@ async fn execute_assemble_python(
             command,
             source_files: &source_files,
             sdk_wheel: &wheel_digest,
-            prepared_identity: golem_python_assembler::PREPARED_IDENTITY,
         })?
         .with_sources(|| [&source_dir, &pyproject, &wheel])
         .with_targets(|| [&output])

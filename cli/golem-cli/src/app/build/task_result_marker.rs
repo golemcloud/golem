@@ -260,7 +260,6 @@ pub struct AssemblePythonCommandMarkerHash<'a> {
     /// The BLAKE3 hash of the SDK wheel, which contains the SDK sources and the
     /// prepared runtime and bindings.
     pub sdk_wheel: &'a str,
-    pub prepared_identity: &'a str,
 }
 
 impl TaskResultMarkerHashSource for AssemblePythonCommandMarkerHash<'_> {
