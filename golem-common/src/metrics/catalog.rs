@@ -867,6 +867,9 @@ catalog! {
         metric AGENT_STATUS_FLUSH_FAILED_TOTAL: CounterVec = Metric::new(
             "golem_agent_status_flush_failed_total", NoUnit, &["reason"],
             "Cached agent status blob flushes that failed, by reason (background/forced)");
+        metric AGENT_SNAPSHOT_DECLINED_TOTAL: Counter = Metric::new(
+            "golem_agent_snapshot_declined_total", NoUnit, &[],
+            "Agent snapshot saves that deliberately declined with a message");
         metric REPLAY_METADATA_SCAN_ENTRIES_TOTAL: CounterVec = Metric::new(
             "golem_replay_metadata_scan_entries_total", NoUnit, &["start"],
             "Oplog entries scanned for recovery metadata when a replay generation starts, by \

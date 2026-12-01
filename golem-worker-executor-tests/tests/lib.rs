@@ -510,6 +510,12 @@ test_component!(
     "it:agent-update"
 );
 test_component!(
+    snapshot_decline,
+    "snapshot_decline",
+    "snapshot_decline_release",
+    "snapshot:decline"
+);
+test_component!(
     agent_update_v2,
     "agent_update_v2",
     "it_agent_update_v2_release",

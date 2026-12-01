@@ -13,7 +13,9 @@
 // limitations under the License.
 
 use crate::Tracing;
-use crate::durability::{assert_snapshot_recovery_failed, assert_snapshot_recovery_loaded};
+use crate::durability::{
+    assert_snapshot_declined, assert_snapshot_recovery_failed, assert_snapshot_recovery_loaded,
+};
 use async_lock::Mutex;
 use axum::Router;
 use axum::routing::post;
@@ -33,6 +35,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId, ScanCursor, Timestamp};
 use golem_common::{agent_key, data_value};
+use golem_test_framework::dsl::oplog_shape::assert_settled_oplog;
 use golem_test_framework::dsl::{TestDsl, update_counts};
 
 use golem_common::model::account::AccountId;
@@ -74,6 +77,10 @@ use tracing::{Instrument, debug};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(
+    #[tagged_as("snapshot_decline")]
+    PrecompiledComponent
+);
 inherit_test_dep!(
     #[tagged_as("agent_update_v1")]
     PrecompiledComponent
@@ -10328,5 +10335,186 @@ async fn a_diverging_automatic_update_keeps_its_class_and_divergence_across_a_re
     );
     assert!(recorded.request.is_some());
     assert_eq!(expected.request.as_deref(), recorded.request.as_ref());
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn manual_update_declined_snapshot_fails_once_and_keeps_the_source_running(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, snapshot_decline)
+        .store()
+        .await?;
+    let key = agent_key!("SnapshotDecline");
+    let worker = executor.start_agent(&component.id, key.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &key, "increment", data_value!())
+        .await?;
+    let target = executor
+        .update_component(&component.id, "snapshot_decline_release")
+        .await?;
+
+    executor
+        .manual_update_worker(&worker, target.revision, false)
+        .await?;
+    let failed = wait_for_update_counts(&executor, &worker, (0, 0, 1)).await?;
+    assert_eq!(failed.component_revision, component.revision);
+    let failure = failed
+        .updates
+        .iter()
+        .find_map(|update| match update {
+            UpdateRecord::FailedUpdate(failure) => Some(failure),
+            _ => None,
+        })
+        .expect("the decline must fail the manual update");
+    assert_eq!(
+        failure.details.as_deref(),
+        Some("snapshot save declined: snapshot deliberately declined")
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &key, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        2
+    );
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::FailedUpdate(_)))
+            .count(),
+        1
+    );
+    assert!(
+        !oplog
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+    );
+    assert_settled_oplog(&oplog, &[], &[]);
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn automatic_update_replays_when_declines_leave_no_snapshot(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_snapshot_policy(
+        deps,
+        &context,
+        SnapshotPolicy::EveryNInvocation { count: 2 },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, snapshot_decline)
+        .store()
+        .await?;
+    let key = agent_key!("SnapshotDecline");
+    let worker = executor.start_agent(&component.id, key.clone()).await?;
+    let mut events = executor.capture_output(&worker).await?;
+    executor
+        .invoke_and_await_agent(&component, &key, "increment", data_value!())
+        .await?;
+    assert_snapshot_declined(&mut events).await;
+    let target = executor
+        .update_component(&component.id, "snapshot_decline_release")
+        .await?;
+
+    executor
+        .auto_update_worker(&worker, target.revision, false)
+        .await?;
+    let updated = wait_for_update_counts(&executor, &worker, (0, 1, 0)).await?;
+    assert_eq!(updated.component_revision, target.revision);
+    assert!(updated.updates.iter().any(|update| matches!(update,
+        UpdateRecord::SuccessfulUpdate(update) if update.snapshot_assisted_details.is_none())));
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&target, &key, "increment", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        2
+    );
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(
+        !oplog
+            .iter()
+            .any(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+    );
+    assert_settled_oplog(&oplog, &[], &[]);
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn automatic_update_keeps_the_snapshot_before_a_decline(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start_with_snapshot_policy(
+        deps,
+        &context,
+        SnapshotPolicy::EveryNInvocation { count: 2 },
+    )
+    .await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, snapshot_decline)
+        .store()
+        .await?;
+    let key = agent_key!("SnapshotDecline");
+    let worker = executor.start_agent(&component.id, key.clone()).await?;
+    executor
+        .invoke_and_await_agent(&component, &key, "allow", data_value!())
+        .await?;
+    let saved = wait_for_snapshot_after(&executor, &worker, OplogIndex::INITIAL).await?;
+    let mut events = executor.capture_output(&worker).await?;
+    executor
+        .invoke_and_await_agent(&component, &key, "increment", data_value!())
+        .await?;
+    executor
+        .invoke_and_await_agent(&component, &key, "decline", data_value!())
+        .await?;
+    assert_snapshot_declined(&mut events).await;
+    let target = executor
+        .update_component(&component.id, "snapshot_decline_release")
+        .await?;
+
+    executor
+        .auto_update_worker(&worker, target.revision, false)
+        .await?;
+    let updated = wait_for_update_counts(&executor, &worker, (0, 1, 0)).await?;
+    assert!(updated.updates.iter().any(|update| matches!(update,
+        UpdateRecord::SuccessfulUpdate(update) if update.snapshot_assisted_details.is_some())));
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&target, &key, "get", data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        1
+    );
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::Snapshot(_)))
+            .map(|entry| entry.oplog_index)
+            .collect::<Vec<_>>(),
+        vec![saved]
+    );
+    assert_settled_oplog(&oplog, &[], &[]);
     Ok(())
 }

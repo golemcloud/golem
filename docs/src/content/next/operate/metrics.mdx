@@ -180,6 +180,7 @@ Process-local observations of how long an executor takes to release the resource
 | `golem_worker_memory_grow_rejected_total` | counter | `executor_id` | Invocations interrupted because a worker's linear-memory grow could not be admitted by the gate (out-of-memory trap, retried via reacquire) |
 | `golem_agent_status_flush_total` | counter | `reason` | Cached agent status blob flushes by reason (background/forced) |
 | `golem_agent_status_flush_failed_total` | counter | `reason` | Cached agent status blob flushes that failed, by reason (background/forced) |
+| `golem_agent_snapshot_declined_total` | counter |  | Agent snapshot saves that deliberately declined with a message |
 | `golem_replay_metadata_scan_entries_total` | counter | `start` | Oplog entries scanned for recovery metadata when a replay generation starts, by the start of the replayed history (snapshot/initial) |
 | `golem_agent_status_recompute_total` | counter | `source` | Agent status recomputes by the baseline used (cache/checkpoint/full) |
 | `golem_agent_status_checkpoint_write_total` | counter | `reason` | Clean agent status checkpoint writes by reason (snapshot/idle) |
