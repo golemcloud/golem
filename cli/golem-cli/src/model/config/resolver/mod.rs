@@ -112,10 +112,8 @@ impl<'a> Layer for ConfigCascadeLayer<'a> {
         } = ctx;
         let Some(layer) = self.input else {
             if let Some(default) = &field.default {
-                let value =
-                    to_json_value(&schema.graph, &field.value_type, default).map_err(|error| {
-                        code_origin.error(format!("cannot export static code default: {error}"))
-                    })?;
+                let value = to_json_value(&schema.graph, &field.value_type, default)
+                    .map_err(|_| code_origin.error("cannot export static code default"))?;
                 let origin_value = schema.descriptor_json(
                     &field.value_type,
                     value.clone(),
@@ -371,17 +369,13 @@ impl ConfigSchemaResolution for ConfigSchema {
                     }
                     let mut ty = field.value_type.clone();
                     descriptor_type(&mut ty);
-                    let decoded = from_json_value(&graph, &ty, &value).map_err(|error| {
-                        value_origin.error(format!(
-                            "invalid descriptor at {}: {error}",
-                            field.path.join(".")
-                        ))
+                    let decoded = from_json_value(&graph, &ty, &value).map_err(|_| {
+                        value_origin
+                            .error(format!("invalid descriptor at {}", field.path.join(".")))
                     })?;
-                    validate_value(&graph, &ty, &decoded).map_err(|errors| {
-                        value_origin.error(format!(
-                            "invalid descriptor at {}: {errors:?}",
-                            field.path.join(".")
-                        ))
+                    validate_value(&graph, &ty, &decoded).map_err(|_| {
+                        value_origin
+                            .error(format!("invalid descriptor at {}", field.path.join(".")))
                     })?;
                     let value = schema.descriptor_json(
                         &field.value_type,
@@ -390,23 +384,21 @@ impl ConfigSchemaResolution for ConfigSchema {
                         value_origin,
                         Some(catalogs),
                     )?;
-                    catalogs.validate_dependencies(&value, value_origin, &mut vec![])?;
+                    catalogs
+                        .validate_dependencies(&value, value_origin, &mut vec![])
+                        .map_err(|_| value_origin.error("invalid descriptor dependency"))?;
                     ConfigSourcePlan::Descriptor(value)
                 }
                 (ConfigFieldKind::Static, Some(value)) => {
                     let value = from_json_value(&schema.graph, &field.value_type, &value).map_err(
-                        |error| {
-                            value_origin.error(format!(
-                                "invalid config value at {}: {error}",
-                                field.path.join(".")
-                            ))
+                        |_| {
+                            value_origin
+                                .error(format!("invalid config value at {}", field.path.join(".")))
                         },
                     )?;
-                    validate_value(&schema.graph, &field.value_type, &value).map_err(|errors| {
-                        value_origin.error(format!(
-                            "invalid config value at {}: {errors:?}",
-                            field.path.join(".")
-                        ))
+                    validate_value(&schema.graph, &field.value_type, &value).map_err(|_| {
+                        value_origin
+                            .error(format!("invalid config value at {}", field.path.join(".")))
                     })?;
                     ConfigSourcePlan::Static(value)
                 }
@@ -817,10 +809,11 @@ fn merge_config(
         }
     }
     if !contains_secret(graph, ty, &mut HashSet::new()) {
+        // Decoder and validation errors can contain evaluated environment values.
         let decoded = from_json_value(graph, ty, &value)
-            .map_err(|error| origin.error(format!("invalid supplied config value: {error}")))?;
+            .map_err(|_| origin.error("invalid supplied config value"))?;
         validate_value(graph, ty, &decoded)
-            .map_err(|errors| origin.error(format!("invalid supplied config value: {errors:?}")))?;
+            .map_err(|_| origin.error("invalid supplied config value"))?;
     }
     Ok(value)
 }
