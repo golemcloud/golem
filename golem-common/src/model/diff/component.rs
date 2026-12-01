@@ -381,6 +381,7 @@ mod tests {
             methods: Vec::new(),
             dependencies: Vec::new(),
             mode: crate::model::agent::AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: crate::model::agent::Snapshotting::Disabled(golem_schema::Empty {}),
             config: Vec::new(),
@@ -406,6 +407,35 @@ mod tests {
             diff.agent_type_changes.get("Counter"),
             Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
                 if *diff == counter_agent_type(crate::schema::SchemaType::u64())
+        ));
+    }
+
+    #[test]
+    fn json_tool_field_changes_deployment_hash_and_definition_diff() {
+        let mut current_config = tool_config(None);
+        current_config.definition.schema.root =
+            crate::schema::SchemaType::record(vec![crate::schema::NamedFieldType {
+                name: "payload".to_string(),
+                body: crate::schema::SchemaType::string(),
+                metadata: Default::default(),
+            }]);
+        let mut new_config = current_config.clone();
+        new_config.definition.schema.root =
+            crate::schema::SchemaType::record(vec![crate::schema::NamedFieldType {
+                name: "payload".to_string(),
+                body: crate::schema::SchemaType::json(),
+                metadata: Default::default(),
+            }]);
+        let current = component(current_config);
+        let new = component(new_config);
+
+        assert_ne!(current.hash().unwrap(), new.hash().unwrap());
+        let diff = new.diff_with_current(&current).unwrap().unwrap();
+        assert!(!diff.wasm_changed);
+        assert!(matches!(
+            diff.tool_deployment_config_changes.get("grep"),
+            Some(BTreeMapDiffValue::Update(DiffForHashOf::ValueDiff { diff }))
+                if diff.definition_changed
         ));
     }
 

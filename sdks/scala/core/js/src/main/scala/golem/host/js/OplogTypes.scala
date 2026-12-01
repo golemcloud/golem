@@ -98,7 +98,6 @@ sealed trait JsStartParameters extends js.Object {
   def functionName: String                            = js.native
   def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
   def observationalOwner: js.UndefOr[js.BigInt]       = js.native
-  def driver: js.UndefOr[js.BigInt]                   = js.native
   def request: js.UndefOr[JsTypedSchemaValue]         = js.native
   def durableFunctionType: JsWrappedFunctionType      = js.native
   def spanStarted: js.UndefOr[JsSpanStarted]          = js.native
@@ -239,16 +238,18 @@ sealed trait JsJumpParameters extends js.Object {
 
 @js.native
 sealed trait JsSetRetryPolicyParameters extends js.Object {
-  def timestamp: JsDatetime      = js.native
-  def policy: JsNamedRetryPolicy = js.native
+  def timestamp: JsDatetime                           = js.native
+  def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
+  def policy: JsNamedRetryPolicy                      = js.native
 }
 
 // --- RemoveRetryPolicyParameters ---
 
 @js.native
 sealed trait JsRemoveRetryPolicyParameters extends js.Object {
-  def timestamp: JsDatetime = js.native
-  def name: String          = js.native
+  def timestamp: JsDatetime                           = js.native
+  def invocationId: js.UndefOr[JsDurableInvocationId] = js.native
+  def name: String                                    = js.native
 }
 
 // --- EndRemoteWriteParameters ---
@@ -721,6 +722,15 @@ sealed trait JsSpanClosedParameters extends js.Object {
   def timestamp: JsDatetime                     = js.native
   def resourceStartIndex: js.UndefOr[js.BigInt] = js.native
   def spanFinished: JsSpanFinished              = js.native
+}
+
+// --- FilesystemOrderingPointParameters ---
+
+@js.native
+sealed trait JsFilesystemOrderingPointParameters extends js.Object {
+  def timestamp: JsDatetime = js.native
+  def anchor: js.BigInt     = js.native
+  def point: js.BigInt      = js.native
 }
 
 // --- OplogProcessorCheckpointParameters ---

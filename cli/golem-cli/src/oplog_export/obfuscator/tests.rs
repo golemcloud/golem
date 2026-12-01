@@ -161,7 +161,6 @@ fn start(index: u64, function: &str, request: TypedSchemaValue) -> PublicOplogEn
             function_name: function.to_string(),
             invocation_id: None,
             observational_owner: None,
-            driver: None,
             request: Some(request),
             durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
             span_started: None,
@@ -398,6 +397,17 @@ fn token_golden_vector() {
         .0,
         "map:863a964ddc59021402cab6036bbb088c"
     );
+}
+
+#[test]
+fn json_is_an_opaque_customer_string_for_redaction() {
+    let text = r#"{"customer-key":"private-value","nested":[null,false]}"#;
+    let value = SchemaValue::Json(text.into());
+    for keep in all_keep() {
+        let node = render(keep, &value);
+        assert_eq!(node, render(keep, &SchemaValue::String(text.into())));
+        assert!(!json(&node).contains("customer-key"));
+    }
 }
 
 #[test]
@@ -2910,6 +2920,7 @@ fn registered_agent_type() -> golem_common::schema::RegisteredAgentTypeSchema {
             }],
             dependencies: vec![],
             mode: AgentMode::Durable,
+            serial: true,
             http_mount: None,
             snapshotting: Snapshotting::Disabled(Empty {}),
             config: vec![],
@@ -4282,7 +4293,6 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
             function_name: fqfn::<host_functions::GolemRpcWasmRpcInvoke>().to_string(),
             invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 3)),
             observational_owner: Some(OplogIndex::from_u64(1)),
-            driver: None,
             request: Some(request(rpc_invoke(SchemaValue::String("MARKER".into())))),
             durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
             span_started: Some(marker_span_started()),
@@ -4379,7 +4389,6 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
                         parent_start_index: None,
                         invocation_id: None,
                         observational_owner: None,
-                        driver: None,
                         carries_request: true,
                         request: Some(Box::new(
                             "MARKER".to_string().into_typed_schema_value().unwrap(),
@@ -4479,6 +4488,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: ts(),
+            invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 2)),
             policy: PublicNamedRetryPolicy {
                 name: "MARKER".into(),
                 priority: 0x5EC2E7,
@@ -4492,6 +4502,7 @@ fn every_entry_kind() -> Vec<PublicOplogEntryWithIndex> {
         }),
         PublicOplogEntry::RemoveRetryPolicy(RemoveRetryPolicyParams {
             timestamp: ts(),
+            invocation_id: None,
             name: "MARKER".into(),
         }),
         PublicOplogEntry::CardInstalled(CardInstalledParams {

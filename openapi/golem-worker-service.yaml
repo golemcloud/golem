@@ -5660,6 +5660,17 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: string
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - uuid
           value:
             type: string
@@ -8079,6 +8090,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
       discriminator:
@@ -8142,6 +8154,7 @@ components:
           StreamSession: '#/components/schemas/PublicOplogEntry_r#StreamSessionParams'
           CompletionDiscarded: '#/components/schemas/PublicOplogEntry_r#CompletionDiscardedParams'
           CompletionDelivered: '#/components/schemas/PublicOplogEntry_r#CompletionDeliveredParams'
+          FilesystemOrderingPoint: '#/components/schemas/PublicOplogEntry_r#FilesystemOrderingPointParams'
           SnapshotConfirmed: '#/components/schemas/PublicOplogEntry_r#SnapshotConfirmedParams'
           SpanClosed: '#/components/schemas/PublicOplogEntry_r#SpanClosedParams'
     PublicOplogEntryAttribution:
@@ -8553,6 +8566,18 @@ components:
             - FailedUpdate
             example: FailedUpdate
       - $ref: '#/components/schemas/r#FailedUpdateParams'
+    PublicOplogEntry_r#FilesystemOrderingPointParams:
+      allOf:
+      - type: object
+        required:
+        - type
+        properties:
+          type:
+            type: string
+            enum:
+            - FilesystemOrderingPoint
+            example: FilesystemOrderingPoint
+      - $ref: '#/components/schemas/r#FilesystemOrderingPointParams'
     PublicOplogEntry_r#GrowMemoryParams:
       allOf:
       - type: object
@@ -9946,10 +9971,6 @@ components:
         observationalOwner:
           type: integer
           format: uint64
-        driver:
-          type: integer
-          format: uint64
-          description: The invocation that drives the call when it is not the invocation the call belongs to.
         carriesRequest:
           type: boolean
           description: |-
@@ -10220,6 +10241,22 @@ components:
             type: string
             enum:
             - unstructured-binary
+      - type: object
+        required:
+        - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - standard-multimodal
+      - type: object
+        required:
+        - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - task-update
       - type: object
         required:
         - tag
@@ -10804,6 +10841,20 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: object
+            properties:
+              metadata:
+                $ref: '#/components/schemas/MetadataEnvelope'
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - datetime
           value:
             type: object
@@ -11365,6 +11416,17 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: string
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
             - datetime
           value:
             type: object
@@ -11693,7 +11755,6 @@ components:
       - observational-owner
       - request-presence
       - parent
-      - driver
     StoredCard:
       type: object
       oneOf:
@@ -12808,6 +12869,23 @@ components:
           $ref: '#/components/schemas/UpdateFailureClass'
         divergence:
           $ref: '#/components/schemas/ReplayDivergence'
+    r#FilesystemOrderingPointParams:
+      type: object
+      title: r#FilesystemOrderingPointParams
+      required:
+      - timestamp
+      - anchor
+      - point
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        anchor:
+          type: integer
+          format: uint64
+        point:
+          type: integer
+          format: uint64
     r#GrowMemoryParams:
       type: object
       title: r#GrowMemoryParams
@@ -13009,6 +13087,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         name:
           type: string
     r#RestartParams:
@@ -13064,6 +13144,8 @@ components:
         timestamp:
           type: string
           format: date-time
+        invocationId:
+          $ref: '#/components/schemas/DurableInvocationId'
         policy:
           $ref: '#/components/schemas/PublicNamedRetryPolicy'
     r#SnapshotConfirmedParams:
@@ -13128,9 +13210,6 @@ components:
         invocationId:
           $ref: '#/components/schemas/DurableInvocationId'
         observationalOwner:
-          type: integer
-          format: uint64
-        driver:
           type: integer
           format: uint64
         request:

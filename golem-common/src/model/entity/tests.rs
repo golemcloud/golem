@@ -18,12 +18,14 @@ use crate::base_model::caller::{AgentPrincipal, Principal};
 use crate::model::AgentId;
 use crate::model::account::{AccountEmail, AccountId};
 use crate::model::agent::AgentTypeName;
-use crate::model::component::ComponentName;
+use crate::model::component::{ComponentName, InstalledPlugin, PluginPriority};
 use crate::model::environment::EnvironmentId;
 use crate::model::json::NormalizedJsonValue;
 use crate::model::tool::{SecretKeyScope, ToolSource};
 use crate::schema::tool::CommandTree;
+use std::collections::BTreeMap;
 use test_r::test;
+use uuid::Uuid;
 
 fn tool_definition() -> Tool {
     Tool {
@@ -1038,4 +1040,152 @@ fn entity_scope_refuses_a_calling_principal_that_is_not_its_owner_agent() {
             "{kind} was accepted from protobuf"
         );
     }
+}
+
+/// An oplog processor installation with `value` as its one parameter.
+fn pinned_processor(grant: u128, value: &str) -> InstalledPlugin {
+    InstalledPlugin {
+        environment_plugin_grant_id: Uuid::from_u128(grant).into(),
+        priority: PluginPriority(0),
+        parameters: BTreeMap::from([("callback-url".to_string(), value.to_string())]),
+        plugin_registration_id: Uuid::from_u128(0x100).into(),
+        plugin_name: "processor".to_string(),
+        plugin_version: "1.0.0".to_string(),
+        oplog_processor_component_id: Some(Uuid::from_u128(0x101).into()),
+        oplog_processor_component_revision: Some(ComponentRevision::INITIAL),
+        installed_by: Uuid::from_u128(0x102).into(),
+    }
+}
+
+/// `activation` with `plugin` pinned in its policy's provision.
+fn pinning(activation: EntityActivation, plugin: InstalledPlugin) -> EntityActivation {
+    let mut policy = activation.policy.clone();
+    let (EntityActivationPolicy::Tool { provision, .. }
+    | EntityActivationPolicy::ToolMiddleware { provision, .. }) = &mut policy;
+    provision.plugins = vec![plugin];
+    EntityActivation::new_with_source(
+        activation.source.clone(),
+        activation.deployment_revision,
+        policy,
+        activation.filesystem,
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_activation_without_installation_parameters_has_a_fingerprint_over_its_contents() {
+    let original = pinning(activation(), pinned_processor(0x41, "tool-value-9c2e"));
+
+    let cleaned = original.without_installation_parameters().unwrap().unwrap();
+
+    let plugins = &cleaned.policy().provision().plugins;
+    assert_eq!(plugins.len(), 1);
+    assert!(plugins[0].parameters.is_empty());
+    assert_eq!(
+        plugins[0].environment_plugin_grant_id,
+        original.policy().provision().plugins[0].environment_plugin_grant_id
+    );
+    assert_eq!(cleaned.source, original.source);
+    assert_eq!(cleaned.deployment_revision, original.deployment_revision);
+    assert_eq!(cleaned.filesystem, original.filesystem);
+    assert_ne!(cleaned.fingerprint(), original.fingerprint());
+    assert_eq!(
+        cleaned,
+        EntityActivation::new_with_source(
+            cleaned.source.clone(),
+            cleaned.deployment_revision,
+            cleaned.policy.clone(),
+            cleaned.filesystem,
+        )
+        .unwrap()
+    );
+    // Both decodings that check the fingerprint accept the cleaned activation.
+    let json = serde_json::to_string(&cleaned).unwrap();
+    assert_eq!(
+        serde_json::from_str::<EntityActivation>(&json).unwrap(),
+        cleaned
+    );
+    let protobuf: golem_api_grpc::proto::golem::worker::EntityActivation = cleaned.clone().into();
+    assert_eq!(EntityActivation::try_from(protobuf).unwrap(), cleaned);
+    // The activation that ran keeps its parameters.
+    assert_eq!(
+        original.policy().provision().plugins[0].parameters,
+        BTreeMap::from([("callback-url".to_string(), "tool-value-9c2e".to_string())])
+    );
+}
+
+#[test]
+fn an_activation_without_pinned_parameters_does_not_change() {
+    assert_eq!(
+        activation().without_installation_parameters().unwrap(),
+        None
+    );
+    assert_eq!(
+        middleware_activation()
+            .without_installation_parameters()
+            .unwrap(),
+        None
+    );
+    let mut plugin = pinned_processor(0x42, "unused");
+    plugin.parameters.clear();
+    assert_eq!(
+        pinning(activation(), plugin)
+            .without_installation_parameters()
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_plan_without_installation_parameters_cleans_every_layer() {
+    let layers = |middleware: EntityActivation, tool: EntityActivation| {
+        EntityInvocationPlan::new(vec![
+            EntityInvocationPlanLayer::Middleware {
+                activation: middleware,
+                parameters: TypedSchemaValue::new(
+                    crate::schema::SchemaGraph::anonymous(crate::schema::SchemaType::u64()),
+                    crate::schema::SchemaValue::U64(7),
+                ),
+                expected_definition: None,
+                presented_definition: None,
+                next_effective_definition: tool_definition(),
+                compatibility: None,
+            },
+            EntityInvocationPlanLayer::Tool { activation: tool },
+        ])
+        .unwrap()
+    };
+    let plan = layers(
+        pinning(
+            middleware_activation(),
+            pinned_processor(0x43, "middleware-value"),
+        ),
+        pinning(activation(), pinned_processor(0x44, "tool-value")),
+    );
+
+    let cleaned = plan.without_installation_parameters().unwrap().unwrap();
+
+    assert_eq!(cleaned.len(), plan.len());
+    cleaned.validate().unwrap();
+    for position in 0..plan.len() as u32 {
+        let activation = cleaned.layer(position).unwrap().activation();
+        assert!(
+            activation
+                .policy()
+                .provision()
+                .plugins
+                .iter()
+                .all(|plugin| plugin.parameters.is_empty())
+        );
+        assert_ne!(
+            activation.fingerprint(),
+            plan.layer(position).unwrap().activation().fingerprint()
+        );
+    }
+    assert_eq!(
+        layers(middleware_activation(), activation())
+            .without_installation_parameters()
+            .unwrap(),
+        None
+    );
 }

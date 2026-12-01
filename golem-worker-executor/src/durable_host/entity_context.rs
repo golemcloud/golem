@@ -16,14 +16,13 @@ use super::*;
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
-    pub(crate) fn invocation(&self) -> Option<&crate::worker::owner_lane::OwnerInvocationId> {
-        self.permit.as_ref().map(OwnerInvocationPermit::invocation)
+    pub(crate) fn invocation(&self) -> &crate::worker::owner_lane::OwnerInvocationId {
+        self.registration.invocation()
     }
 
-    pub(crate) fn complete(mut self) {
-        if let Some(permit) = self.permit.take() {
-            permit.complete();
-        }
+    /// Ends the primary invocation in the owner's call graph.
+    pub(crate) fn complete(self) {
+        drop(self.registration);
     }
 }
 
@@ -325,6 +324,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .filter(|index| *index != OplogIndex::NONE))
     }
 
+    /// The observation of a guest read of a durable stream that this Store makes: the entity body
+    /// that encloses it, or, in the primary Store, the agent invocation that makes it.
+    pub fn guest_stream_observation(
+        &self,
+    ) -> golem_common::model::durable_stream::StreamConsumerObservation {
+        let parent_start_index = self.entity_parent_start_index();
+        golem_common::model::durable_stream::StreamConsumerObservation::Guest {
+            parent_start_index,
+            invocation: parent_start_index
+                .is_none()
+                .then(|| self.invocation_anchor())
+                .flatten(),
+        }
+    }
+
     pub(in crate::durable_host) fn guest_read_order(&self) -> Option<replay_state::GuestReadOrder> {
         self.invocation_anchor()
             .map(|anchor| replay_state::GuestReadOrder { anchor })
@@ -346,6 +360,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             Some(root) => durability::ImportNumbering::Under {
                 root,
                 anchor: custom_invocation_scope.map_or(root, |scope| scope.owner_start_index),
+                ordinals: self.state.invocation_state().import_ordinals.clone(),
             },
             None => durability::ImportNumbering::Unidentified(
                 durability::UnidentifiedReason::OutsideInvocation,
@@ -376,7 +391,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         };
         Ok(self
             .guest_imports
-            .store_holding_call_identity(root)?
+            .store_holding_call_identity(root, &self.state.invocation_state().import_ordinals)?
             .invocation_id())
     }
 
@@ -418,22 +433,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         let start_index = if self.state.snapshotting_mode {
             self.state.oplog.current_oplog_index().await
         } else {
-            match self.owner_invocation_id()? {
-                OwnerInvocationId::Agent(index) => index,
-                OwnerInvocationId::Entity(_) => unreachable!(),
-            }
+            self.state
+                .invocation_state()
+                .start_index
+                .filter(|index| *index != OplogIndex::NONE)
+                .ok_or_else(|| {
+                    WorkerExecutorError::runtime("Primary Store has no active invocation Start")
+                })?
         };
-        let ticket = self
+        let registration = self
             .owner_execution
             .lane()
             .enter_primary(start_index)
             .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-        let permit = ticket
-            .acquire()
-            .await
-            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-        Ok(Some(PrimaryInvocationBody {
-            permit: Some(permit),
-        }))
+        Ok(Some(PrimaryInvocationBody { registration }))
     }
 }

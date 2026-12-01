@@ -8,6 +8,54 @@ use test_r::test;
 test_r::enable!();
 
 #[test]
+fn json_depth_is_consistent_across_validation_and_native_projection() {
+    let graph = SchemaGraph::anonymous(SchemaType::json());
+    for depth in [126, 127, 128, 200] {
+        for empty in [false, true] {
+            let mut native = if empty {
+                serde_json::json!([])
+            } else {
+                serde_json::json!("quoted \\\" [{}] \\ brackets".repeat(200))
+            };
+            for index in usize::from(empty)..depth {
+                native = if index % 2 == 0 {
+                    serde_json::json!([native])
+                } else {
+                    serde_json::json!({"child": native})
+                };
+            }
+            let text = native.to_string();
+            let raw = SchemaValue::Json(text.clone());
+            let accepted = depth <= 127;
+            assert_eq!(validate_value(&graph, &graph.root, &raw).is_ok(), accepted);
+            assert_eq!(
+                from_json_value(&graph, &graph.root, &native).is_ok(),
+                accepted
+            );
+            let rendered = to_json_value(&graph, &graph.root, &raw);
+            assert_eq!(rendered.is_ok(), accepted);
+            if accepted {
+                assert_eq!(rendered.unwrap(), native);
+            } else {
+                assert!(
+                    rendered
+                        .unwrap_err()
+                        .to_string()
+                        .contains("maximum depth of 127")
+                );
+            }
+            #[cfg(feature = "serde_json_types")]
+            assert_eq!(serde_json::Value::from_value(&raw).is_ok(), accepted);
+            // Raw carriers preserve text without accepting it as native JSON.
+            assert_eq!(
+                serde_json::from_str::<SchemaValue>(&serde_json::to_string(&raw).unwrap()).unwrap(),
+                raw
+            );
+        }
+    }
+}
+
+#[test]
 fn plain_values_and_constraints_work_without_rich_features() {
     let graph = SchemaGraph::anonymous(SchemaType::Text {
         restrictions: TextRestrictions {
@@ -259,6 +307,96 @@ mod differential {
             for name in [name.clone(), format!("{name}{inserted}"), format!("{inserted}{name}")] {
                 prop_assert_eq!(is_valid_identifier(&name), name_re.is_match(&name));
             }
+        }
+    }
+}
+
+mod json_contract {
+    use super::*;
+    use test_r::test;
+
+    #[test]
+    fn json_syntax_and_transport_round_trips() {
+        let graph = SchemaGraph::anonymous(SchemaType::json());
+        validate_graph(&graph).unwrap();
+        for text in ["null", "false", "1.5", "\"text\"", "[]", "{}", "1e308"] {
+            let value = SchemaValue::Json(text.into());
+            validate_value(&graph, &graph.root, &value).unwrap();
+        }
+        for text in ["", "NaN", "Infinity", "01", "1e", "{} garbage"] {
+            assert!(validate_value(&graph, &graph.root, &SchemaValue::Json(text.into())).is_err());
+        }
+        for text in ["1e400", "-1e400", "{\"nested\":[1e400]}"] {
+            // RawValue verifies JSON syntax without interpreting numeric payloads.
+            serde_json::from_str::<Box<serde_json::value::RawValue>>(text).unwrap();
+            let value = SchemaValue::Json(text.into());
+            assert!(validate_value(&graph, &graph.root, &value).is_err());
+            assert!(to_json_value(&graph, &graph.root, &value).is_err());
+            #[cfg(feature = "protobuf")]
+            {
+                let wire = golem_schema::proto::golem::schema::SchemaValue::try_from(value.clone())
+                    .unwrap();
+                assert_eq!(SchemaValue::try_from(wire).unwrap(), value);
+            }
+            #[cfg(feature = "full")]
+            {
+                let mut bytes = Vec::new();
+                desert_rust::serialize(&value, &mut bytes).unwrap();
+                assert_eq!(
+                    desert_rust::deserialize::<SchemaValue>(&bytes).unwrap(),
+                    value
+                );
+            }
+            #[cfg(all(feature = "guest", not(feature = "host")))]
+            {
+                use golem_schema::schema::wit::{decode_typed_owned, encode_typed_owned};
+                let typed = TypedSchemaValue::new(graph.clone(), value.clone());
+                assert_eq!(
+                    decode_typed_owned(encode_typed_owned(typed.clone()).unwrap()).unwrap(),
+                    typed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn json_numbers_follow_native_precision() {
+        let graph = SchemaGraph::anonymous(SchemaType::json());
+        for text in [
+            "9007199254740991",
+            "9007199254740992",
+            "9007199254740993",
+            "18446744073709551615",
+            "1.5",
+        ] {
+            let value = SchemaValue::Json(text.into());
+            validate_value(&graph, &graph.root, &value).unwrap();
+            assert_eq!(
+                to_json_value(&graph, &graph.root, &value)
+                    .unwrap()
+                    .to_string(),
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn json_objects_preserve_reserved_looking_keys() {
+        let graph = SchemaGraph::anonymous(SchemaType::json());
+        for text in [
+            r#"{"$serde_json::private::Number":"1"}"#,
+            r#"{"$serde_json::private::Number":"not a number"}"#,
+            r#"{"nested":[{"$serde_json::private::Number":"1"}]}"#,
+        ] {
+            let value = SchemaValue::Json(text.into());
+            validate_value(&graph, &graph.root, &value).unwrap();
+            let json = to_json_value(&graph, &graph.root, &value).unwrap();
+            assert!(json.is_object());
+            assert_eq!(json.to_string(), text);
+            assert_eq!(
+                from_json_value(&graph, &graph.root, &json).unwrap(),
+                SchemaValue::Json(json.to_string())
+            );
         }
     }
 }

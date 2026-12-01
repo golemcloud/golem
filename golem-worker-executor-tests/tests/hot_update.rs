@@ -2811,8 +2811,7 @@ async fn repeated_trigger_after_an_update_keeps_the_retained_invocation(
             caller: Some(golem_worker_executor_test_utils::callers::anonymous().into()),
             freshness_disposition: InvocationFreshnessDisposition::MayExist as i32,
             request_key: Some(
-                InvocationRequestKey::external(executor.auth_ctx().idempotency_scope(), Some(&key))
-                    .into(),
+                InvocationRequestKey::external(executor.idempotency_scope(), Some(&key)).into(),
             ),
             ..Default::default()
         })
@@ -9070,7 +9069,6 @@ async fn a_divergent_bootstrap_block_fails_the_snapshot_based_update(
                 function_name: HostFunctionName::WallClockNow,
                 invocation_id: None,
                 observational_owner: None,
-                driver: None,
                 request: None,
                 durable_function_type: DurableFunctionType::ReadLocal,
                 span_started: None,

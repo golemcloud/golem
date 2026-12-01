@@ -12913,6 +12913,7 @@ components:
       - methods
       - dependencies
       - mode
+      - serial
       - snapshotting
       properties:
         type_name:
@@ -12937,6 +12938,8 @@ components:
             $ref: '#/components/schemas/AgentDependencySchema'
         mode:
           $ref: '#/components/schemas/AgentMode'
+        serial:
+          type: boolean
         http_mount:
           nullable: true
           allOf:
@@ -14371,6 +14374,7 @@ components:
           type: string
         toolGuestNames:
           type: object
+          default: {}
           additionalProperties:
             type: string
     ComponentProvisionConfig:
@@ -16321,6 +16325,17 @@ components:
             type: string
             enum:
             - string
+          value:
+            type: string
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
+            - json
           value:
             type: string
       - type: object
@@ -19834,6 +19849,22 @@ components:
       - type: object
         required:
         - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - standard-multimodal
+      - type: object
+        required:
+        - tag
+        properties:
+          tag:
+            type: string
+            enum:
+            - task-update
+      - type: object
+        required:
+        - tag
         - value
         properties:
           tag:
@@ -20384,6 +20415,20 @@ components:
             type: string
             enum:
             - uuid
+          value:
+            type: object
+            properties:
+              metadata:
+                $ref: '#/components/schemas/MetadataEnvelope'
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
+            - json
           value:
             type: object
             properties:
@@ -20950,6 +20995,17 @@ components:
           value:
             type: string
             format: uuid
+      - type: object
+        required:
+        - kind
+        - value
+        properties:
+          kind:
+            type: string
+            enum:
+            - json
+          value:
+            type: string
       - type: object
         required:
         - kind

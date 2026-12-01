@@ -255,6 +255,7 @@ const KINDS = {
   Create: ['CREATE', 'lifecycle'],
   Start: ['START', 'host'], End: ['END', 'host'], Cancelled: ['CANCELLED', 'host'],
   CompletionDelivered: ['COMPLETION DELIVERED', 'host', 1], CompletionDiscarded: ['COMPLETION DISCARDED', 'host', 1],
+  FilesystemOrderingPoint: ['FILESYSTEM ORDERING POINT', 'host', 1],
   HostStreamFrame: ['HOST STREAM FRAME', 'host', 1],
   AgentInvocationStarted: ['INVOKE', 'invocation'], AgentInvocationFinished: ['INVOKE COMPLETED', 'invocation'],
   AgentInvocationSettled: ['INVOKE SETTLED', 'invocation', 1],
@@ -491,7 +492,7 @@ function renderReportNode(key, n, open) {
     case 'flag': return leaf(h('span', { class: 'b' }, String(n.value)));
     case 'number': {
       const el = leaf(h('span', { class: 'n' }, String(n.value)));
-      if (key && /(Index|^retryFrom$|^start$|^end$|^confirmedUpTo$|^sendingUpTo$|^lastBatchStart$|^observationalOwner$|^driver$)/.test(key) && n.value > 0) el.append(' ', indexLink(n.value));
+      if (key && /(Index|^retryFrom$|^start$|^end$|^confirmedUpTo$|^sendingUpTo$|^lastBatchStart$|^observationalOwner$)/.test(key) && n.value > 0) el.append(' ', indexLink(n.value));
       return el;
     }
     default: return leaf(ty(n.kind));
@@ -677,7 +678,7 @@ function renderJson(key, v, open) {
   }
   if (typeof v === 'number' || typeof v === 'bigint') {
     const el = h('div', { class: 'leaf' }, keyLabel(key), h('span', { class: 'n' }, String(v)));
-    if (key && /(Index|^retryFrom$|^start$|^end$|^confirmedUpTo$|^sendingUpTo$|^lastBatchStart$|^observationalOwner$|^driver$)/.test(key) && v > 0) el.append(' ', indexLink(v));
+    if (key && /(Index|^retryFrom$|^start$|^end$|^confirmedUpTo$|^sendingUpTo$|^lastBatchStart$|^observationalOwner$)/.test(key) && v > 0) el.append(' ', indexLink(v));
     return el;
   }
   if (typeof v === 'boolean') return h('div', { class: 'leaf' }, keyLabel(key), h('span', { class: 'b' }, String(v)));
@@ -755,10 +756,11 @@ function summary(e) {
   const p = e.entry; const t = e.type;
   switch (t) {
     case 'Create': return [span('fn', 'agent created'), ' ', span('val', `revision ${p.componentRevision} · ${p.agentMode || ''} · ${bytesText(p.componentSize)}` + (p.parent ? ` · parent ${EXPORT ? fieldText(p.parent) : (p.parent.agentId || '')}` : ''))];
-    case 'Start': return [span('fn', p.functionName), span('val', '(' + typedText(p.request, 110) + ')'), p.observationalOwner != null ? span('val', ' · observational') : null, p.driver != null ? span('val', ' · driven by ' + p.driver) : null, p.denial != null ? span('err', ' · denied: ' + fieldText(p.denial)) : null];
+    case 'Start': return [span('fn', p.functionName), span('val', '(' + typedText(p.request, 110) + ')'), p.observationalOwner != null ? span('val', ' · observational') : null, p.denial != null ? span('err', ' · denied: ' + fieldText(p.denial)) : null];
     case 'End': return [span('val', '← #' + idxOf(p.startIndex)), ' ', p.response != null ? [arrow(), span('val', typedText(p.response, 120))] : span('val', 'scope end'), p.forcedCommit ? span('val', ' · forced commit') : null];
     case 'Cancelled': return [span('err', 'cancelled'), span('val', ' ← #' + idxOf(p.startIndex)), p.partial != null ? [span('val', ' · partial: '), span('val', typedText(p.partial, 80))] : null];
     case 'CompletionDelivered': return [span('val', 'result of #' + idxOf(p.startIndex) + ' delivered to the guest')];
+    case 'FilesystemOrderingPoint': return [span('val', 'ordering point ' + fieldText(p.point) + ' of #' + idxOf(p.anchor))];
     case 'CompletionDiscarded': return [span('val', 'result of #' + idxOf(p.startIndex) + ' discarded (guest dropped the future)')];
     case 'HostStreamFrame': return [span('val', `${p.kind} frame for #${idxOf(p.parentStartIndex)}: `), span('val', typedText(p.payload, 100))];
     case 'AgentInvocationStarted': { const inv = p.invocation; const inp = invocationInput(inv); return [span('fn', invocationName(inv)), inp ? span('val', '(' + typedText(inp, 110) + ')') : null]; }
@@ -860,6 +862,7 @@ function buildTree(entries, extraDropped) {
       case 'Start': { const parent = p.parentStartIndex != null ? hosts.get(idxOf(p.parentStartIndex)) : null; n = mk('host', e, parent || target); hosts.set(e.index, n); hostNodes.set(e.index, n); break; }
       case 'End': case 'Cancelled': { const s = hosts.get(idxOf(p.startIndex)); if (s) { s.end = e; hosts.delete(idxOf(p.startIndex)); n = member(e, s); } else n = leaf(e, target); break; }
       case 'CompletionDelivered': case 'CompletionDiscarded': { const s = hostNodes.get(idxOf(p.startIndex)); if (s) { s.completion = e; n = member(e, s); } else n = leaf(e, target); break; }
+      case 'FilesystemOrderingPoint': { const s = hostNodes.get(idxOf(p.anchor)); n = s ? member(e, s) : leaf(e, target); break; }
       case 'HostStreamFrame': { const s = hostNodes.get(idxOf(p.parentStartIndex)); if (s) { s.frames.push(e); n = member(e, s); } else n = leaf(e, target); break; }
       case 'Error': { const k = idxOf(p.retryFrom); const c = (errorsByRetry.get(k) || 0) + 1; errorsByRetry.set(k, c); e.attempt = c; n = leaf(e, target); break; }
       default: n = leaf(e, target);
@@ -946,7 +949,6 @@ function groupHeader(n) {
     if (n.completion) right.push(h('span', { class: 'tag ' + (n.completion.type === 'CompletionDiscarded' ? 'warn' : ''), title: n.completion.type }, n.completion.type === 'CompletionDiscarded' ? 'discarded' : 'delivered'));
     if (n.frames.length) right.push(h('span', { class: 'tag' }, n.frames.length + ' frames'));
     if (p.observationalOwner != null) right.push(h('span', { class: 'tag' }, 'observational'));
-    if (p.driver != null) right.push(h('span', { class: 'tag' }, 'driven by ' + p.driver));
     if (p.denial != null) right.push(h('span', { class: 'tag warn', title: fieldText(p.denial) }, 'denied'));
     if (end) right.push(h('span', { class: 'tag', title: 'end entry index' }, '→ #' + end.index));
   } else if (n.kind === 'entity') {
