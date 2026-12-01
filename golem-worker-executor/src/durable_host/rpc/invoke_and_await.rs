@@ -46,6 +46,8 @@ use golem_common::model::invocation_context::SpanId;
 use golem_common::model::oplog::HostResponseGolemRpcInvokeAndAwait;
 use golem_common::model::oplog::host_functions::GolemRpcWasmRpcInvokeAndAwaitResult;
 use golem_common::model::oplog::payload::denied;
+use golem_common::model::oplog::payload::types::RecordedRpcResult;
+use golem_common::model::oplog::types::SerializableRpcError;
 use golem_common::model::{AgentFingerprint, OwnedAgentId, OwnedInvocationId};
 use golem_common::schema::schema_value::SchemaValue;
 use golem_schema::schema::wit::PermissionCardHandleRep;
@@ -91,7 +93,7 @@ pub async fn invoke_and_await<U: Send + 'static, Ctx: WorkerCtx>(
 
 /// The recorded result of a call and what its delivery to the guest needs.
 struct CallOutcome {
-    response: HostResponseGolemRpcInvokeAndAwait,
+    result: Result<SchemaValue, SerializableRpcError>,
     delivery: CompletionDelivery,
     /// The ID of the target's invocation, once the call reached a target.
     final_id: Option<OwnedInvocationId>,
@@ -112,7 +114,7 @@ async fn complete_denied<U: Send + 'static, Ctx: WorkerCtx>(
         .complete_access_deferred_with_span(accessor, accessor.getter(), response, finished)
         .await?;
     Ok(CallOutcome {
-        response,
+        result: resolve_result(None, response.result).await?,
         delivery,
         final_id: None,
         span_id,
@@ -153,19 +155,20 @@ async fn replay_completed<U: Send + 'static, Ctx: WorkerCtx>(
     call: RpcCall,
     completed: CompletedReplay,
     streaming_origin: Option<StreamInvocationId>,
-    mut response: HostResponseGolemRpcInvokeAndAwait,
+    response: HostResponseGolemRpcInvokeAndAwait,
     delivery: CompletionDelivery,
 ) -> anyhow::Result<CallOutcome> {
     let denied = completed.is_denied();
     let fingerprint = completed.claim_preparation(accessor).await?;
     let final_id = fingerprint.map(|fingerprint| call.final_id(fingerprint));
+    let mut streams = None;
     if call.prepared().is_streaming()
         && !denied
         && let (Some(final_id), Some(fingerprint)) = (&final_id, fingerprint)
     {
         let auth_ctx = with_import_access(accessor, |mut access| access.get().agent_auth_ctx());
         let origin = streaming_origin.ok_or_else(|| call.missing_streaming_origin())?;
-        let streams = open_streams_at(
+        let opened = open_streams_at(
             accessor,
             call.remote_agent_id(),
             final_id,
@@ -174,18 +177,11 @@ async fn replay_completed<U: Send + 'static, Ctx: WorkerCtx>(
             auth_ctx,
         )
         .await?;
-        materialize_input(accessor, &streams, call.prepared()).await?;
-        if response.result.is_ok()
-            && let Some(value) = streams
-                .replay_remote_result()
-                .await
-                .map_err(SessionError::into_trap)?
-        {
-            response.result = Ok(value);
-        }
+        materialize_input(accessor, &opened, call.prepared()).await?;
+        streams = Some(opened);
     }
     Ok(CallOutcome {
-        response,
+        result: resolve_result(streams.as_ref(), response.result).await?,
         delivery,
         final_id,
         span_id: call.span_id().clone(),
@@ -221,27 +217,24 @@ async fn invoke_live<U: Send + 'static, Ctx: WorkerCtx>(
         Err(error) => (Err(error), None, None),
     };
     let finished = rpc_span_finished(call.span_id(), &result);
-    let (mut response, delivery) = handle
+    let result = result.map_err(SerializableRpcError::from);
+    let recorded = match &streams {
+        Some(streams) => streams
+            .record_rpc_result(result)
+            .await
+            .map_err(|error| handle.trap(error.into_trap()))?,
+        None => result.map(strip_streams).into(),
+    };
+    let (response, delivery) = handle
         .complete_access_deferred_with_span(
             accessor,
             accessor.getter(),
-            HostResponseGolemRpcInvokeAndAwait {
-                result: result.map(strip_streams).map_err(Into::into),
-            },
+            HostResponseGolemRpcInvokeAndAwait { result: recorded },
             finished,
         )
         .await?;
-    if let Some(streams) = &streams
-        && response.result.is_ok()
-        && let Some(value) = streams
-            .replay_remote_result()
-            .await
-            .map_err(SessionError::into_trap)?
-    {
-        response.result = Ok(value);
-    }
     Ok(CallOutcome {
-        response,
+        result: resolve_result(streams.as_ref(), response.result).await?,
         delivery,
         final_id,
         span_id: call.span_id().clone(),
@@ -427,32 +420,45 @@ async fn await_task<U: Send + 'static, Ctx: WorkerCtx>(
     }
 }
 
+/// The value of a recorded result. A streaming call records a reference to the result journal
+/// of its stream session, which holds the value with its stream bindings.
+async fn resolve_result(
+    streams: Option<&StreamSession>,
+    result: RecordedRpcResult,
+) -> anyhow::Result<Result<SchemaValue, SerializableRpcError>> {
+    match streams {
+        Some(streams) => streams
+            .resolve_rpc_result(result)
+            .await
+            .map_err(SessionError::into_trap),
+        None => result.into_inline().map_err(anyhow::Error::msg),
+    }
+}
+
 /// Finishes the call's span and returns the recorded result to the guest.
 async fn deliver<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     outcome: CallOutcome,
 ) -> anyhow::Result<Result<InvocationResultWithMetadata, RpcError>> {
     let CallOutcome {
-        response,
+        result,
         delivery,
         final_id,
         span_id,
     } = outcome;
     deliver_rpc_result(accessor, delivery, Some(&span_id), |ctx| {
-        Ok(
-            match invoke_and_await_response_to_wire(response.result, ctx)? {
-                Ok(result) => {
-                    let final_id = final_id.ok_or_else(|| {
-                        anyhow::anyhow!("a successful RPC result has no final invocation identity")
-                    })?;
-                    Ok(InvocationResultWithMetadata {
-                        metadata: invocation_metadata(&final_id)?,
-                        result,
-                    })
-                }
-                Err(error) => Err(error),
-            },
-        )
+        Ok(match invoke_and_await_response_to_wire(result, ctx)? {
+            Ok(result) => {
+                let final_id = final_id.ok_or_else(|| {
+                    anyhow::anyhow!("a successful RPC result has no final invocation identity")
+                })?;
+                Ok(InvocationResultWithMetadata {
+                    metadata: invocation_metadata(&final_id)?,
+                    result,
+                })
+            }
+            Err(error) => Err(error),
+        })
     })
     .await
 }

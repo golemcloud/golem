@@ -64,6 +64,7 @@ use golem_common::model::oplog::{
 };
 use golem_common::model::regions::OplogRegion;
 mod oplog_fixture;
+use golem_common::model::InterruptKind;
 use golem_common::model::agent::{AgentConfigEntryDto, AgentMetadataDto};
 use golem_common::model::plan::PlanId;
 use golem_common::model::retry_policy::NamedRetryPolicy;
@@ -78,9 +79,7 @@ use golem_common::resource_runtime::{ResourceStore, ResourceTypeId};
 use golem_common::schema::{FromSchema, IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
 use golem_service_base::clients::registry::RegistryService;
 use golem_service_base::config::{BlobStorageConfig, LocalFileSystemBlobStorageConfig};
-use golem_service_base::error::worker_executor::{
-    GolemSpecificWasmTrap, InterruptKind, WorkerExecutorError,
-};
+use golem_service_base::error::worker_executor::{GolemSpecificWasmTrap, WorkerExecutorError};
 use golem_service_base::grpc::server::GrpcServerTlsConfig;
 use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::auth::{AuthCtx, UserAuthCtx};
@@ -133,7 +132,7 @@ use golem_worker_executor::services::file_loader::FileLoader;
 use golem_worker_executor::services::golem_config::{
     AgentTypesServiceConfig, AgentTypesServiceLocalConfig, EngineConfig,
     EnvironmentStateServiceConfig, GolemConfig, GrpcApiConfig, HttpClientConfig,
-    IndexedStorageConfig, IndexedStorageKVStoreRedisConfig, IndexedStorageKVStoreSqliteConfig,
+    IndexedStorageConfig, IndexedStorageKVStoreSqliteConfig, KeyValueStorageCacheConfig,
     KeyValueStorageConfig, KeyValueStorageInnerConfig, KeyValueStorageNamespaceRoutedConfig,
     MemoryConfig, OplogConfig, ResourceLimitsConfig, ResourceLimitsDisabledConfig,
     ResourceUsageMeteringConfig, SchedulerStorageConfig, SnapshotPolicy,
@@ -142,8 +141,8 @@ use golem_worker_executor::services::golem_config::{
 use golem_worker_executor::services::key_value::{DefaultKeyValueService, KeyValueService};
 use golem_worker_executor::services::oplog::{
     CommitLevel, DurableStreamBatchBuilder, IndexedReservedStartBuilder, Oplog, OplogAddReceipt,
-    OplogService, OrderedOplogStart, RawOplogPayloadDownloadError, ReservedRawStartBuilder,
-    UnreadableOplog,
+    OplogOps, OplogService, OrderedOplogStart, RawOplogPayloadDownloadError,
+    ReservedRawStartBuilder, UnreadableOplog,
 };
 use golem_worker_executor::services::promise::PromiseService;
 use golem_worker_executor::services::quota::QuotaService;
@@ -959,6 +958,29 @@ impl TestWorkerExecutor {
             .collect()
     }
 
+    pub async fn stored_payload<T>(
+        &self,
+        agent_id: &AgentId,
+        payload: OplogPayload<T>,
+    ) -> anyhow::Result<T>
+    where
+        T: desert_rust::BinaryCodec + std::fmt::Debug + Clone + PartialEq + Send + Sync + 'static,
+    {
+        use golem_worker_executor::services::{HasOplogService, oplog::OplogServiceOps};
+        let service = match (&self.services, &self.production_oplog) {
+            (Some(services), _) => services.oplog_service(),
+            (None, Some(oplog)) => Arc::clone(oplog),
+            (None, None) => panic!("the executor has no captured oplog service"),
+        };
+        Ok(service
+            .download_payload(
+                &OwnedAgentId::new(self.context.default_environment_id, agent_id),
+                AgentMode::Durable,
+                payload,
+            )
+            .await?)
+    }
+
     pub async fn export_fork_admission_records(
         &self,
         agent_id: &AgentId,
@@ -1481,6 +1503,28 @@ impl TestWorkerExecutor {
         receive
     }
 
+    /// Pauses after a terminal failure callback returns, before the invocation loop continues.
+    /// The receiver reports the caller's stream-terminal details, unchanged by the callback.
+    pub fn gate_next_invocation_failure_return(
+        &self,
+        agent_id: &AgentId,
+    ) -> (
+        tokio::sync::oneshot::Receiver<String>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        assert!(
+            self.additional_test_deps
+                .invocation_failure_return_gates
+                .lock()
+                .unwrap()
+                .insert(*agent_id, (entered_tx, release_rx))
+                .is_none()
+        );
+        (entered_rx, release_tx)
+    }
+
     /// Runs once around the next primary instance preparation. The first probe owns the Store
     /// before recovery; the second observes it only after successful preparation. Both probes
     /// are consumed by that attempt, including when preparation fails or requests a retry.
@@ -1974,7 +2018,7 @@ impl TestWorkerExecutor {
     pub async fn interrupt_loaded_worker(
         &self,
         agent_id: &AgentId,
-        kind: golem_service_base::error::worker_executor::InterruptKind,
+        kind: golem_common::model::InterruptKind,
     ) -> anyhow::Result<()> {
         let owned_agent_id = OwnedAgentId::new(self.context.default_environment_id, agent_id);
         let worker = self
@@ -2967,29 +3011,28 @@ pub async fn start_with_oplog_config(
     start_customized(deps, context, None, None, None, None, oplog_config_override).await
 }
 
-pub async fn start_with_redis_storage(
+pub async fn start_with_redis_cache(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
-) -> anyhow::Result<TestWorkerExecutor> {
-    start_with_redis_oplog_config(deps, context, None).await
-}
-
-pub async fn start_with_redis_oplog_config(
-    deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-    oplog_config_override: Option<OplogConfig>,
 ) -> anyhow::Result<TestWorkerExecutor> {
     let redis = deps.redis.clone();
-    let redis_monitor = deps.redis_monitor.clone();
     redis.assert_valid();
-    redis_monitor.assert_valid();
-    info!("Using Redis on port {}", redis.public_port());
 
     let mut config = make_base_test_config(deps);
-    apply_redis_storage_config(&mut config, deps, context);
-    if let Some(oplog_config) = oplog_config_override {
-        config.oplog = oplog_config;
-    }
+    apply_sqlite_storage_config(&mut config, deps, context);
+    config.key_value_storage =
+        KeyValueStorageConfig::NamespaceRouted(KeyValueStorageNamespaceRoutedConfig {
+            cache: KeyValueStorageCacheConfig::Redis(RedisConfig {
+                port: redis.public_port(),
+                key_prefix: context.redis_prefix(),
+                ..Default::default()
+            }),
+            persistent: KeyValueStorageInnerConfig::Sqlite(sqlite_storage_config(deps, context)),
+        });
+    config.indexed_storage = IndexedStorageConfig::Sqlite(derive_disjoint_sqlite_config(
+        &sqlite_storage_config(deps, context),
+        "indexed",
+    ));
 
     start_executor_with_config(deps, context, config, TestExecutorOverrides::default()).await
 }
@@ -3439,26 +3482,6 @@ fn apply_sqlite_storage_config(
     config.key_value_storage = KeyValueStorageConfig::Sqlite(sqlite_storage_config(deps, context));
     config.indexed_storage =
         IndexedStorageConfig::KVStoreSqlite(IndexedStorageKVStoreSqliteConfig {});
-    config.scheduler_storage =
-        SchedulerStorageConfig::Sqlite(scheduler_sqlite_storage_config(deps, context));
-}
-
-fn apply_redis_storage_config(
-    config: &mut GolemConfig,
-    deps: &WorkerExecutorTestDependencies,
-    context: &TestContext,
-) {
-    config.key_value_storage =
-        KeyValueStorageConfig::NamespaceRouted(KeyValueStorageNamespaceRoutedConfig {
-            cache: KeyValueStorageInnerConfig::Redis(RedisConfig {
-                port: deps.redis.public_port(),
-                key_prefix: context.redis_prefix(),
-                ..Default::default()
-            }),
-            persistent: KeyValueStorageInnerConfig::Sqlite(sqlite_storage_config(deps, context)),
-        });
-    config.indexed_storage =
-        IndexedStorageConfig::KVStoreRedis(IndexedStorageKVStoreRedisConfig {});
     config.scheduler_storage =
         SchedulerStorageConfig::Sqlite(scheduler_sqlite_storage_config(deps, context));
 }
@@ -4109,10 +4132,33 @@ impl InvocationHooks for TestWorkerCtx {
         &mut self,
         full_function_name: &str,
         trap_type: &TrapType,
+        streaming_session: Option<(&golem_common::model::InvocationId, String)>,
     ) -> InvocationFailureDecision {
-        self.durable_ctx
-            .on_invocation_failure(full_function_name, trap_type)
-            .await
+        let details = streaming_session
+            .as_ref()
+            .map(|(_, details)| details.clone());
+        let decision = self
+            .durable_ctx
+            .on_invocation_failure(full_function_name, trap_type, streaming_session)
+            .await;
+        if matches!(
+            decision,
+            InvocationFailureDecision::Rejected
+                | InvocationFailureDecision::Retry(RetryDecision::None)
+        ) && let Some(details) = details
+        {
+            let gate = self
+                .additional_test_deps
+                .invocation_failure_return_gates
+                .lock()
+                .unwrap()
+                .remove(self.durable_ctx.agent_id());
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(details);
+                let _ = release.await;
+            }
+        }
+        decision
     }
 
     async fn record_agent_method_failure(
@@ -5776,6 +5822,25 @@ impl TestOplog {
             {
                 Some(RpcCheckpoint::End)
             }
+            OplogEntry::StreamSession { record, .. }
+                if self
+                    .additional_test_deps
+                    .has_rpc_commit_gate(
+                        &self.owned_agent_id.agent_id,
+                        RpcCheckpoint::ResultJournal,
+                    )
+                    .await =>
+            {
+                match self
+                    .oplog
+                    .download_payload::<StreamSessionRecord>(record.clone())
+                    .await
+                    .expect("the result journal payload reads")
+                {
+                    StreamSessionRecord::RemoteResult(_) => Some(RpcCheckpoint::ResultJournal),
+                    _ => None,
+                }
+            }
             _ => None,
         };
         if let Some(checkpoint) = checkpoint
@@ -5787,16 +5852,10 @@ impl TestOplog {
             self.oplog
                 .commit(CommitLevel::Always)
                 .await
-                .expect("oplog commit failed at the fire-and-forget RPC gate");
-            if !self
-                .additional_test_deps
+                .expect("oplog commit failed at the RPC checkpoint");
+            self.additional_test_deps
                 .pause_after_rpc_commit(&self.owned_agent_id.agent_id, checkpoint)
-                .await
-            {
-                return Err(golem_worker_executor::services::oplog::OplogError::Payload(
-                    "RPC checkpoint append abandoned by its test gate".into(),
-                ));
-            }
+                .await?;
         }
         Ok(())
     }
@@ -6398,8 +6457,9 @@ impl Oplog for TestOplog {
     ) -> Result<Vec<(OplogIndex, OplogEntry)>, golem_worker_executor::services::oplog::OplogError>
     {
         let entries = self.oplog.add_durable_stream_batch(make_batch).await?;
-        for (_, entry) in &entries {
+        for (index, entry) in &entries {
             self.pause_at_test_append(entry, true).await?;
+            self.pause_after_rpc_checkpoint(*index, entry).await?;
         }
         Ok(entries)
     }
@@ -7133,10 +7193,18 @@ struct RuntimeCardAuditGate {
 type OplogEndGates = HashMap<AgentId, (HostFunctionName, Option<OplogIndex>, bool, OplogReadGate)>;
 type EntitySettlementAccess =
     HashMap<(AgentId, Option<OplogIndex>), (bool, tokio::sync::oneshot::Sender<()>)>;
+type InvocationFailureReturnGates = HashMap<
+    AgentId,
+    (
+        tokio::sync::oneshot::Sender<String>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
+>;
 
 #[derive(Clone)]
 pub struct AdditionalTestDeps {
     primary_context_probes: Arc<std::sync::Mutex<HashMap<AgentId, PrimaryContextProbe>>>,
+    invocation_failure_return_gates: Arc<std::sync::Mutex<InvocationFailureReturnGates>>,
     instance_preparation_probes: Arc<
         std::sync::Mutex<HashMap<AgentId, (InstancePreparationProbe, InstancePreparationProbe)>>,
     >,
@@ -7232,6 +7300,7 @@ impl AdditionalTestDeps {
         let rdbms_tx_failures = Arc::new(scc::HashMap::new());
         Self {
             primary_context_probes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            invocation_failure_return_gates: Arc::default(),
             instance_preparation_probes: Arc::default(),
             native_test_effects: Arc::new(AtomicUsize::new(0)),
             native_test_helper_effects: Arc::new(AtomicUsize::new(0)),
@@ -7692,18 +7761,22 @@ impl AdditionalTestDeps {
         RpcCommitGateHandle { committed_rx, gate }
     }
 
-    /// `false` means that the gate simulated process loss: it waited for the executor shutdown
+    /// An error means that the gate simulated process loss: it waited for the executor shutdown
     /// fence, and the append must not return its entry.
-    async fn pause_after_rpc_commit(&self, agent_id: &AgentId, checkpoint: RpcCheckpoint) -> bool {
+    async fn pause_after_rpc_commit(
+        &self,
+        agent_id: &AgentId,
+        checkpoint: RpcCheckpoint,
+    ) -> Result<(), golem_worker_executor::services::oplog::OplogError> {
         let Some(gate) = self
             .rpc_commit_gates
             .read_async(agent_id, |_, gate| gate.clone())
             .await
         else {
-            return true;
+            return Ok(());
         };
         if gate.checkpoint != checkpoint || !gate.armed.swap(false, Ordering::SeqCst) {
-            return true;
+            return Ok(());
         }
         if let Some(committed_tx) = gate.committed_tx.lock().unwrap().take() {
             let _ = committed_tx.send(());
@@ -7716,9 +7789,11 @@ impl AdditionalTestDeps {
         permit.forget();
         if gate.abort_return.load(Ordering::SeqCst) {
             gate.shutdown.cancelled().await;
-            return false;
+            return Err(golem_worker_executor::services::oplog::OplogError::Payload(
+                "RPC checkpoint append abandoned by its test gate".into(),
+            ));
         }
-        true
+        Ok(())
     }
 
     async fn has_rpc_commit_gate(&self, agent_id: &AgentId, checkpoint: RpcCheckpoint) -> bool {
@@ -8682,6 +8757,7 @@ impl Drop for ConsumeBodyScopeEndGateHandle {
 pub enum RpcCheckpoint {
     Start,
     StartSpan,
+    ResultJournal,
     End,
 }
 

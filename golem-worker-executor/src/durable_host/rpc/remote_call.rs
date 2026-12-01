@@ -29,10 +29,9 @@ use golem_common::model::caller::Caller;
 use golem_common::model::invocation_context::{InvocationContextStack, SpanId};
 use golem_common::model::oplog::HostPayloadPair;
 use golem_common::model::{
-    AgentFingerprint, AgentId, AgentInvocation, IdempotencyKey, InvocationRequestKey, OwnedAgentId,
-    OwnedInvocationId,
+    AgentFingerprint, AgentId, AgentInvocation, IdempotencyKey, InterruptKind,
+    InvocationRequestKey, OwnedAgentId, OwnedInvocationId,
 };
-use golem_service_base::error::worker_executor::InterruptKind;
 use golem_service_base::model::auth::AuthCtx;
 use std::future::Future;
 use std::sync::Arc;

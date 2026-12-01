@@ -506,7 +506,7 @@ async fn invocation_handle_result_outage_is_not_a_recorded_failure_or_missing_in
         InvocationHandleOperation as Operation, invocation_handle_response as response,
         invocation_handle_success as success,
     };
-    use golem_common::model::oplog::{OplogEntry, OplogPayload};
+    use golem_common::model::oplog::{FinishedResult, OplogEntry, OplogPayload};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -563,7 +563,7 @@ async fn invocation_handle_result_outage_is_not_a_recorded_failure_or_missing_in
         .find_map(|entry| match entry {
             OplogEntry::AgentInvocationFinished {
                 invocation_id,
-                result: OplogPayload::External { payload_id, .. },
+                result: FinishedResult::Payload(OplogPayload::External { payload_id, .. }),
                 ..
             } if invocation_id == key => Some(payload_id),
             _ => None,

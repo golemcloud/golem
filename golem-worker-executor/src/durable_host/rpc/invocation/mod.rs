@@ -149,14 +149,15 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostInvocationWithStore<U>
                         accessor,
                         accessor.getter(),
                         HostResponseGolemRpcInvokeAndAwait {
-                            result: result.map_err(Into::into),
+                            result: result.map_err(SerializableRpcError::from).into(),
                         },
                     )
                     .await?
             }
         };
+        let result = response.result.into_inline().map_err(anyhow::Error::msg)?;
         deliver_rpc_result(accessor, delivery, None, |ctx| {
-            invoke_and_await_response_to_wire(response.result, ctx)
+            invoke_and_await_response_to_wire(result, ctx)
         })
         .await
     }
@@ -319,7 +320,7 @@ async fn observe<U: Send + 'static, Ctx: WorkerCtx>(
     id: &OwnedInvocationId,
     operation: InvocationHandleOperation,
     auth: AuthCtx,
-) -> Result<Observed, golem_service_base::error::worker_executor::InterruptKind> {
+) -> Result<Observed, golem_common::model::InterruptKind> {
     let (rpc, caller) = with_import_access(accessor, |mut access| {
         let ctx = access.get();
         (ctx.rpc(), ctx.outgoing_caller())

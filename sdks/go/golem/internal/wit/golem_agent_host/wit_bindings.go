@@ -389,7 +389,7 @@ func GetAllAgentTypes() []golem_agent_common.RegisteredAgentType {
 	result0 := make([]golem_agent_common.RegisteredAgentType, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0)))), index*(24+54*4))
-		result := wasm_lift_1_t545(unsafe.Add(unsafe.Pointer(base), 0))
+		result := wasm_lift_1_t548(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result0 = append(result0, result)
 	}
@@ -416,7 +416,7 @@ func GetAgentType(agentTypeName string) witTypes.Option[golem_agent_common.Regis
 
 		option = witTypes.None[golem_agent_common.RegisteredAgentType]()
 	case 1:
-		result := wasm_lift_1_t545(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result := wasm_lift_1_t548(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		option = witTypes.Some[golem_agent_common.RegisteredAgentType](result)
 	default:
@@ -442,7 +442,7 @@ func GetAgentTypeByAgentId(agentId golem_core_types.AgentId) witTypes.Option[gol
 
 		option = witTypes.None[golem_agent_common.RegisteredAgentType]()
 	case 1:
-		result := wasm_lift_1_t545(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result := wasm_lift_1_t548(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		option = witTypes.Some[golem_agent_common.RegisteredAgentType](result)
 	default:
@@ -469,7 +469,7 @@ func CreateWebhook(promiseId golem_core_types.PromiseId) witTypes.Result[string,
 
 		result0 = witTypes.Ok[string, WebhookError](value)
 	case 1:
-		result := wasm_lift_1_t590(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t593(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result0 = witTypes.Err[string, WebhookError](result)
 	default:
@@ -518,7 +518,7 @@ func LookupAgentId(agentTypeName string, input golem_core_types.SchemaValueTree)
 
 		result2 = witTypes.Ok[witTypes.Option[golem_core_types.AgentId], RpcError](option)
 	case 1:
-		result1 := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result1 := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		result2 = witTypes.Err[witTypes.Option[golem_core_types.AgentId], RpcError](result1)
 	default:
@@ -555,7 +555,7 @@ func WasmRpcUpsert(agentTypeName string, constructor golem_core_types.SchemaValu
 
 		result1 = witTypes.Ok[*WasmRpc, RpcError](WasmRpcFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))))
 	case 1:
-		result0 := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result0 := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result1 = witTypes.Err[*WasmRpc, RpcError](result0)
 	default:
@@ -583,7 +583,7 @@ func WasmRpcGetById(agentTypeName string, agentId golem_core_types.AgentId) witT
 
 		result0 = witTypes.Ok[*WasmRpc, RpcError](WasmRpcFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))))
 	case 1:
-		result := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result0 = witTypes.Err[*WasmRpc, RpcError](result)
 	default:
@@ -608,17 +608,17 @@ func WasmRpcCreate(agentTypeName string, constructor golem_core_types.SchemaValu
 	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params), 0)), 4)) = uint32(uint32(len(agentTypeName)))
 	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params), 0)), 0)) = uint32(uintptr(uintptr(utf8)))
 	wasm_lower_1_t80(pinner, constructor, unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params), (2*4))), 0))
-	wasm_lower_1_t595(pinner, options, unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params), (5*4))), 0))
+	wasm_lower_1_t598(pinner, options, unsafe.Add(unsafe.Pointer(unsafe.Add(unsafe.Pointer(params), (5*4))), 0))
 
 	witAsync.SubtaskWait(uint32(wasm_import_static_wasm_rpc_create(uintptr(params), returnArea)))
 	var result1 witTypes.Result[Created, RpcError]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
-		result := wasm_lift_1_t602(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result := wasm_lift_1_t605(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		result1 = witTypes.Ok[Created, RpcError](result)
 	case 1:
-		result0 := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result0 := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		result1 = witTypes.Err[Created, RpcError](result0)
 	default:
@@ -646,7 +646,7 @@ func (self *WasmRpc) AgentId() witTypes.Result[golem_core_types.AgentId, RpcErro
 
 		result1 = witTypes.Ok[golem_core_types.AgentId, RpcError](result)
 	case 1:
-		result0 := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result0 := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		result1 = witTypes.Err[golem_core_types.AgentId, RpcError](result0)
 	default:
@@ -673,7 +673,7 @@ func WasmRpcBindSelf() witTypes.Result[witTypes.Tuple2[golem_core_types.AgentId,
 
 		result1 = witTypes.Ok[witTypes.Tuple2[golem_core_types.AgentId, *WasmRpc], RpcError](witTypes.Tuple2[golem_core_types.AgentId, *WasmRpc]{F0: result, F1: WasmRpcFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 24)))))})
 	case 1:
-		result0 := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result0 := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		result1 = witTypes.Err[witTypes.Tuple2[golem_core_types.AgentId, *WasmRpc], RpcError](result0)
 	default:
@@ -717,11 +717,11 @@ func (self *WasmRpc) InvokeAndAwait(methodName string, input golem_core_types.Sc
 	var result1 witTypes.Result[InvocationResultWithMetadata, RpcError]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0))) {
 	case 0:
-		result := wasm_lift_1_t598(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result := wasm_lift_1_t601(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		result1 = witTypes.Ok[InvocationResultWithMetadata, RpcError](result)
 	case 1:
-		result0 := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 8))
+		result0 := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 8))
 
 		result1 = witTypes.Err[InvocationResultWithMetadata, RpcError](result0)
 	default:
@@ -755,7 +755,7 @@ func (self *WasmRpc) Trigger(methodName string, input golem_core_types.SchemaVal
 
 		result0 = witTypes.Ok[*Invocation, RpcError](InvocationFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))))
 	case 1:
-		result := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result0 = witTypes.Err[*Invocation, RpcError](result)
 	default:
@@ -790,7 +790,7 @@ func (self *WasmRpc) Schedule(scheduledTime wasi_clocks_0_3_0_system_clock.Insta
 
 		result0 = witTypes.Ok[*Invocation, RpcError](InvocationFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(returnArea), 4))))))
 	case 1:
-		result := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result0 = witTypes.Err[*Invocation, RpcError](result)
 	default:
@@ -867,7 +867,7 @@ func (self *Invocation) Status() witTypes.Result[InvocationStatus, RpcError] {
 
 		result0 = witTypes.Ok[InvocationStatus, RpcError](uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))))
 	case 1:
-		result := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result0 = witTypes.Err[InvocationStatus, RpcError](result)
 	default:
@@ -906,7 +906,7 @@ func (self *Invocation) Await() witTypes.Result[witTypes.Option[golem_core_types
 
 		result1 = witTypes.Ok[witTypes.Option[golem_core_types.SchemaValueTree], RpcError](option)
 	case 1:
-		result0 := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result0 := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result1 = witTypes.Err[witTypes.Option[golem_core_types.SchemaValueTree], RpcError](result0)
 	default:
@@ -933,7 +933,7 @@ func (self *Invocation) Cancel() witTypes.Result[bool, RpcError] {
 
 		result0 = witTypes.Ok[bool, RpcError]((uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4))) != 0))
 	case 1:
-		result := wasm_lift_1_t591(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result := wasm_lift_1_t594(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result0 = witTypes.Err[bool, RpcError](result)
 	default:
@@ -990,7 +990,7 @@ func GetConfigValue(key []string, expected golem_core_types.SchemaGraph) witType
 
 		result8 = witTypes.Ok[golem_core_types.SchemaValueTree, ConfigValueError](result6)
 	case 1:
-		result7 := wasm_lift_1_t604(unsafe.Add(unsafe.Pointer(returnArea), 4))
+		result7 := wasm_lift_1_t607(unsafe.Add(unsafe.Pointer(returnArea), 4))
 
 		result8 = witTypes.Err[golem_core_types.SchemaValueTree, ConfigValueError](result7)
 	default:
@@ -1002,14 +1002,14 @@ func GetConfigValue(key []string, expected golem_core_types.SchemaGraph) witType
 }
 
 //go:noinline
-func wasm_lift_1_t545(src unsafe.Pointer) golem_agent_common.RegisteredAgentType {
-	result := wasm_lift_1_t544(unsafe.Add(unsafe.Pointer(src), 0))
+func wasm_lift_1_t548(src unsafe.Pointer) golem_agent_common.RegisteredAgentType {
+	result := wasm_lift_1_t547(unsafe.Add(unsafe.Pointer(src), 0))
 
 	return golem_agent_common.RegisteredAgentType{AgentType: result}
 }
 
 //go:noinline
-func wasm_lift_1_t590(src unsafe.Pointer) WebhookError {
+func wasm_lift_1_t593(src unsafe.Pointer) WebhookError {
 	var variant WebhookError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -1265,44 +1265,52 @@ func wasm_lower_1_t78(pinner *runtime.Pinner, value golem_core_types.SchemaValue
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(27))
 		wasm_lower_1_t4(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
+	case golem_core_types.SchemaValueNodeJsonValue:
+		payload := value.JsonValue()
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(28))
+		utf819 := unsafe.Pointer(unsafe.StringData(payload))
+		pinner.Pin(utf819)
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (8 + 1*4))) = uint32(uint32(len(payload)))
+		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), 8)) = uint32(uintptr(uintptr(utf819)))
+
 	case golem_core_types.SchemaValueNodeDatetimeValue:
 		payload := value.DatetimeValue()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(28))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(29))
 		wasm_lower_1_t5(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case golem_core_types.SchemaValueNodeDurationValue:
 		payload := value.DurationValue()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(29))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(30))
 		wasm_lower_1_t69(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case golem_core_types.SchemaValueNodeQuantityValueNode:
 		payload := value.QuantityValueNode()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(30))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(31))
 		wasm_lower_1_t42(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case golem_core_types.SchemaValueNodeUnionValue:
 		payload := value.UnionValue()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(31))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(32))
 		wasm_lower_1_t70(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case golem_core_types.SchemaValueNodeSecretValue:
 		payload := value.SecretValue()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(32))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(33))
 		*(*int32)(unsafe.Add(unsafe.Pointer(dst), 8)) = (payload).TakeHandle()
 
 	case golem_core_types.SchemaValueNodeQuotaTokenHandle:
 		payload := value.QuotaTokenHandle()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(33))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(34))
 		*(*int32)(unsafe.Add(unsafe.Pointer(dst), 8)) = (payload).TakeHandle()
 
 	case golem_core_types.SchemaValueNodePermissionCardHandle:
 		payload := value.PermissionCardHandle()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(34))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(35))
 		*(*int32)(unsafe.Add(unsafe.Pointer(dst), 8)) = (payload).TakeHandle()
 
 	case golem_core_types.SchemaValueNodeStreamValue:
 		payload := value.StreamValue()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(35))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(36))
 		*(*int32)(unsafe.Add(unsafe.Pointer(dst), 8)) = (payload).TakeHandle()
 
 	default:
@@ -1319,7 +1327,7 @@ func wasm_lift_1_t8(src unsafe.Pointer) golem_core_types.AgentId {
 }
 
 //go:noinline
-func wasm_lift_1_t591(src unsafe.Pointer) RpcError {
+func wasm_lift_1_t594(src unsafe.Pointer) RpcError {
 	var variant RpcError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -1343,7 +1351,7 @@ func wasm_lift_1_t591(src unsafe.Pointer) RpcError {
 		variant = MakeRpcErrorRemoteInternalError(value3)
 
 	case 4:
-		result := wasm_lift_1_t547(unsafe.Add(unsafe.Pointer(src), 4))
+		result := wasm_lift_1_t550(unsafe.Add(unsafe.Pointer(src), 4))
 
 		variant = MakeRpcErrorRemoteAgentError(result)
 
@@ -1387,7 +1395,7 @@ func wasm_lower_1_t80(pinner *runtime.Pinner, value golem_core_types.SchemaValue
 }
 
 //go:noinline
-func wasm_lower_1_t595(pinner *runtime.Pinner, value CreateOptions, dst unsafe.Pointer) {
+func wasm_lower_1_t598(pinner *runtime.Pinner, value CreateOptions, dst unsafe.Pointer) {
 	var result int32
 	if (value).Keyed {
 		result = 1
@@ -1400,7 +1408,7 @@ func wasm_lower_1_t595(pinner *runtime.Pinner, value CreateOptions, dst unsafe.P
 	result0 := witRuntime.Allocate(pinner, uintptr(length*(10*4)), 4)
 	for index, element := range slice {
 		base := unsafe.Add(result0, index*(10*4))
-		wasm_lower_1_t546(pinner, element, unsafe.Add(unsafe.Pointer(base), 0))
+		wasm_lower_1_t549(pinner, element, unsafe.Add(unsafe.Pointer(base), 0))
 
 	}
 
@@ -1428,15 +1436,15 @@ func wasm_lower_1_t595(pinner *runtime.Pinner, value CreateOptions, dst unsafe.P
 }
 
 //go:noinline
-func wasm_lift_1_t602(src unsafe.Pointer) Created {
+func wasm_lift_1_t605(src unsafe.Pointer) Created {
 	result := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), 8))
 
 	return Created{Client: WasmRpcFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 0))))), AgentId: result}
 }
 
 //go:noinline
-func wasm_lift_1_t598(src unsafe.Pointer) InvocationResultWithMetadata {
-	result := wasm_lift_1_t596(unsafe.Add(unsafe.Pointer(src), 0))
+func wasm_lift_1_t601(src unsafe.Pointer) InvocationResultWithMetadata {
+	result := wasm_lift_1_t599(unsafe.Add(unsafe.Pointer(src), 0))
 	var option witTypes.Option[golem_core_types.SchemaValueTree]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 56))) {
 	case 0:
@@ -1515,7 +1523,7 @@ func wasm_lower_1_t20(pinner *runtime.Pinner, value golem_core_types.SchemaTypeD
 }
 
 //go:noinline
-func wasm_lift_1_t604(src unsafe.Pointer) ConfigValueError {
+func wasm_lift_1_t607(src unsafe.Pointer) ConfigValueError {
 	var variant ConfigValueError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -1530,16 +1538,16 @@ func wasm_lift_1_t604(src unsafe.Pointer) ConfigValueError {
 }
 
 //go:noinline
-func wasm_lift_1_t544(src unsafe.Pointer) golem_agent_common.AgentType {
+func wasm_lift_1_t547(src unsafe.Pointer) golem_agent_common.AgentType {
 	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
 	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 * 4))))
 	value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (6 * 4))))
 	result := wasm_lift_1_t61(unsafe.Add(unsafe.Pointer(src), (7 * 4)))
-	result3 := wasm_lift_1_t534(unsafe.Add(unsafe.Pointer(src), (12 * 4)))
+	result3 := wasm_lift_1_t537(unsafe.Add(unsafe.Pointer(src), (12 * 4)))
 	result5 := make([]golem_agent_common.AgentMethod, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 * 4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 * 4)))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (23 * 4))))), index*(32+12*4))
-		result4 := wasm_lift_1_t522(unsafe.Add(unsafe.Pointer(base), 0))
+		result4 := wasm_lift_1_t525(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result5 = append(result5, result4)
 	}
@@ -1547,7 +1555,7 @@ func wasm_lift_1_t544(src unsafe.Pointer) golem_agent_common.AgentType {
 	result7 := make([]golem_agent_common.AgentDependency, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (26 * 4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (26 * 4)))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (25 * 4))))), index*(23*4))
-		result6 := wasm_lift_1_t536(unsafe.Add(unsafe.Pointer(base), 0))
+		result6 := wasm_lift_1_t539(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result7 = append(result7, result6)
 	}
@@ -1558,17 +1566,17 @@ func wasm_lift_1_t544(src unsafe.Pointer) golem_agent_common.AgentType {
 
 		option = witTypes.None[golem_agent_common.HttpMountDetails]()
 	case 1:
-		result8 := wasm_lift_1_t514(unsafe.Add(unsafe.Pointer(src), (29 * 4)))
+		result8 := wasm_lift_1_t517(unsafe.Add(unsafe.Pointer(src), (29 * 4)))
 
 		option = witTypes.Some[golem_agent_common.HttpMountDetails](result8)
 	default:
 		panic("unreachable")
 	}
-	result9 := wasm_lift_1_t538(unsafe.Add(unsafe.Pointer(src), (52 * 4)))
+	result9 := wasm_lift_1_t541(unsafe.Add(unsafe.Pointer(src), (52 * 4)))
 	result11 := make([]golem_agent_common.AgentConfigDeclaration, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 53*4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 53*4)))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (24 + 52*4))))), index*(4*4))
-		result10 := wasm_lift_1_t540(unsafe.Add(unsafe.Pointer(base), 0))
+		result10 := wasm_lift_1_t543(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result11 = append(result11, result10)
 	}
@@ -1744,7 +1752,7 @@ func wasm_lift_1_t4(src unsafe.Pointer) golem_core_types.Uuid {
 }
 
 //go:noinline
-func wasm_lift_1_t547(src unsafe.Pointer) golem_agent_common.AgentError {
+func wasm_lift_1_t550(src unsafe.Pointer) golem_agent_common.AgentError {
 	var variant golem_agent_common.AgentError
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -1780,7 +1788,7 @@ func wasm_lift_1_t547(src unsafe.Pointer) golem_agent_common.AgentError {
 }
 
 //go:noinline
-func wasm_lower_1_t546(pinner *runtime.Pinner, value golem_agent_common.TypedAgentConfigValue, dst unsafe.Pointer) {
+func wasm_lower_1_t549(pinner *runtime.Pinner, value golem_agent_common.TypedAgentConfigValue, dst unsafe.Pointer) {
 	slice := (value).Path
 	length := uint32(len(slice))
 	result := witRuntime.Allocate(pinner, uintptr(length*(2*4)), 4)
@@ -1800,7 +1808,7 @@ func wasm_lower_1_t546(pinner *runtime.Pinner, value golem_agent_common.TypedAge
 }
 
 //go:noinline
-func wasm_lift_1_t596(src unsafe.Pointer) InvocationMetadata {
+func wasm_lift_1_t599(src unsafe.Pointer) InvocationMetadata {
 	result := wasm_lift_1_t8(unsafe.Add(unsafe.Pointer(src), 0))
 	result0 := wasm_lift_1_t10(unsafe.Add(unsafe.Pointer(src), 16))
 
@@ -2001,38 +2009,43 @@ func wasm_lift_1_t78(src unsafe.Pointer) golem_core_types.SchemaValueNode {
 		variant = golem_core_types.MakeSchemaValueNodeUuidValue(result13)
 
 	case 28:
-		result14 := wasm_lift_1_t5(unsafe.Add(unsafe.Pointer(src), 8))
+		value14 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 1*4))))
 
-		variant = golem_core_types.MakeSchemaValueNodeDatetimeValue(result14)
+		variant = golem_core_types.MakeSchemaValueNodeJsonValue(value14)
 
 	case 29:
-		result15 := wasm_lift_1_t69(unsafe.Add(unsafe.Pointer(src), 8))
+		result15 := wasm_lift_1_t5(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = golem_core_types.MakeSchemaValueNodeDurationValue(result15)
+		variant = golem_core_types.MakeSchemaValueNodeDatetimeValue(result15)
 
 	case 30:
-		result16 := wasm_lift_1_t42(unsafe.Add(unsafe.Pointer(src), 8))
+		result16 := wasm_lift_1_t69(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = golem_core_types.MakeSchemaValueNodeQuantityValueNode(result16)
+		variant = golem_core_types.MakeSchemaValueNodeDurationValue(result16)
 
 	case 31:
-		result17 := wasm_lift_1_t70(unsafe.Add(unsafe.Pointer(src), 8))
+		result17 := wasm_lift_1_t42(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = golem_core_types.MakeSchemaValueNodeUnionValue(result17)
+		variant = golem_core_types.MakeSchemaValueNodeQuantityValueNode(result17)
 
 	case 32:
+		result18 := wasm_lift_1_t70(unsafe.Add(unsafe.Pointer(src), 8))
 
-		variant = golem_core_types.MakeSchemaValueNodeSecretValue(golem_core_types.SecretFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+		variant = golem_core_types.MakeSchemaValueNodeUnionValue(result18)
 
 	case 33:
 
-		variant = golem_core_types.MakeSchemaValueNodeQuotaTokenHandle(golem_core_types.QuotaTokenFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+		variant = golem_core_types.MakeSchemaValueNodeSecretValue(golem_core_types.SecretFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
 
 	case 34:
 
-		variant = golem_core_types.MakeSchemaValueNodePermissionCardHandle(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+		variant = golem_core_types.MakeSchemaValueNodeQuotaTokenHandle(golem_core_types.QuotaTokenFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
 
 	case 35:
+
+		variant = golem_core_types.MakeSchemaValueNodePermissionCardHandle(golem_core_types.PermissionCardFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
+
+	case 36:
 
 		variant = golem_core_types.MakeSchemaValueNodeStreamValue(golem_core_types.SchemaValueStreamFromOwnHandle(int32(uintptr(*(*int32)(unsafe.Add(unsafe.Pointer(src), 8))))))
 
@@ -2364,42 +2377,46 @@ func wasm_lower_1_t57(pinner *runtime.Pinner, value golem_core_types.SchemaTypeB
 
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(28))
 
-	case golem_core_types.SchemaTypeBodyDatetimeType:
+	case golem_core_types.SchemaTypeBodyJsonType:
 
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(29))
 
-	case golem_core_types.SchemaTypeBodyDurationType:
+	case golem_core_types.SchemaTypeBodyDatetimeType:
 
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(30))
 
+	case golem_core_types.SchemaTypeBodyDurationType:
+
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(31))
+
 	case golem_core_types.SchemaTypeBodyQuantityType:
 		payload := value.QuantityType()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(31))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(32))
 		wasm_lower_1_t44(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case golem_core_types.SchemaTypeBodyUnionType:
 		payload := value.UnionType()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(32))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(33))
 		wasm_lower_1_t49(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case golem_core_types.SchemaTypeBodySecretType:
 		payload := value.SecretType()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(33))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(34))
 		wasm_lower_1_t50(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case golem_core_types.SchemaTypeBodyQuotaTokenType:
 		payload := value.QuotaTokenType()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(34))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(35))
 		wasm_lower_1_t51(pinner, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case golem_core_types.SchemaTypeBodyPermissionCardType:
 		payload := value.PermissionCardType()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(35))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(36))
 		wasm_lower_1_t52(nil, payload, unsafe.Add(unsafe.Pointer(dst), 8))
 
 	case golem_core_types.SchemaTypeBodyFutureType:
 		payload := value.FutureType()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(36))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(37))
 
 		switch payload.Tag() {
 		case witTypes.OptionNone:
@@ -2416,7 +2433,7 @@ func wasm_lower_1_t57(pinner *runtime.Pinner, value golem_core_types.SchemaTypeB
 
 	case golem_core_types.SchemaTypeBodyStreamType:
 		payload := value.StreamType()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(37))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(38))
 
 		switch payload.Tag() {
 		case witTypes.OptionNone:
@@ -2537,7 +2554,7 @@ func wasm_lift_1_t61(src unsafe.Pointer) golem_core_types.SchemaGraph {
 }
 
 //go:noinline
-func wasm_lift_1_t534(src unsafe.Pointer) golem_agent_common.AgentConstructor {
+func wasm_lift_1_t537(src unsafe.Pointer) golem_agent_common.AgentConstructor {
 	var option witTypes.Option[string]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -2563,19 +2580,19 @@ func wasm_lift_1_t534(src unsafe.Pointer) golem_agent_common.AgentConstructor {
 	default:
 		panic("unreachable")
 	}
-	result := wasm_lift_1_t495(unsafe.Add(unsafe.Pointer(src), (8 * 4)))
+	result := wasm_lift_1_t498(unsafe.Add(unsafe.Pointer(src), (8 * 4)))
 
 	return golem_agent_common.AgentConstructor{Name: option, Description: value1, PromptHint: option3, InputSchema: result}
 }
 
 //go:noinline
-func wasm_lift_1_t522(src unsafe.Pointer) golem_agent_common.AgentMethod {
+func wasm_lift_1_t525(src unsafe.Pointer) golem_agent_common.AgentMethod {
 	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
 	value1 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (3 * 4))))
 	result2 := make([]golem_agent_common.HttpEndpointDetails, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4)))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 * 4))))), index*(16+18*4))
-		result := wasm_lift_1_t519(unsafe.Add(unsafe.Pointer(base), 0))
+		result := wasm_lift_1_t522(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result2 = append(result2, result)
 	}
@@ -2592,15 +2609,15 @@ func wasm_lift_1_t522(src unsafe.Pointer) golem_agent_common.AgentMethod {
 	default:
 		panic("unreachable")
 	}
-	result4 := wasm_lift_1_t495(unsafe.Add(unsafe.Pointer(src), (9 * 4)))
-	result5 := wasm_lift_1_t496(unsafe.Add(unsafe.Pointer(src), (12 * 4)))
+	result4 := wasm_lift_1_t498(unsafe.Add(unsafe.Pointer(src), (9 * 4)))
+	result5 := wasm_lift_1_t499(unsafe.Add(unsafe.Pointer(src), (12 * 4)))
 	var option7 witTypes.Option[golem_agent_common.ReadOnlyConfig]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 + 12*4)))) {
 	case 0:
 
 		option7 = witTypes.None[golem_agent_common.ReadOnlyConfig]()
 	case 1:
-		result6 := wasm_lift_1_t498(unsafe.Add(unsafe.Pointer(src), (16 + 12*4)))
+		result6 := wasm_lift_1_t501(unsafe.Add(unsafe.Pointer(src), (16 + 12*4)))
 
 		option7 = witTypes.Some[golem_agent_common.ReadOnlyConfig](result6)
 	default:
@@ -2611,7 +2628,7 @@ func wasm_lift_1_t522(src unsafe.Pointer) golem_agent_common.AgentMethod {
 }
 
 //go:noinline
-func wasm_lift_1_t536(src unsafe.Pointer) golem_agent_common.AgentDependency {
+func wasm_lift_1_t539(src unsafe.Pointer) golem_agent_common.AgentDependency {
 	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
 	var option witTypes.Option[string]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))) {
@@ -2626,11 +2643,11 @@ func wasm_lift_1_t536(src unsafe.Pointer) golem_agent_common.AgentDependency {
 		panic("unreachable")
 	}
 	result := wasm_lift_1_t61(unsafe.Add(unsafe.Pointer(src), (5 * 4)))
-	result2 := wasm_lift_1_t534(unsafe.Add(unsafe.Pointer(src), (10 * 4)))
+	result2 := wasm_lift_1_t537(unsafe.Add(unsafe.Pointer(src), (10 * 4)))
 	result4 := make([]golem_agent_common.AgentMethod, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (22 * 4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (22 * 4)))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (21 * 4))))), index*(32+12*4))
-		result3 := wasm_lift_1_t522(unsafe.Add(unsafe.Pointer(base), 0))
+		result3 := wasm_lift_1_t525(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result4 = append(result4, result3)
 	}
@@ -2639,11 +2656,11 @@ func wasm_lift_1_t536(src unsafe.Pointer) golem_agent_common.AgentDependency {
 }
 
 //go:noinline
-func wasm_lift_1_t514(src unsafe.Pointer) golem_agent_common.HttpMountDetails {
+func wasm_lift_1_t517(src unsafe.Pointer) golem_agent_common.HttpMountDetails {
 	result0 := make([]golem_agent_common.PathSegment, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(4*4))
-		result := wasm_lift_1_t505(unsafe.Add(unsafe.Pointer(base), 0))
+		result := wasm_lift_1_t508(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result0 = append(result0, result)
 	}
@@ -2654,7 +2671,7 @@ func wasm_lift_1_t514(src unsafe.Pointer) golem_agent_common.HttpMountDetails {
 
 		option = witTypes.None[golem_agent_common.AuthDetails]()
 	case 1:
-		result1 := wasm_lift_1_t506(unsafe.Add(unsafe.Pointer(src), (1 + 2*4)))
+		result1 := wasm_lift_1_t509(unsafe.Add(unsafe.Pointer(src), (1 + 2*4)))
 
 		option = witTypes.Some[golem_agent_common.AuthDetails](result1)
 	default:
@@ -2666,7 +2683,7 @@ func wasm_lift_1_t514(src unsafe.Pointer) golem_agent_common.HttpMountDetails {
 
 		option3 = witTypes.None[golem_agent_common.AgentIdBinding]()
 	case 1:
-		result2 := wasm_lift_1_t500(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
+		result2 := wasm_lift_1_t503(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
 
 		option3 = witTypes.Some[golem_agent_common.AgentIdBinding](result2)
 	default:
@@ -2681,7 +2698,7 @@ func wasm_lift_1_t514(src unsafe.Pointer) golem_agent_common.HttpMountDetails {
 		result5 := make([]golem_agent_common.PathSegment, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (9 * 4))))
 		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (9 * 4)))); index++ {
 			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (8 * 4))))), index*(4*4))
-			result4 := wasm_lift_1_t505(unsafe.Add(unsafe.Pointer(base), 0))
+			result4 := wasm_lift_1_t508(unsafe.Add(unsafe.Pointer(base), 0))
 
 			result5 = append(result5, result4)
 		}
@@ -2690,11 +2707,11 @@ func wasm_lift_1_t514(src unsafe.Pointer) golem_agent_common.HttpMountDetails {
 	default:
 		panic("unreachable")
 	}
-	result7 := wasm_lift_1_t502(unsafe.Add(unsafe.Pointer(src), (10 * 4)))
+	result7 := wasm_lift_1_t505(unsafe.Add(unsafe.Pointer(src), (10 * 4)))
 	result9 := make([]golem_agent_common.PathSegment, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (13 * 4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (13 * 4)))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (12 * 4))))), index*(4*4))
-		result8 := wasm_lift_1_t505(unsafe.Add(unsafe.Pointer(base), 0))
+		result8 := wasm_lift_1_t508(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result9 = append(result9, result8)
 	}
@@ -2740,7 +2757,7 @@ func wasm_lift_1_t514(src unsafe.Pointer) golem_agent_common.HttpMountDetails {
 }
 
 //go:noinline
-func wasm_lift_1_t538(src unsafe.Pointer) golem_agent_common.Snapshotting {
+func wasm_lift_1_t541(src unsafe.Pointer) golem_agent_common.Snapshotting {
 	var variant golem_agent_common.Snapshotting
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -2748,7 +2765,7 @@ func wasm_lift_1_t538(src unsafe.Pointer) golem_agent_common.Snapshotting {
 		variant = golem_agent_common.MakeSnapshottingDisabled()
 
 	case 1:
-		result := wasm_lift_1_t537(unsafe.Add(unsafe.Pointer(src), 8))
+		result := wasm_lift_1_t540(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = golem_agent_common.MakeSnapshottingEnabled(result)
 
@@ -2760,7 +2777,7 @@ func wasm_lift_1_t538(src unsafe.Pointer) golem_agent_common.Snapshotting {
 }
 
 //go:noinline
-func wasm_lift_1_t540(src unsafe.Pointer) golem_agent_common.AgentConfigDeclaration {
+func wasm_lift_1_t543(src unsafe.Pointer) golem_agent_common.AgentConfigDeclaration {
 	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))), index*(2*4))
@@ -3423,9 +3440,17 @@ func wasm_lower_1_t21(pinner *runtime.Pinner, value golem_core_types.Role, dst u
 
 		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(2))
 
+	case golem_core_types.RoleStandardMultimodal:
+
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(3))
+
+	case golem_core_types.RoleTaskUpdate:
+
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(4))
+
 	case golem_core_types.RoleOther:
 		payload := value.Other()
-		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(3))
+		*(*int8)(unsafe.Add(unsafe.Pointer(dst), 0)) = int8(int32(5))
 		utf8 := unsafe.Pointer(unsafe.StringData(payload))
 		pinner.Pin(utf8)
 		*(*uint32)(unsafe.Add(unsafe.Pointer(dst), (2 * 4))) = uint32(uint32(len(payload)))
@@ -3465,14 +3490,14 @@ func wasm_lift_1_t20(src unsafe.Pointer) golem_core_types.SchemaTypeDef {
 }
 
 //go:noinline
-func wasm_lift_1_t495(src unsafe.Pointer) golem_agent_common.InputSchema {
+func wasm_lift_1_t498(src unsafe.Pointer) golem_agent_common.InputSchema {
 	var variant golem_agent_common.InputSchema
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
 		result0 := make([]golem_agent_common.NamedField, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
 		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4)))); index++ {
 			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))), index*(8+16*4))
-			result := wasm_lift_1_t493(unsafe.Add(unsafe.Pointer(base), 0))
+			result := wasm_lift_1_t496(unsafe.Add(unsafe.Pointer(base), 0))
 
 			result0 = append(result0, result)
 		}
@@ -3487,12 +3512,12 @@ func wasm_lift_1_t495(src unsafe.Pointer) golem_agent_common.InputSchema {
 }
 
 //go:noinline
-func wasm_lift_1_t519(src unsafe.Pointer) golem_agent_common.HttpEndpointDetails {
-	result := wasm_lift_1_t503(unsafe.Add(unsafe.Pointer(src), 0))
+func wasm_lift_1_t522(src unsafe.Pointer) golem_agent_common.HttpEndpointDetails {
+	result := wasm_lift_1_t506(unsafe.Add(unsafe.Pointer(src), 0))
 	result1 := make([]golem_agent_common.PathSegment, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4))))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (5 * 4)))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (4 * 4))))), index*(4*4))
-		result0 := wasm_lift_1_t505(unsafe.Add(unsafe.Pointer(base), 0))
+		result0 := wasm_lift_1_t508(unsafe.Add(unsafe.Pointer(base), 0))
 
 		result1 = append(result1, result0)
 	}
@@ -3519,13 +3544,13 @@ func wasm_lift_1_t519(src unsafe.Pointer) golem_agent_common.HttpEndpointDetails
 
 		option = witTypes.None[golem_agent_common.AuthDetails]()
 	case 1:
-		result6 := wasm_lift_1_t506(unsafe.Add(unsafe.Pointer(src), (1 + 10*4)))
+		result6 := wasm_lift_1_t509(unsafe.Add(unsafe.Pointer(src), (1 + 10*4)))
 
 		option = witTypes.Some[golem_agent_common.AuthDetails](result6)
 	default:
 		panic("unreachable")
 	}
-	result7 := wasm_lift_1_t502(unsafe.Add(unsafe.Pointer(src), (11 * 4)))
+	result7 := wasm_lift_1_t505(unsafe.Add(unsafe.Pointer(src), (11 * 4)))
 	var option8 witTypes.Option[golem_core_http.HttpRouteMode]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), (13 * 4)))) {
 	case 0:
@@ -3554,7 +3579,7 @@ func wasm_lift_1_t519(src unsafe.Pointer) golem_agent_common.HttpEndpointDetails
 }
 
 //go:noinline
-func wasm_lift_1_t496(src unsafe.Pointer) golem_agent_common.OutputSchema {
+func wasm_lift_1_t499(src unsafe.Pointer) golem_agent_common.OutputSchema {
 	var variant golem_agent_common.OutputSchema
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -3573,14 +3598,14 @@ func wasm_lift_1_t496(src unsafe.Pointer) golem_agent_common.OutputSchema {
 }
 
 //go:noinline
-func wasm_lift_1_t498(src unsafe.Pointer) golem_agent_common.ReadOnlyConfig {
-	result := wasm_lift_1_t497(unsafe.Add(unsafe.Pointer(src), 0))
+func wasm_lift_1_t501(src unsafe.Pointer) golem_agent_common.ReadOnlyConfig {
+	result := wasm_lift_1_t500(unsafe.Add(unsafe.Pointer(src), 0))
 
 	return golem_agent_common.ReadOnlyConfig{CachePolicy: result}
 }
 
 //go:noinline
-func wasm_lift_1_t505(src unsafe.Pointer) golem_agent_common.PathSegment {
+func wasm_lift_1_t508(src unsafe.Pointer) golem_agent_common.PathSegment {
 	var variant golem_agent_common.PathSegment
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -3600,22 +3625,22 @@ func wasm_lift_1_t505(src unsafe.Pointer) golem_agent_common.PathSegment {
 }
 
 //go:noinline
-func wasm_lift_1_t506(src unsafe.Pointer) golem_agent_common.AuthDetails {
+func wasm_lift_1_t509(src unsafe.Pointer) golem_agent_common.AuthDetails {
 
 	return golem_agent_common.AuthDetails{Required: (uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) != 0)}
 }
 
 //go:noinline
-func wasm_lift_1_t500(src unsafe.Pointer) golem_agent_common.AgentIdBinding {
+func wasm_lift_1_t503(src unsafe.Pointer) golem_agent_common.AgentIdBinding {
 	var variant golem_agent_common.AgentIdBinding
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
-		result := wasm_lift_1_t499(unsafe.Add(unsafe.Pointer(src), 4))
+		result := wasm_lift_1_t502(unsafe.Add(unsafe.Pointer(src), 4))
 
 		variant = golem_agent_common.MakeAgentIdBindingPath(result)
 
 	case 1:
-		result0 := wasm_lift_1_t499(unsafe.Add(unsafe.Pointer(src), 4))
+		result0 := wasm_lift_1_t502(unsafe.Add(unsafe.Pointer(src), 4))
 
 		variant = golem_agent_common.MakeAgentIdBindingQuery(result0)
 
@@ -3627,7 +3652,7 @@ func wasm_lift_1_t500(src unsafe.Pointer) golem_agent_common.AgentIdBinding {
 }
 
 //go:noinline
-func wasm_lift_1_t502(src unsafe.Pointer) golem_agent_common.CorsOptions {
+func wasm_lift_1_t505(src unsafe.Pointer) golem_agent_common.CorsOptions {
 	result := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
 	for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))); index++ {
 		base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0)))), index*(2*4))
@@ -3669,7 +3694,7 @@ func wasm_lift_1_t101(src unsafe.Pointer) golem_core_http.FileResponseHeader {
 }
 
 //go:noinline
-func wasm_lift_1_t537(src unsafe.Pointer) golem_agent_common.SnapshottingConfig {
+func wasm_lift_1_t540(src unsafe.Pointer) golem_agent_common.SnapshottingConfig {
 	var variant golem_agent_common.SnapshottingConfig
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -4039,38 +4064,42 @@ func wasm_lift_1_t57(src unsafe.Pointer) golem_core_types.SchemaTypeBody {
 
 	case 29:
 
-		variant = golem_core_types.MakeSchemaTypeBodyDatetimeType()
+		variant = golem_core_types.MakeSchemaTypeBodyJsonType()
 
 	case 30:
 
-		variant = golem_core_types.MakeSchemaTypeBodyDurationType()
+		variant = golem_core_types.MakeSchemaTypeBodyDatetimeType()
 
 	case 31:
+
+		variant = golem_core_types.MakeSchemaTypeBodyDurationType()
+
+	case 32:
 		result34 := wasm_lift_1_t44(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = golem_core_types.MakeSchemaTypeBodyQuantityType(result34)
 
-	case 32:
+	case 33:
 		result35 := wasm_lift_1_t49(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = golem_core_types.MakeSchemaTypeBodyUnionType(result35)
 
-	case 33:
+	case 34:
 		result36 := wasm_lift_1_t50(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = golem_core_types.MakeSchemaTypeBodySecretType(result36)
 
-	case 34:
+	case 35:
 		result37 := wasm_lift_1_t51(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = golem_core_types.MakeSchemaTypeBodyQuotaTokenType(result37)
 
-	case 35:
+	case 36:
 		result38 := wasm_lift_1_t52(unsafe.Add(unsafe.Pointer(src), 8))
 
 		variant = golem_core_types.MakeSchemaTypeBodyPermissionCardType(result38)
 
-	case 36:
+	case 37:
 		var option39 witTypes.Option[int32]
 		switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))) {
 		case 0:
@@ -4085,7 +4114,7 @@ func wasm_lift_1_t57(src unsafe.Pointer) golem_core_types.SchemaTypeBody {
 
 		variant = golem_core_types.MakeSchemaTypeBodyFutureType(option39)
 
-	case 37:
+	case 38:
 		var option40 witTypes.Option[int32]
 		switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 8))) {
 		case 0:
@@ -4166,16 +4195,16 @@ func wasm_lift_1_t24(src unsafe.Pointer) golem_core_types.MetadataEnvelope {
 }
 
 //go:noinline
-func wasm_lift_1_t493(src unsafe.Pointer) golem_agent_common.NamedField {
+func wasm_lift_1_t496(src unsafe.Pointer) golem_agent_common.NamedField {
 	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
-	result := wasm_lift_1_t492(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
+	result := wasm_lift_1_t495(unsafe.Add(unsafe.Pointer(src), (2 * 4)))
 	result1 := wasm_lift_1_t24(unsafe.Add(unsafe.Pointer(src), (8 + 2*4)))
 
 	return golem_agent_common.NamedField{Name: value0, Source: result, Schema: *(*int32)(unsafe.Add(unsafe.Pointer(src), (4 + 2*4))), Metadata: result1}
 }
 
 //go:noinline
-func wasm_lift_1_t503(src unsafe.Pointer) golem_agent_common.HttpMethod {
+func wasm_lift_1_t506(src unsafe.Pointer) golem_agent_common.HttpMethod {
 	var variant golem_agent_common.HttpMethod
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -4237,7 +4266,7 @@ func wasm_lift_1_t108(src unsafe.Pointer) golem_core_http.DurableStreamRouteOpti
 }
 
 //go:noinline
-func wasm_lift_1_t497(src unsafe.Pointer) golem_agent_common.CachePolicy {
+func wasm_lift_1_t500(src unsafe.Pointer) golem_agent_common.CachePolicy {
 	var variant golem_agent_common.CachePolicy
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -4286,7 +4315,7 @@ func wasm_lift_1_t95(src unsafe.Pointer) golem_core_http.PathSegment {
 }
 
 //go:noinline
-func wasm_lift_1_t499(src unsafe.Pointer) golem_agent_common.AgentIdBindingDetails {
+func wasm_lift_1_t502(src unsafe.Pointer) golem_agent_common.AgentIdBindingDetails {
 	value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
 
 	return golem_agent_common.AgentIdBindingDetails{Name: value0}
@@ -4785,6 +4814,14 @@ func wasm_lift_1_t21(src unsafe.Pointer) golem_core_types.Role {
 		variant = golem_core_types.MakeRoleUnstructuredBinary()
 
 	case 3:
+
+		variant = golem_core_types.MakeRoleStandardMultimodal()
+
+	case 4:
+
+		variant = golem_core_types.MakeRoleTaskUpdate()
+
+	case 5:
 		value0 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), (2 * 4))))
 
 		variant = golem_core_types.MakeRoleOther(value0)
@@ -4797,7 +4834,7 @@ func wasm_lift_1_t21(src unsafe.Pointer) golem_core_types.Role {
 }
 
 //go:noinline
-func wasm_lift_1_t492(src unsafe.Pointer) golem_agent_common.FieldSource {
+func wasm_lift_1_t495(src unsafe.Pointer) golem_agent_common.FieldSource {
 	var variant golem_agent_common.FieldSource
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:

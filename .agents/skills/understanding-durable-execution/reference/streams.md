@@ -314,7 +314,7 @@ are still being produced and consumed. Three crash windows follow:
    operations can hold producer/session locks across pending polls, so awaiting cleanup outside
    the event loop can deadlock and prevent the next queued invocation from starting.
 
-Live and replay materialize streaming results inside `invoke_observed`, before clearing the principal, read-only mode and deadline or ending the primary owner-lane registration. Returning a stream handle is not parent completion: its producer can still admit and await tools. After production and positional tail work settle, prepare parent end, release the primary permit, then settle children; holding that permit through child settlement blocks capable children. Materialization failures use the existing invocation cleanup and failure selection. Keep schema-level `uses_streams` detection for input-only methods and absent optional outputs; snapshot calls pass no stream session.
+Live and replay materialize declared streaming results inside `invoke_observed`, before clearing the principal, read-only mode and deadline or ending the primary owner-lane registration. Returning a stream handle is not parent completion: its producer can still admit and await tools. After production and positional tail work settle, prepare parent end, release the primary permit, then settle children; holding that permit through child settlement blocks capable children. Materialization failures use the existing invocation cleanup and failure selection. Session admission uses schema-level stream detection for inputs and outputs, including absent optional outputs. Result recording classifies only the declared output: input-only methods record a scalar terminal at the export's return and drain background readers before settlement. Snapshot calls pass no stream session.
 
 Provider reconstruction drains terminal outputs against their committed records without waiting
 for a consumer attachment; the consumer may already have finished and detached permanently.
@@ -469,6 +469,14 @@ does not distinguish close from drop. Session finalization closes unread inputs 
 before appending its `Finished` record. A stream failing locally does not fail sibling streams or the invocation
 (`tests/rpc.rs::stream_local_output_failure_does_not_fail_sibling_or_invocation`).
 
+The session's `Finished` stores `Result<(), SessionFailure>`, separate from each stream's terminal. `Invocation` carries no text and is valid only when `lookup_invocation_result` returns `Complete(Err(..))`; resume and joined observers read that authoritative failure. `Interrupted(kind)` retains the interrupt kind, including entity cancellation for a cancelled tool body. `Protocol(text)` retains the message because no invocation record holds it. Start-side failure observers check the invocation lookup before choosing `Invocation`, since admission or startup can fail without an invocation failure record. The first session terminal wins across reconstruction.
+
+`on_invocation_failure` commits the session terminal after the invocation's durable failure record and before publishing its completion. The loop and recovery pass session details only for invocations that use streams; the callback alone decides whether to finish, after ephemeral and monthly-limit trap conversions. A durable Suspend or Restart leaves the session open, including when it interrupts completion recovery. An ephemeral Suspend or Restart becomes an invocation failure; a user Interrupt retains its interrupt kind. A final Jump or ShardLost writes no session terminal. Retry teardown passes no session details. Completion events retain their existing errors, including the runtime error for an interrupt.
+
+Drain-end completion and failure touch session state only for invocations that use streams. Failure checks for an absent or already-finished session before looking up the invocation result. The session index keeps exact lifecycle membership across chunks, independently of its bounded recent-status cache; stream-free results neither read session rows nor create control metadata.
+
+The OTLP `session-result` event counts each callee `AgentInvocationReturned` and each caller `RemoteResult` journal summary. A scalar invocation terminal and a later `AgentInvocationFinished(Returned)` emit no such event.
+
 The resident live bus carries `Item` or `Terminal { authored_by, terminal }`. It forwards the
 same typed terminal through projections and output drains. Consumer terminal observations retain
 the author as well as the outcome, so replaying a projection needs no producer lookup and keeps
@@ -568,8 +576,8 @@ rejects queued writes while active local work drains.
 ### External cancellation and deleted URLs
 
 HTTP export controls reuse `ControlDurableStreamAttachment`, with a system-only export request
-carrying the route-authorized method and optional canonical slot. They do not use worker
-interruption or the pending-invocation cancellation API.
+carrying the route-authorized method and optional canonical slot. They do not interrupt the worker.
+Before preparation, session DELETE also withdraws the invocation if it is still pending.
 
 Session DELETE commits `CancelRequested` and cancellation intents for open stream mappings.
 It retains readable history and leaves existing terminal outcomes unchanged. Pending output
@@ -577,6 +585,12 @@ streams immediately read as cancelled; later result materialization commits thei
 in the same batch as registration and the result, without starting new drains. Replay still
 reconstructs historical drains and journaled observations. Cancellation is cooperative: code
 independent of the streams can continue changing state, doing I/O, and returning a result.
+
+Unprepared slot reads return an empty closed, cancelled slot when session cancellation or expiry
+is recorded, or invocation lookup reports `InvocationCancelled`. The session status and invocation
+result are separate reads: cancellation can precede withdrawal or commit between those reads.
+Other invocation errors still fail the read. Empty long-poll reads return 204, including before
+preparation and after reconstruction; ordinary GET returns an empty page and HEAD reports closure.
 
 Slot DELETE resolves the canonical schema slot under the session lock shared with result
 materialization, then atomically commits its cancellation intent and `Tombstoned` record. The

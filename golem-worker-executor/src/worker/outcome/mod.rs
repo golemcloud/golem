@@ -18,10 +18,11 @@ use crate::model::TrapType;
 use crate::services::golem_config::GolemConfig;
 use crate::services::resource_limits::{MonthlyResourceCapacityError, MonthlyResourceExhaustion};
 use crate::workerctx::WorkerCtx;
+use golem_common::model::InterruptKind;
 use golem_common::model::OplogIndex;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::{AgentError, EphemeralCannotSuspendError};
-use golem_service_base::error::worker_executor::{InterruptKind, WorkerExecutorError};
+use golem_service_base::error::worker_executor::WorkerExecutorError;
 
 #[cfg(test)]
 mod tests;
@@ -204,7 +205,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return match self.oplog.read(index).await? {
                 OplogEntry::AgentInvocationFinished {
                     invocation_id,
-                    result,
+                    result: golem_common::model::oplog::FinishedResult::Payload(result),
                     ..
                 } if &invocation_id == key => {
                     let output = self
@@ -1306,29 +1307,35 @@ impl InvocationResult {
 
             let result = match entry {
                 OplogEntry::AgentInvocationFinished {
+                    invocation_id,
                     result,
                     consumed_fuel,
                     component_revision,
                     ..
                 } => {
-                    let invocation_result: AgentInvocationResult = services
-                        .oplog()
-                        .download_payload_classified(result)
-                        .await
-                        .map_err(|error| {
-                            use crate::services::oplog::{OplogReadError, OplogReadSource};
-                            let source = OplogReadSource::Other("invocation result payload");
-                            let detail = error.to_string();
-                            let error = match error {
-                                OplogPayloadDownloadError::Backend(_) => {
-                                    OplogReadError::source_unavailable(source, detail)
-                                }
-                                OplogPayloadDownloadError::Corrupt(_) => {
-                                    OplogReadError::corruption(source, detail)
-                                }
-                            };
-                            UnreadableOplog::new(&owned_agent_id.agent_id, error)
-                        })?;
+                    let invocation_result = crate::services::oplog::resolve_finished_result(
+                        &services.oplog(),
+                        oplog_idx,
+                        invocation_id,
+                        result,
+                    )
+                    .await
+                    .map_err(|error| {
+                        use crate::services::oplog::{OplogReadError, OplogReadSource};
+                        let error = match error.downcast::<UnreadableOplog>() {
+                            Ok(error) => return error,
+                            Err(error) => error,
+                        };
+                        let source = OplogReadSource::Other("invocation result");
+                        let detail = error.to_string();
+                        let error = match error.downcast_ref::<OplogPayloadDownloadError>() {
+                            Some(OplogPayloadDownloadError::Backend(_)) => {
+                                OplogReadError::source_unavailable(source, detail)
+                            }
+                            _ => OplogReadError::corruption(source, detail),
+                        };
+                        UnreadableOplog::new(&owned_agent_id.agent_id, error)
+                    })?;
                     let background_failure = match background_failure_idx {
                         Some(failure_idx) => Some(
                             read_background_failure(

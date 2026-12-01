@@ -17902,6 +17902,17 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: string
+        required:
+        - kind
+        - value
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
             - uuid
           value:
             type: string
@@ -19416,6 +19427,44 @@ components:
       - ephemeral-external-tool
       - oplog-processor
       - standalone-tool
+    PageScanGrant:
+      title: PageScanGrant
+      description: |-
+        What the executor granted a call of an agent listing page: the most scanning calls of one
+        page, the most keys that this call scans apart from its last storage batch, and the time that
+        it may scan. It holds only configured values and the request clamped to them, never a
+        measurement of the scan, so it says nothing about the agents that the scan examined.
+      type: object
+      properties:
+        calls:
+          type: integer
+          format: uint64
+        keys:
+          type: integer
+          format: uint64
+        millis:
+          type: integer
+          format: uint64
+      required:
+      - calls
+      - keys
+      - millis
+    PageScanRequest:
+      title: PageScanRequest
+      description: |-
+        The key share and the time that a call of an agent listing page asks for. The executor scans
+        at most the smaller of these and of its own page share and scan time.
+      type: object
+      properties:
+        keys:
+          type: integer
+          format: uint64
+        millis:
+          type: integer
+          format: uint64
+      required:
+      - keys
+      - millis
     Pair:
       title: Pair
       description: |-
@@ -20217,6 +20266,7 @@ components:
           End: '#/components/schemas/PublicOplogEntry_r#EndParams'
           Cancelled: '#/components/schemas/PublicOplogEntry_r#CancelledParams'
           AgentInvocationStarted: '#/components/schemas/PublicOplogEntry_r#AgentInvocationStartedParams'
+          AgentInvocationReturned: '#/components/schemas/PublicOplogEntry_r#AgentInvocationReturnedParams'
           AgentInvocationFinished: '#/components/schemas/PublicOplogEntry_r#AgentInvocationFinishedParams'
           AgentInvocationFailed: '#/components/schemas/PublicOplogEntry_r#AgentInvocationFailedParams'
           AgentInvocationSettled: '#/components/schemas/PublicOplogEntry_r#AgentInvocationSettledParams'
@@ -20278,6 +20328,7 @@ components:
       - $ref: '#/components/schemas/PublicOplogEntry_r#EndParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#CancelledParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationStartedParams'
+      - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationReturnedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationFinishedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationFailedParams'
       - $ref: '#/components/schemas/PublicOplogEntry_r#AgentInvocationSettledParams'
@@ -20417,6 +20468,18 @@ components:
         required:
         - type
       - $ref: '#/components/schemas/r#AgentInvocationFinishedParams'
+    PublicOplogEntry_r#AgentInvocationReturnedParams:
+      allOf:
+      - type: object
+        properties:
+          type:
+            example: AgentInvocationReturned
+            type: string
+            enum:
+            - AgentInvocationReturned
+        required:
+        - type
+      - $ref: '#/components/schemas/r#AgentInvocationReturnedParams'
     PublicOplogEntry_r#AgentInvocationSettledParams:
       allOf:
       - type: object
@@ -22401,6 +22464,22 @@ components:
           tag:
             type: string
             enum:
+            - standard-multimodal
+        required:
+        - tag
+      - type: object
+        properties:
+          tag:
+            type: string
+            enum:
+            - task-update
+        required:
+        - tag
+      - type: object
+        properties:
+          tag:
+            type: string
+            enum:
             - other
           value:
             type: string
@@ -22977,6 +23056,20 @@ components:
           kind:
             type: string
             enum:
+            - json
+          value:
+            type: object
+            properties:
+              metadata:
+                $ref: '#/components/schemas/MetadataEnvelope'
+        required:
+        - kind
+        - value
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
             - datetime
           value:
             type: object
@@ -23530,6 +23623,17 @@ components:
           value:
             type: string
             format: uuid
+        required:
+        - kind
+        - value
+      - type: object
+        properties:
+          kind:
+            type: string
+            enum:
+            - json
+          value:
+            type: string
         required:
         - kind
         - value
@@ -24356,6 +24460,8 @@ components:
           format: uint64
         precise:
           type: boolean
+        pageScan:
+          $ref: '#/components/schemas/PageScanRequest'
     WorkersMetadataResponse:
       title: WorkersMetadataResponse
       type: object
@@ -24366,6 +24472,8 @@ components:
             $ref: '#/components/schemas/AgentMetadataDto'
         cursor:
           $ref: '#/components/schemas/ScanCursor'
+        pageScan:
+          $ref: '#/components/schemas/PageScanGrant'
       required:
       - workers
     r#ActivatePluginParams:
@@ -24425,6 +24533,28 @@ components:
       - invocationId
       - result
       - consumedFuel
+      - componentRevision
+    r#AgentInvocationReturnedParams:
+      title: r#AgentInvocationReturnedParams
+      type: object
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        invocationId:
+          type: string
+          format: uuid
+        result:
+          $ref: '#/components/schemas/TypedSchemaValue'
+        methodName:
+          type: string
+        componentRevision:
+          type: integer
+          format: uint64
+      required:
+      - timestamp
+      - invocationId
+      - result
       - componentRevision
     r#AgentInvocationSettledParams:
       title: r#AgentInvocationSettledParams
@@ -26670,6 +26800,11 @@ components:
           type: string
         layerDigest:
           type: string
+        toolGuestNames:
+          default: {}
+          type: object
+          additionalProperties:
+            type: string
       required:
       - source
       - packageDigest

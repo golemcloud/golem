@@ -505,11 +505,11 @@
       return data && typeof data === 'object' && Array.isArray(data.runs) && data.runs.every(r=>r && typeof r === 'object' && Number.isSafeInteger(r.run_id) && r.run_id > 0 && Number.isSafeInteger(r.attempt) && r.attempt > 0);
     }
     async function refresh() {
-      if (state.busy) return;
+      if (document.hidden || state.busy) return;
       state.busy = true; updateHealth();
       const controller = new AbortController(), timeout = setTimeout(()=>controller.abort(),15000);
       try {
-        const response = await fetch('/data.json',{cache:'no-store',signal:controller.signal,headers:{Accept:'application/json'}});
+        const response = await fetch('/data.json',{cache:'no-cache',signal:controller.signal,headers:{Accept:'application/json'}});
         if (!response.ok) throw new Error(`Observer request failed (HTTP ${response.status}).`);
         const data = await response.json();
         if (!validData(data)) throw new Error('The observer returned an invalid data document.');

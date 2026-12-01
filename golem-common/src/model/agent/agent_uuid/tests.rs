@@ -239,6 +239,77 @@ fn keyed_ids_depend_on_the_key() {
 }
 
 #[test]
+fn json_keyed_ids_use_canonical_json_values() {
+    let json_key = |json: &str| {
+        AgentKey::new(
+            AgentTypeName("JsonAgent".into()),
+            TypedSchemaValue::new(
+                SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
+                    name: "payload".into(),
+                    body: SchemaType::json(),
+                    metadata: MetadataEnvelope::default(),
+                }])),
+                SchemaValue::Record {
+                    fields: vec![SchemaValue::Json(json.into())],
+                },
+            ),
+        )
+        .unwrap()
+    };
+    for spellings in [
+        vec![r#"{"a":1,"b":2}"#, r#"{ "b": 2.0, "a": 1e0 }"#],
+        vec![
+            r#"{"a":[{"b":null,"c":"x,y)"},true]}"#,
+            r#"{ "\u0061": [{"c":"\u0078,y)","b":null}, true] }"#,
+        ],
+        vec!["0", "-0.0", "0e999999999999999999999999999999"],
+        vec!["1.5", "15e-1", "0.1500e+1"],
+        vec!["100", "1e2", "100.00"],
+        vec!["9007199254740993", "9007199254740993.0"],
+        vec!["18446744073709551615", "18446744073709551615.00"],
+        vec!["-9223372036854775808", "-9223372036854775808.0"],
+        vec!["1e-999999999999999999999", "10e-1000000000000000000000"],
+    ] {
+        let canonical = json_key(spellings[0]);
+        for spelling in spellings {
+            let key = json_key(spelling);
+            assert_eq!(key, canonical, "{spelling}");
+            assert_eq!(
+                AgentId::keyed(ENV, type_id(7), &key),
+                AgentId::keyed(ENV, type_id(7), &canonical),
+                "{spelling}"
+            );
+            // Formatting must not rewrite the raw constructor carrier.
+            assert_eq!(
+                key.parameters().value(),
+                &SchemaValue::Record {
+                    fields: vec![SchemaValue::Json(spelling.into())]
+                }
+            );
+        }
+    }
+
+    let ids: BTreeSet<_> = [
+        "9007199254740992",
+        "9007199254740993",
+        "18446744073709551614",
+        "18446744073709551615",
+        "1.0000000000000001",
+        "1",
+        "0",
+        "1e-999999999999999999999",
+        "[1,2]",
+        "[2,1]",
+        r#""1""#,
+        "null",
+    ]
+    .map(|json| AgentId::keyed(ENV, type_id(7), &json_key(json)))
+    .into_iter()
+    .collect();
+    assert_eq!(ids.len(), 12);
+}
+
+#[test]
 fn ids_are_version_8_and_carry_their_tag() {
     for tag in [0, 1, u32::MAX] {
         for h in [0, H_MASK, 0x2AA_AAAA_AAAA_AAAA_AAAA_AAAA] {
