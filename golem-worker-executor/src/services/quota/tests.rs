@@ -472,8 +472,74 @@ fn periodic_renewal_waits_until_remaining_ttl_is_below_threshold() {
         assert!(mock.renewed().is_empty(), "do not renew at the threshold");
 
         tokio::time::advance(Duration::from_millis(1)).await;
-        svc.renew_all().await;
+        let mut pass = std::pin::pin!(svc.renew_all());
+        assert!(
+            futures::poll!(&mut pass).is_ready(),
+            "a nonempty batch with an immediate reply must not block the pass"
+        );
         assert_eq!(mock.renewed().len(), 1, "renew below the threshold");
+    });
+}
+
+#[test]
+fn bounded_grant_becoming_due_during_selection_renews_on_next_pass() {
+    runtime_with_paused_time().block_on(async {
+        let rid = test_resource_definition_id();
+        let other = test_resource_definition_id();
+        let mock = Arc::new(
+            MockShardManager::new()
+                .with_acquire(Ok(bounded_lease(rid, 1, 10)))
+                .with_renew_fn(move |id, _, _| Ok(bounded_lease(id, 2, 10))),
+        );
+        let svc = GrpcQuotaService::new_inner(
+            mock.clone(),
+            ExecutorEndpoint::without_advertised_ip(9093),
+            Duration::from_millis(100),
+            Duration::from_secs(60),
+        );
+        let env = test_env_id();
+        let [a, b] = futures::future::join_all(
+            ["alpha", "beta"].map(|name| svc.acquire(env, ResourceName(name.into()), 10, 0, None)),
+        )
+        .await
+        .try_into()
+        .ok()
+        .unwrap();
+
+        // Read the selection order without depending on the map's hash seed.
+        let mut ordered = Vec::new();
+        svc.state
+            .retain_async(|key, entry| {
+                ordered.push((key.1.clone(), entry.clone()));
+                true
+            })
+            .await;
+        let (mut first, mut last) = if a.resource_name == ordered[0].0 {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_matches!(svc.try_reserve(&mut first, 1).await, ReserveResult::Ok(_));
+        *mock.acquire_response.lock().unwrap() =
+            Some(Ok(bounded_lease_with_distant_expiry(other, 1, 10, 10)));
+        assert_matches!(svc.try_reserve(&mut last, 1).await, ReserveResult::Ok(_));
+
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let gate = ordered[1].1.inner.lock().await;
+        let mut pass = std::pin::pin!(svc.renew_all());
+        assert!(futures::poll!(&mut pass).is_pending());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        drop(gate);
+        pass.await;
+        assert!(
+            mock.renewed().is_empty(),
+            "do not add a grant that was not due when selected"
+        );
+
+        svc.renew_all().await;
+        let calls = mock.renewed();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].resource_definition_id, rid);
     });
 }
 
@@ -657,6 +723,38 @@ fn expired_unlimited_grant_waits_for_a_live_replacement() {
         assert_matches!(
             futures::poll!(&mut reservation),
             std::task::Poll::Ready(ReserveResult::Ok(Reservation::Bounded { reserved: 4, .. }))
+        );
+    });
+}
+
+#[test]
+fn failed_early_unlimited_renewal_keeps_live_grant() {
+    runtime_with_paused_time().block_on(async {
+        let mock = Arc::new(MockShardManager::new().with_acquire(Ok(unlimited_lease())));
+        let svc = GrpcQuotaService::new_inner(
+            mock.clone(),
+            ExecutorEndpoint::without_advertised_ip(9093),
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+        );
+        let mut interest = svc
+            .acquire(test_env_id(), test_resource_name(), 10, 0, None)
+            .await;
+        assert_matches!(
+            svc.try_reserve(&mut interest, 3).await,
+            ReserveResult::Ok(Reservation::Unlimited)
+        );
+        let acquisitions = || mock.acquire_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(acquisitions(), 1);
+
+        tokio::time::advance(Duration::from_secs(299)).await;
+        *mock.acquire_response.lock().unwrap() =
+            Some(Err(QuotaError::ConversionError("temporary refusal".into())));
+        svc.renew_all().await;
+        assert_eq!(acquisitions(), 2, "renew once without reacquiring");
+        assert_matches!(
+            svc.try_reserve(&mut interest, 3).await,
+            ReserveResult::Ok(Reservation::Unlimited)
         );
     });
 }
@@ -1130,6 +1228,81 @@ async fn waiters_served_in_priority_order() {
     // A is still waiting (only 10 units left after B took 20 of 30).
     // It stays in the queue — sender not yet dropped.
     assert!(rx_a.try_recv().is_err());
+}
+
+#[test]
+fn failed_waiter_delivery_returns_capacity_to_the_grant() {
+    struct CancelWaiter(StdMutex<Option<oneshot::Receiver<WaiterOutcome>>>);
+
+    impl std::task::Wake for CancelWaiter {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.lock().unwrap().take();
+        }
+    }
+
+    runtime_with_paused_time().block_on(async {
+        let rid = test_resource_definition_id();
+        let mock = Arc::new(
+            MockShardManager::new()
+                .with_acquire(Ok(bounded_lease_with_total(rid, 1, 0, 13)))
+                .with_renew_fn(move |_, epoch, _| Ok(bounded_lease(rid, epoch + 1, 13))),
+        );
+        let svc = GrpcQuotaService::new_inner(
+            mock.clone(),
+            ExecutorEndpoint::without_advertised_ip(9093),
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        );
+        let interest = svc
+            .acquire(test_env_id(), test_resource_name(), 13, 0, None)
+            .await;
+        svc.renew_all().await;
+
+        let (first_tx, mut first_rx) = oneshot::channel();
+        let (later_tx, later_rx) = oneshot::channel();
+        let cancel = Arc::new(CancelWaiter(StdMutex::new(Some(later_rx))));
+        {
+            // The first send wakes this receiver inline, after both open senders were selected.
+            let waker = std::task::Waker::from(cancel.clone());
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(
+                std::future::Future::poll(std::pin::Pin::new(&mut first_rx), &mut cx).is_pending()
+            );
+
+            let key = (interest.environment_id, interest.resource_name.clone());
+            let entry = svc.get_slot(&key).await.unwrap();
+            let mut slot = entry.inner.lock().await;
+            slot.waiters.push(Waiter::with_credit(5, 0, later_tx));
+            slot.waiters.push(Waiter::with_credit(1, 10, first_tx));
+        }
+
+        svc.renew_all().await;
+        assert_matches!(
+            first_rx.try_recv(),
+            Ok(WaiterOutcome::Granted(Reservation::Bounded {
+                epoch: LeaseEpoch(2),
+                reserved: 1,
+                ..
+            }))
+        );
+        assert!(
+            cancel.0.lock().unwrap().is_none(),
+            "the later waiter was cancelled"
+        );
+
+        svc.renew_all().await;
+        let calls = mock.renewed();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[1].resource_definition_id, calls[1].epoch), (rid, 2));
+        assert_eq!(
+            calls[1].unused, 12,
+            "failed delivery must leave capacity unused"
+        );
+    });
 }
 
 #[test]
