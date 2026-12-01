@@ -1253,7 +1253,7 @@ dependencies = ["merge-openapi", "diff-openapi", "check-docs-openapi"]
 
 [tasks.unit-tests-and-checks]
 description = "Runs unit tests and source drift checks in one cargo-make invocation"
-dependencies = ["check-openapi", "check-docs-skills", "check-docs-metrics", "check-reflection-conformance", "check-ai-contract", "check-builtin-artifacts", "check-wit", "test-javascript-tool-process-backend", "unit-tests"]
+dependencies = ["check-openapi", "check-docs-skills", "check-docs-metrics", "check-docs-node-compatibility", "check-reflection-conformance", "check-ai-contract", "check-builtin-artifacts", "check-wit", "test-javascript-tool-process-backend", "unit-tests"]
 
 [tasks.diff-openapi]
 description = "Checks if the generated openapi spec is the same as the one in the openapi directory"
@@ -1419,6 +1419,34 @@ script_runner = "@duckscript"
 script = '''
 set_env UPDATE_GOLDENFILES 1
 exec --fail-on-error cargo test -p golem-common --lib -- metrics::catalog::tests::docs_page_matches_the_catalog
+'''
+
+[tasks.generate-docs-node-compatibility]
+description = "Generates the versioned Node.js compatibility page from fixed evidence"
+command = "node"
+args = ["scripts/node-compatibility.mjs", "generate"]
+
+[tasks.check-docs-node-compatibility]
+description = "Checks Node.js compatibility evidence, page drift and consumer contracts without mutation"
+script_runner = "@duckscript"
+script = '''
+exec --fail-on-error node scripts/node-compatibility.mjs check
+exec --fail-on-error node --test scripts/node-compatibility.test.mjs
+'''
+
+[tasks.check-node-compatibility-release]
+description = "Rejects missing or mismatched campaign and release identities"
+script_runner = "@duckscript"
+script = '''
+campaign = get_env NODE_COMPATIBILITY_CAMPAIGN
+release = get_env NODE_COMPATIBILITY_RELEASE
+if is_empty ${campaign}
+    trigger_error "NODE_COMPATIBILITY_CAMPAIGN is required"
+end
+if is_empty ${release}
+    trigger_error "NODE_COMPATIBILITY_RELEASE is required"
+end
+exec --fail-on-error node scripts/node-compatibility.mjs admit ${campaign} ${release}
 '''
 
 [tasks.check-docs-metrics]

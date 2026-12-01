@@ -1,0 +1,15 @@
+# Node.js compatibility
+
+## Qualification pending
+
+The qualified shipped/restored artifact pair and first comparative campaign are not yet available. No compatibility totals are published.
+
+No paired measured campaign is admitted. Build success, successful imports and historical classifications are not behavioral results.
+
+## Limits and evidence
+
+Workers are Partial. SharedArrayBuffer posting raises DataCloneError. Private heap state is lost at a snapshot cut; the application recreates the Worker during a later invocation. Applicable S8 busy fallback limits remain: no automatic snapshots, full-oplog recovery, admission pauses, manual-update drain timeouts and no idleTtl expiry until idle observation is qualified.
+
+Ordinary Pino record delivery and pre-return flush are separate from unsupported pino.transport()/thread-stream Worker transports. Imports alone establish neither behavior nor recovery.
+
+Installed packages, bundled packages, preinitialized components and restored components are separate profiles. Temporary CI retention is not permanent evidence publication. No performance result or numerical release target is inferred here.

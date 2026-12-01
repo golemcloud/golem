@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build:check": "bun run lint:check && bun run format:check && bun run typecheck && bun run check-links && bun run test:tooling",
+    "build:check": "bun run lint:check && bun run format:check && bun run typecheck && bun run check-links && bun run check:compatibility && bun run test:tooling",
     "build": "next build",
     "postbuild": "pagefind --site .next/server/app --output-path public/_pagefind",
     "start": "next start",
@@ -14,6 +14,7 @@
     "format:check": "prettier --log-level warn --check ./src",
     "typecheck": "tsc",
     "check-links": "bun ./check-links/check-links.ts",
+    "check:compatibility": "bun ../scripts/node-compatibility.mjs check && bun test ../scripts/node-compatibility.test.mjs",
     "test:tooling": "bun test ./check-links ./snippets",
     "fix": "bun run lint && bun run format",
     "generate-local": "bun run openapi/gen-openapi.ts && bun run fix",
