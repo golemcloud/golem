@@ -43,11 +43,12 @@ pub struct AgentSecretsApi {
 fn parse_destinations(destinations: &[String]) -> ApiResult<Vec<SecretDestination>> {
     destinations
         .iter()
-        .map(|destination| {
-            destination.parse().map_err(|_| {
+        .enumerate()
+        .map(|(index, destination)| {
+            destination.parse::<SecretDestination>().map_err(|error| {
                 ApiError::bad_request(
                     error_code::AGENT_SECRET_INVALID_DESTINATION,
-                    format!("Invalid secret destination: {destination}"),
+                    format!("Secret destination at position {}: {error}", index + 1),
                 )
             })
         })
@@ -331,6 +332,28 @@ mod tests {
     use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, SecretValuePayload};
     use jiff::Timestamp;
     use test_r::test;
+
+    #[test]
+    fn agent_secret_destination_errors_do_not_log_credentials() {
+        for destination in [
+            "https://api.example.com/private-path?token=private-query",
+            "https://private-user:private-password@api.example.com",
+        ] {
+            let error = parse_destinations(&[destination.to_string()]).unwrap_err();
+            let logged = format!("{error:?}");
+            assert!(!logged.contains(destination));
+            for credential in [
+                "private-path",
+                "private-query",
+                "private-user",
+                "private-password",
+            ] {
+                assert!(!logged.contains(credential));
+            }
+            assert!(logged.contains("position 1"));
+            assert!(logged.contains("expected * or an http, https, ws or wss origin"));
+        }
+    }
 
     #[test]
     fn agent_secret_api_rejects_forged_host_managed_values() {

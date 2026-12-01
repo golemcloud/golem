@@ -46,12 +46,24 @@ fn external(value: SchemaValue) -> ExternalSchemaValue {
     ExternalSchemaValue::try_from(value).unwrap()
 }
 
-const SECRET_MARKERS: [&str; 2] = ["private-api-secret-original", "private-api-secret-updated"];
+const SECRET_MARKERS: [&str; 6] = [
+    "private-api-secret-original",
+    "private-api-secret-updated",
+    "private-destination-path",
+    "private-destination-query",
+    "private-destination-user",
+    "private-destination-password",
+];
+const REJECTED_DESTINATIONS: [&str; 3] = [
+    "ftp://x.com",
+    "https://api.example.com/private-destination-path?token=private-destination-query",
+    "https://private-destination-user:private-destination-password@api.example.com",
+];
 
 async fn checked_secret_response(response: Response, status: StatusCode) -> anyhow::Result<Value> {
     assert_eq!(response.status(), status);
     let body = response.text().await?;
-    for marker in SECRET_MARKERS {
+    for marker in SECRET_MARKERS.into_iter().chain(REJECTED_DESTINATIONS) {
         assert!(!body.contains(marker), "Response leaked a secret marker");
     }
     let value: Value = serde_json::from_str(&body)?;
@@ -885,7 +897,19 @@ async fn secret_destinations_roundtrip_and_updates_are_atomic(
 
     for (update, status, destination_error) in [
         (
-            json!({"currentRevision": current.revision, "destinations": ["ftp://x.com"],
+            json!({"currentRevision": current.revision, "destinations": ["https://valid.example.com", REJECTED_DESTINATIONS[0]],
+            "secretValue": {"op": "set", "value": external(replacement.clone())}}),
+            StatusCode::BAD_REQUEST,
+            true,
+        ),
+        (
+            json!({"currentRevision": current.revision, "destinations": ["https://valid.example.com", REJECTED_DESTINATIONS[1]],
+            "secretValue": {"op": "set", "value": external(replacement.clone())}}),
+            StatusCode::BAD_REQUEST,
+            true,
+        ),
+        (
+            json!({"currentRevision": current.revision, "destinations": ["https://valid.example.com", REJECTED_DESTINATIONS[2]],
             "secretValue": {"op": "set", "value": external(replacement.clone())}}),
             StatusCode::BAD_REQUEST,
             true,
@@ -916,7 +940,12 @@ async fn secret_destinations_roundtrip_and_updates_are_atomic(
         .await?;
         if destination_error {
             assert_eq!(error["code"], error_code::AGENT_SECRET_INVALID_DESTINATION);
-            assert!(error["errors"].to_string().contains("ftp://x.com"));
+            assert!(error["errors"].to_string().contains("position 2"));
+            assert!(
+                error["errors"]
+                    .to_string()
+                    .contains("expected * or an http, https, ws or wss origin")
+            );
         }
         let body = checked_secret_response(
             context
@@ -939,7 +968,19 @@ async fn secret_destinations_roundtrip_and_updates_are_atomic(
         (
             "invalid-destination",
             external(original.clone()),
-            json!(["ftp://x.com"]),
+            json!(["https://valid.example.com", REJECTED_DESTINATIONS[0]]),
+            true,
+        ),
+        (
+            "invalid-query-destination",
+            external(original.clone()),
+            json!(["https://valid.example.com", REJECTED_DESTINATIONS[1]]),
+            true,
+        ),
+        (
+            "invalid-userinfo-destination",
+            external(original.clone()),
+            json!(["https://valid.example.com", REJECTED_DESTINATIONS[2]]),
             true,
         ),
         (
@@ -970,7 +1011,12 @@ async fn secret_destinations_roundtrip_and_updates_are_atomic(
         .await?;
         if destination_error {
             assert_eq!(error["code"], error_code::AGENT_SECRET_INVALID_DESTINATION);
-            assert!(error["errors"].to_string().contains("ftp://x.com"));
+            assert!(error["errors"].to_string().contains("position 2"));
+            assert!(
+                error["errors"]
+                    .to_string()
+                    .contains("expected * or an http, https, ws or wss origin")
+            );
         }
     }
     let body = checked_secret_response(
