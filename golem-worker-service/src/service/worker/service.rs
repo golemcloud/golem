@@ -13049,7 +13049,7 @@ mod tests {
                 .worker_service
                 .get_oplog(
                     owned,
-                    OplogIndex::from_u64(5),
+                    Some(OplogIndex::from_u64(5)),
                     None,
                     3,
                     expected,
