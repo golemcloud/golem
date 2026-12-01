@@ -68,8 +68,7 @@ use golem_service_base::model::GetFileSystemNodeResult;
 use golem_service_base::model::component::Component;
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
-use wasmtime::component::Instance;
-use wasmtime::{ResourceLimiterAsync, Store};
+use wasmtime::ResourceLimiterAsync;
 use wasmtime_wasi::WasiView;
 use wasmtime_wasi_http::WasiHttpView;
 
@@ -627,8 +626,7 @@ pub trait ExternalOperations<Ctx: WorkerCtx> {
     /// - Ok(Some(RetryDecision::None)) - the preparation has been interrupted and should not be retried, but it is not an error (example: suspend after resuming a previously interrupted invocation)
     fn prepare_instance(
         agent_id: &AgentId,
-        instance: &Instance,
-        store: &mut Store<Ctx>,
+        runtime: &mut crate::worker::instance::PrimaryRuntime<Ctx>,
     ) -> impl Future<Output = Result<Option<RetryDecision>, WorkerExecutorError>> + Send;
 
     /// Callback called when the executor's shard assignment has been changed

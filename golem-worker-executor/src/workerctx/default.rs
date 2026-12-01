@@ -89,7 +89,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::sync::{Arc, Weak};
 use tracing::debug;
-use wasmtime::component::{Instance, Resource, ResourceAny};
+use wasmtime::component::{Resource, ResourceAny};
 use wasmtime::{MemoryKind, ResourceLimiterAsync};
 use wasmtime_wasi::WasiView;
 
@@ -832,10 +832,9 @@ impl ExternalOperations<Context> for Context {
 
     async fn prepare_instance(
         agent_id: &AgentId,
-        instance: &Instance,
-        store: &mut wasmtime::Store<Self>,
+        runtime: &mut crate::worker::instance::PrimaryRuntime<Self>,
     ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
-        DurableWorkerCtx::<Context>::prepare_instance(agent_id, instance, store).await
+        DurableWorkerCtx::<Context>::prepare_instance(agent_id, runtime).await
     }
 
     async fn on_shard_assignment_changed<T: HasAll<Context> + Send + Sync + 'static>(

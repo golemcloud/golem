@@ -652,7 +652,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
 
     pub(crate) async fn recorded_span_started_access<T, D, Ctx>(
         &self,
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
     ) -> Result<Option<golem_common::model::oplog::SpanStarted>, WorkerExecutorError>
     where

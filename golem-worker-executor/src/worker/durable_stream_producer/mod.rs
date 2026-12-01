@@ -34,6 +34,8 @@ pub(super) struct DurableStreamProducerSlot {
 #[derive(Default)]
 struct SlotState {
     responses: usize,
+    projections: usize,
+    projection_admission_closed: bool,
     producer: Option<Arc<DurableStreamStore>>,
     loading: Option<watch::Receiver<Option<LoadResult>>>,
     failure: Option<StreamStoreError>,
@@ -55,9 +57,76 @@ impl Drop for EphemeralResponseLease {
     }
 }
 
+/// Keeps an admitted attachment's journal authority until its projection and detach finish.
+pub(crate) struct SessionProjectionLease {
+    slot: Arc<DurableStreamProducerSlot>,
+}
+
+impl Drop for SessionProjectionLease {
+    fn drop(&mut self) {
+        self.slot.state.lock().unwrap().projections -= 1;
+        self.slot.state_changed.notify_waiters();
+    }
+}
+
 impl DurableStreamProducerSlot {
     pub(super) fn changed(&self) -> &tokio::sync::Notify {
         &self.state_changed
+    }
+
+    pub(super) fn retain_projection(
+        self: &Arc<Self>,
+    ) -> Result<Arc<SessionProjectionLease>, StreamStoreError> {
+        let mut state = self.state.lock().unwrap();
+        if state.retired || state.projection_admission_closed {
+            return Err(StreamStoreError::RecoveryRequired);
+        }
+        state.projections += 1;
+        Ok(Arc::new(SessionProjectionLease { slot: self.clone() }))
+    }
+
+    pub(super) fn close_projection_admission(&self) {
+        self.state.lock().unwrap().projection_admission_closed = true;
+        self.state_changed.notify_waiters();
+    }
+
+    pub(super) async fn wait_for_projections(
+        &self,
+        cancelled: &tokio_util::sync::CancellationToken,
+    ) {
+        loop {
+            let changed = self.state_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let producer = {
+                let state = self.state.lock().unwrap();
+                assert!(state.projection_admission_closed);
+                if state.retired || state.projections == 0 {
+                    return;
+                }
+                state.producer.clone()
+            };
+            let wait = async {
+                match producer {
+                    Some(producer) => producer
+                        .remote_until_retired(async {
+                            changed.await;
+                            Ok(())
+                        })
+                        .await
+                        .is_ok(),
+                    None => {
+                        changed.await;
+                        true
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => return,
+                healthy = wait => if !healthy { return; },
+            }
+        }
     }
 
     pub(super) fn retain_response(
@@ -102,7 +171,7 @@ impl DurableStreamProducerSlot {
                 if state.retired {
                     return None;
                 }
-                if state.responses == 0 {
+                if state.responses == 0 && state.projections == 0 {
                     // Publish the full archive join before another request can see the fence.
                     let (reply, archival) = watch::channel(None);
                     state.archival = Some(archival);
@@ -199,7 +268,7 @@ impl DurableStreamProducerSlot {
 
     pub(super) fn try_retire_quiescent(&self) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.responses != 0 {
+        if state.responses != 0 || state.projections != 0 {
             return false;
         }
         if state.retired {
@@ -300,6 +369,8 @@ impl DurableStreamProducerSlot {
                     }
                     state.loading = None;
                     reply.send_replace(Some(result));
+                    drop(state);
+                    slot.state_changed.notify_waiters();
                 });
                 loading
             }
@@ -330,7 +401,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn durable_stream_consumer_journal(&self) -> Arc<dyn DurableStreamConsumerJournal> {
         Arc::new(WorkerDurableStreamConsumerJournal {
             state_actor: self.state_actor.clone(),
-            status: self.last_known_status.clone(),
             worker_service: self.worker_service(),
             owner: self.owned_agent_id.clone(),
             mode: self.agent_mode(),
@@ -492,17 +562,16 @@ impl<Ctx: WorkerCtx> DurableStreamConsumerJournal for WorkerDurableStreamConsume
         &self,
         session: &StreamSessionKey,
     ) -> Result<Option<OplogIndex>, SessionError> {
-        let status = self.status.load_full();
-        self.worker_service
-            .lookup_durable_stream_session(
+        Ok(self
+            .worker_service
+            .lookup_durable_stream_control_metadata(
                 &self.owner,
                 self.mode,
                 self.fingerprint,
-                &status,
-                &session.idempotency_key,
+                session,
             )
-            .await
-            .map(|session| session.and_then(|session| session.finished))
+            .await?
+            .finished_position())
     }
 }
 

@@ -371,8 +371,8 @@ mod tests {
             &ResourceIdentity {
                 instance_id: (0x0011223344556677, 0x8899aabbccddeeff),
                 environment_id: (0xffeeddccbbaa9988, 0x7766554433221100),
-                agent_mode: "ephemeral",
-                owner_kind: "ephemeral-external-tool",
+                agent_mode: "durable",
+                owner_kind: "standalone-tool",
             },
         );
 
@@ -384,10 +384,10 @@ mod tests {
             attribute(&attributes, "golem.environment.id"),
             "ffeeddcc-bbaa-9988-7766-554433221100"
         );
-        assert_eq!(attribute(&attributes, "golem.agent.mode"), "ephemeral");
+        assert_eq!(attribute(&attributes, "golem.agent.mode"), "durable");
         assert_eq!(
             attribute(&attributes, "golem.agent.owner.kind"),
-            "ephemeral-external-tool"
+            "standalone-tool"
         );
     }
 }

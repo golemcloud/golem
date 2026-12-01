@@ -92,8 +92,6 @@ fn idempotency_key(value: &str) -> IdempotencyKey {
 
 const CALLER_FINGERPRINT: AgentFingerprint =
     AgentFingerprint(uuid!("00000000-0000-0000-0000-000000000005"));
-const COMPONENT: ComponentId = ComponentId(uuid!("11111111-2222-4333-8444-555555555555"));
-
 const PHANTOM_NAME: &str = r#"Counter("x")[0b6f2c4e-1a2b-4c3d-8e9f-0a1b2c3d4e5f]"#;
 
 fn all_derivations() -> Vec<(&'static str, AgentId)> {
@@ -123,10 +121,6 @@ fn all_derivations() -> Vec<(&'static str, AgentId)> {
         (
             "allocated",
             AgentId::allocated(ENV, 7, root, CALLER_FINGERPRINT, &idempotency_key("call-1")),
-        ),
-        (
-            "external_tool_owner",
-            AgentId::external_tool_owner(ENV, COMPONENT, &idempotency_key("owner-key-1")),
         ),
     ]
 }
@@ -166,10 +160,6 @@ fn golden_vectors() {
             (
                 "allocated",
                 "00000007-5161-8feb-b559-215f1122f82b".to_string()
-            ),
-            (
-                "external_tool_owner",
-                "00000000-564d-8e3b-a1f0-d53af5172140".to_string()
             ),
         ]
     );
@@ -281,10 +271,6 @@ fn the_reserved_tag_has_no_type_id() {
     assert_eq!(AgentId::from_parts(RESERVED_TYPE_TAG, 5).type_id(), None);
     assert_eq!(AgentId::random_reserved().type_tag(), RESERVED_TYPE_TAG);
     assert_eq!(AgentId::from_parts(7, 5).type_id(), Some(type_id(7)));
-    assert_eq!(
-        AgentId::external_tool_owner(ENV, COMPONENT, &idempotency_key("k")).type_id(),
-        None
-    );
 }
 
 #[test]
@@ -310,20 +296,6 @@ fn allocated_ids_depend_on_every_input() {
             other.as_uuid().as_bytes()[4..],
             id.as_uuid().as_bytes()[4..]
         );
-    }
-}
-
-#[test]
-fn external_tool_owners_depend_on_every_input() {
-    let key = idempotency_key("key-1");
-    let id = AgentId::external_tool_owner(ENV, COMPONENT, &key);
-    let others = [
-        AgentId::external_tool_owner(OTHER_ENV, COMPONENT, &key),
-        AgentId::external_tool_owner(ENV, ComponentId(Uuid::from_u128(1)), &key),
-        AgentId::external_tool_owner(ENV, COMPONENT, &idempotency_key("key-2")),
-    ];
-    for other in others {
-        assert_ne!(other, id);
     }
 }
 

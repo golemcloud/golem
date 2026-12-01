@@ -1075,9 +1075,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .then(|| {
                 never_started_ephemeral_admission(
                     &current_status.load(),
-                    (initial_worker_metadata.owner_kind != OwnerKind::EphemeralExternalTool)
-                        .then(|| InvocationId::constructor(initial_worker_metadata.fingerprint))
-                        .as_ref(),
+                    Some(&InvocationId::constructor(
+                        initial_worker_metadata.fingerprint,
+                    )),
                 )
             })
             .flatten();
@@ -1451,13 +1451,6 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             )
             .map_err(WorkerExecutorError::invalid_request)?,
         };
-        if initial_worker_metadata.owner_kind == OwnerKind::EphemeralExternalTool
-            && initial_worker_metadata.agent_mode == AgentMode::Durable
-        {
-            return Err(WorkerExecutorError::invalid_request(
-                "An external tool owner cannot use durable mode",
-            ));
-        }
         if initial_worker_metadata.owner_kind == OwnerKind::StandaloneTool {
             let invocation = initial_worker_metadata
                 .standalone_tool
@@ -1658,19 +1651,27 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 let created_at = Timestamp::now_utc();
                 let instance_id = Uuid::now_v7();
 
+                let active_plugins = if let Some(tool) = &new_owner.standalone_tool {
+                    tool.activation
+                        .processor_plugins()
+                        .map(|plugin| plugin.environment_plugin_grant_id)
+                        .collect()
+                } else {
+                    component
+                        .metadata
+                        .owner_plugins(owner_kind, agent_id.as_ref().map(|agent| &agent.agent_type))
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|plugin| plugin.environment_plugin_grant_id)
+                        .collect()
+                };
                 // Note: Keep this in sync with the logic in crate::services::worker::WorkerService::get
                 let initial_status = AgentStatusRecord {
                     component_revision: component.revision,
                     component_revision_for_replay: component.revision,
                     component_size: component.component_size,
                     total_linear_memory_size: component.metadata.initial_linear_memory_bytes(),
-                    active_plugins: component
-                        .metadata
-                        .owner_plugins(owner_kind, agent_id.as_ref().map(|agent| &agent.agent_type))
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|i| i.environment_plugin_grant_id)
-                        .collect(),
+                    active_plugins,
                     invocation_results: this.config().invocation_results.membership(),
                     export_fork_admissions: golem_common::model::ExportForkAdmissions {
                         owner_fingerprint: Some(AgentFingerprint(instance_id)),

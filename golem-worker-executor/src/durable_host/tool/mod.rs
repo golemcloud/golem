@@ -21,6 +21,7 @@
 //! implemented separately on top of sidecar instances.
 
 mod accepted;
+mod access;
 mod call;
 mod command;
 mod discovery;
@@ -52,6 +53,7 @@ use response::output_limit_error;
 
 use accepted::execute_accepted_tool_call;
 use accepted::rollback_live_attachment_admission_rejection;
+use access::ToolAccess;
 use call::dispatch_tool_attempt;
 use call::dispatch_tool_call;
 pub(crate) use call::invoke_external_tool;
@@ -67,7 +69,6 @@ use discovery::classify_tool_discovery_error;
 use endpoints::admit_tool_response_secret_holds;
 use endpoints::cleanup_failed_tool_dispatch;
 use endpoints::close_stdin;
-use endpoints::create_native_underlying_stdin;
 use endpoints::create_output_attachment;
 use endpoints::create_underlying_stdin;
 use endpoints::materialize_output_writer;
@@ -84,6 +85,7 @@ pub(crate) use execution::settle_tool_children_owned;
 use execution::spawn_tool_execution;
 use native::guest_body_accepts_admission_rejection;
 use native::guest_trap_output_failure;
+pub(crate) use native::invoke_external_tool_host;
 use native::invoke_native_tool;
 use native::resource_exhausted_after_body;
 use native::resource_exhausted_terminal;
@@ -125,8 +127,7 @@ use crate::durable_host::concurrent::{
 };
 use crate::durable_host::durability::{ClassifiedHostError, HostFailureKind};
 use crate::durable_host::durable_session::{
-    DurableByteInputProducer, DurableInputEndpoint, DurableInputProducer, DurableToolStdinProducer,
-    StreamSession,
+    DurableInputEndpoint, DurableInputProducer, DurableToolStdinProducer, StreamSession,
 };
 use crate::durable_host::durable_stream::SessionError;
 use crate::durable_host::entity::{
@@ -332,13 +333,6 @@ struct ToolStdinStreamConsumer {
     attachment_closed: Pin<Box<dyn Future<Output = ByteStreamCloseCause> + Send>>,
 }
 
-struct UnderlyingToolStdinStreamConsumer {
-    items: Option<mpsc::UnboundedSender<ToolStdinStreamItem>>,
-    pending_acknowledgement: Option<oneshot::Receiver<()>>,
-    attachment_closed: Pin<Box<dyn Future<Output = ByteStreamCloseCause> + Send>>,
-    max_chunk_bytes: usize,
-}
-
 struct ToolStdinStreamPumpTask<Ctx> {
     producer: AttachmentProducer,
     items: mpsc::UnboundedReceiver<ToolStdinStreamItem>,
@@ -451,11 +445,9 @@ struct ToolCaller<Ctx: WorkerCtx> {
 }
 
 impl<Ctx: WorkerCtx> ToolCaller<Ctx> {
-    fn capture<U: Send + 'static>(
-        accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
-    ) -> wasmtime::Result<Self> {
-        let settlement = EntitySettlementContext::capture(accessor, accessor.getter())?;
-        Ok(accessor.with(|mut access| {
+    fn capture(accessor: &impl ToolAccess<Ctx>) -> wasmtime::Result<Self> {
+        let settlement = accessor.capture_settlement()?;
+        Ok(accessor.with_tool(|mut access| {
             let ctx = access.get();
             Self {
                 settlement,

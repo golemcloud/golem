@@ -49,7 +49,9 @@ use golem_common::model::card::{
 };
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::component::{CanonicalFilePath, ComponentId};
-use golem_common::model::durable_stream::{StreamExportForkAdmittedRecord, StreamSessionRecord};
+use golem_common::model::durable_stream::{
+    AttemptId, StreamExportForkAdmittedRecord, StreamSessionKey, StreamSessionRecord,
+};
 use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
@@ -207,7 +209,7 @@ use tonic_tracing_opentelemetry::middleware::client::OtelGrpcService;
 use tower::ServiceBuilder;
 use tracing::{Level, debug, info};
 use uuid::{Uuid, uuid};
-use wasmtime::component::{Instance, Resource, ResourceAny};
+use wasmtime::component::{Resource, ResourceAny};
 use wasmtime::{MemoryKind, ResourceLimiterAsync, Store};
 use wasmtime_wasi::WasiView;
 
@@ -642,33 +644,6 @@ impl TestWorkerExecutor {
     /// The port the executor's gRPC API listens on.
     pub fn grpc_port(&self) -> u16 {
         self._run_details.grpc_port
-    }
-
-    /// Exercises creation and lookup of the virtual owner used by native external-tool ingress.
-    /// The returned worker is only valid while this executor's service graph is alive.
-    pub async fn get_or_add_ephemeral_external_tool(
-        &self,
-        component_id: ComponentId,
-        environment_id: EnvironmentId,
-        idempotency_key: &IdempotencyKey,
-        invocation_context: &InvocationContextStack,
-        caller: Caller,
-    ) -> Result<Arc<Worker<TestWorkerCtx>>, WorkerExecutorError> {
-        let services = self
-            .services
-            .as_ref()
-            .expect("test service graph is captured");
-        services
-            .active_agents()
-            .get_or_add_ephemeral_external_tool(
-                services,
-                component_id,
-                environment_id,
-                idempotency_key,
-                invocation_context,
-                caller,
-            )
-            .await
     }
 
     /// Exercises executor-internal external-tool admission without introducing a public transport.
@@ -1737,6 +1712,33 @@ impl TestWorkerExecutor {
             .unwrap()
             .insert(
                 (*agent_id, oplog_index),
+                OplogReadGate {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+        (entered_rx, release_tx)
+    }
+
+    /// Holds one prepared attachment-authority response after reading the real oplog status.
+    /// No production lock is held, and dropping the release sender returns the captured response.
+    pub fn gate_prepared_session_authority(
+        &self,
+        session_key: StreamSessionKey,
+        attempt_id: AttemptId,
+        epoch: u64,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .prepared_session_authority_gates
+            .lock()
+            .unwrap()
+            .insert(
+                (session_key, attempt_id, epoch),
                 OplogReadGate {
                     entered_tx,
                     release_rx,
@@ -3055,6 +3057,7 @@ pub struct TestExecutorOverrides {
     pub resource_limits: Option<Arc<dyn ResourceLimits>>,
     pub native_tool_metadata: Option<golem_common::schema::tool::Tool>,
     pub native_replay_upgrade_probe: Option<Arc<NativeReplayUpgradeProbe>>,
+    pub native_scratch_probe: Option<Arc<NativeScratchProbe>>,
     /// Named retry policies that the executor's `EnvironmentStateService`
     /// should expose to running agents (mirrors `retryPolicyDefaults` in
     /// `golem.yaml`).  When `None`, an empty policy list is used.
@@ -3668,9 +3671,24 @@ type NativeTestContext = golem_worker_executor::native_tool::NativeToolContext<T
 #[golem_native_tool::tool_definition(version = "1.0.0")]
 trait NativeDurableHelper {
     async fn touch(&self, context: &mut NativeTestContext) -> golem_native_tool::HostResult<()>;
+    async fn head(
+        &self,
+        context: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<u16>;
+    async fn scratch(
+        &self,
+        context: &mut NativeTestContext,
+        value: String,
+    ) -> golem_native_tool::HostResult<String>;
 }
 
-struct NativeDurableHelperImpl(Arc<AtomicUsize>);
+pub struct NativeScratchProbe {
+    pub barrier: tokio::sync::Barrier,
+    pub reads: std::sync::Mutex<Vec<(bool, String, String)>>,
+}
+
+struct NativeDurableHelperImpl(Arc<AtomicUsize>, Option<Arc<NativeScratchProbe>>);
 
 #[golem_native_tool::tool_implementation]
 impl NativeDurableHelper for NativeDurableHelperImpl {
@@ -3680,6 +3698,35 @@ impl NativeDurableHelper for NativeDurableHelperImpl {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    async fn head(
+        &self,
+        ctx: &mut NativeTestContext,
+        uri: String,
+    ) -> golem_native_tool::HostResult<u16> {
+        ctx.test_bodyless_http_head(uri.parse()?)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn scratch(
+        &self,
+        ctx: &mut NativeTestContext,
+        value: String,
+    ) -> golem_native_tool::HostResult<String> {
+        ctx.get_environment().await?;
+        let live = ctx.is_live();
+        let probe = self.1.as_ref().expect("native scratch probe configured");
+        ctx.test_write_scratch(value.as_bytes().to_vec()).await?;
+        probe.barrier.wait().await;
+        let observed = String::from_utf8(ctx.test_read_scratch().await?)?;
+        probe
+            .reads
+            .lock()
+            .unwrap()
+            .push((live, value, observed.clone()));
+        Ok(observed)
     }
 }
 
@@ -3859,7 +3906,7 @@ impl NativeTestTool for NativeTestToolImpl {
 
 pub fn native_test_tool_metadata() -> golem_common::schema::tool::Tool {
     use golem_native_tool::NativeToolInvoker;
-    NativeDurableHelperImpl(Arc::new(AtomicUsize::new(0)))
+    NativeDurableHelperImpl(Arc::new(AtomicUsize::new(0)), None)
         .native_tool_invoker()
         .metadata()
 }
@@ -3875,7 +3922,7 @@ pub fn native_test_helper_definition(
     effects: Arc<AtomicUsize>,
 ) -> golem_native_tool::NativeToolDefinition {
     use golem_native_tool::NativeToolInvoker;
-    NativeDurableHelperImpl(effects)
+    NativeDurableHelperImpl(effects, None)
         .native_tool_invoker()
         .definition("executor-native-helper", "1.0.0")
         .unwrap()
@@ -4003,8 +4050,7 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
 
     async fn prepare_instance(
         agent_id: &AgentId,
-        instance: &Instance,
-        store: &mut Store<TestWorkerCtx>,
+        store: &mut golem_worker_executor::worker::instance::PrimaryRuntime<TestWorkerCtx>,
     ) -> Result<Option<RetryDecision>, WorkerExecutorError> {
         let probes = store
             .data()
@@ -4014,17 +4060,31 @@ impl ExternalOperations<TestWorkerCtx> for TestWorkerCtx {
             .unwrap()
             .remove(agent_id);
         let after = if let Some((before, after)) = probes {
+            let golem_worker_executor::worker::instance::PrimaryRuntime::Wasm { store, .. } = store
+            else {
+                return Err(WorkerExecutorError::runtime(
+                    "Store preparation probe requires a Wasm primary",
+                ));
+            };
             before(store).await?;
             Some(after)
         } else {
             None
         };
-        let result =
-            DurableWorkerCtx::<TestWorkerCtx>::prepare_instance(agent_id, instance, store).await;
+        let result = DurableWorkerCtx::<TestWorkerCtx>::prepare_instance(agent_id, store).await;
         if matches!(result, Ok(None))
             && let Some(after) = after
         {
+            let golem_worker_executor::worker::instance::PrimaryRuntime::Wasm { store, .. } = store
+            else {
+                return Err(WorkerExecutorError::runtime(
+                    "Store preparation probe requires a Wasm primary",
+                ));
+            };
             after(store).await?;
+        }
+        if !store.is_exclusive() {
+            return result;
         }
         let gate = store
             .data()
@@ -4747,7 +4807,10 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
 
     fn create_native_tool_catalog(&self) -> anyhow::Result<Arc<NativeToolCatalog<TestWorkerCtx>>> {
         let helper_effects = self.additional_test_deps.native_test_helper_effects.clone();
-        let helper = NativeDurableHelperImpl(helper_effects.clone());
+        let helper = NativeDurableHelperImpl(
+            helper_effects.clone(),
+            self.overrides.native_scratch_probe.clone(),
+        );
         let mut registrations = vec![NativeToolRegistration {
             definition: native_test_helper_definition(helper_effects),
             handler: Arc::new(NativeToolAdapter(helper.native_tool_invoker())),
@@ -6440,6 +6503,7 @@ impl Oplog for TestOplog {
     {
         self.additional_test_deps
             .record_oplog_call(&self.owned_agent_id, "commit");
+        let mut status_refusal = None;
         if level != CommitLevel::ReportOnly
             && let Some(gate) = self
                 .additional_test_deps
@@ -6451,7 +6515,14 @@ impl Oplog for TestOplog {
             if let Some(entry) = entry
                 && gate.armed.swap(false, Ordering::SeqCst)
             {
-                self.pause_at_claimed_test_append(&entry, gate).await?;
+                self.pause_at_claimed_test_append(&entry, gate.clone())
+                    .await?;
+                status_refusal = gate
+                    .status_refusal
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|error| (entry, error));
             }
         }
         let committed = self.oplog.commit(level).await;
@@ -6461,6 +6532,21 @@ impl Oplog for TestOplog {
         {
             self.additional_test_deps
                 .record_oplog_commit_write(&self.owned_agent_id, entries.keys().copied().collect());
+        }
+        if let Some((entry, error)) = status_refusal {
+            let entries = committed?;
+            assert!(
+                entries.values().any(|stored| stored == &entry),
+                "a status refusal requires the selected entry to have reached storage"
+            );
+            return Err(
+                golem_worker_executor::services::oplog::OplogError::Unreadable(
+                    golem_worker_executor::services::oplog::UnreadableOplog::new(
+                        &self.owned_agent_id.agent_id,
+                        error,
+                    ),
+                ),
+            );
         }
         if committed.as_ref().is_ok_and(|entries| {
             entries
@@ -6519,9 +6605,36 @@ impl Oplog for TestOplog {
         &self,
         session_key: &golem_common::model::durable_stream::StreamSessionKey,
     ) -> golem_worker_executor::services::oplog::RawDurableStreamSessionStatus {
-        self.oplog
+        let raw = self
+            .oplog
             .raw_durable_stream_session_status(session_key)
-            .await
+            .await;
+        let gate = match &raw.status {
+            Ok(Some(status))
+                if status.first_prepared.is_some()
+                    && status.attachment_attached == Some(true)
+                    && !status.cancellation_requested
+                    && !status.expired
+                    && status.lifecycle_error.is_none() =>
+            {
+                status
+                    .attachment_attempt_id
+                    .zip(status.attachment_epoch)
+                    .and_then(|(attempt, epoch)| {
+                        self.additional_test_deps
+                            .prepared_session_authority_gates
+                            .lock()
+                            .unwrap()
+                            .remove(&(session_key.clone(), attempt, epoch))
+                    })
+            }
+            _ => None,
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.await;
+        }
+        raw
     }
 
     async fn last_added_non_hint_entry(&self) -> Option<OplogIndex> {
@@ -7156,6 +7269,7 @@ struct RuntimeCardAuditGate {
 }
 
 type OplogEndGates = HashMap<AgentId, (HostFunctionName, Option<OplogIndex>, bool, OplogReadGate)>;
+type PreparedSessionAuthorityGates = HashMap<(StreamSessionKey, AttemptId, u64), OplogReadGate>;
 type EntitySettlementAccess =
     HashMap<(AgentId, Option<OplogIndex>), (bool, tokio::sync::oneshot::Sender<()>)>;
 
@@ -7189,6 +7303,7 @@ pub struct AdditionalTestDeps {
     empty_snapshot_payloads: Arc<std::sync::Mutex<HashSet<(AgentId, OplogIndex)>>>,
     non_snapshot_oplog_reads: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), usize>>>,
     oplog_read_gates: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), OplogReadGate>>>,
+    prepared_session_authority_gates: Arc<std::sync::Mutex<PreparedSessionAuthorityGates>>,
     oplog_payload_read_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, Uuid), OplogReadGate>>>,
     oplog_delete_gates: Arc<std::sync::Mutex<HashMap<(OwnedAgentId, AgentMode), OplogReadGate>>>,
     runtime_card_audit_gates:
@@ -7279,6 +7394,7 @@ impl AdditionalTestDeps {
             empty_snapshot_payloads: Arc::new(std::sync::Mutex::new(HashSet::new())),
             non_snapshot_oplog_reads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             oplog_read_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            prepared_session_authority_gates: Arc::default(),
             oplog_payload_read_gates: Arc::default(),
             oplog_delete_gates: Arc::default(),
             runtime_card_audit_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -7613,6 +7729,7 @@ impl AdditionalTestDeps {
             before_commit: AtomicBool::new(false),
             commit_prefix: AtomicBool::new(false),
             abort_append: AtomicBool::new(false),
+            status_refusal: std::sync::Mutex::new(None),
             wait_for_invocation_start: AtomicBool::new(false),
             start_index: std::sync::Mutex::new(None),
             entry: std::sync::Mutex::new(None),
@@ -8063,6 +8180,8 @@ struct AgentInitializationEnqueueGate {
     before_commit: AtomicBool,
     commit_prefix: AtomicBool,
     abort_append: AtomicBool,
+    status_refusal:
+        std::sync::Mutex<Option<golem_worker_executor::services::oplog::OplogReadError>>,
     wait_for_invocation_start: AtomicBool,
     start_index: std::sync::Mutex<Option<OplogIndex>>,
     entry: std::sync::Mutex<Option<OplogEntry>>,
@@ -8094,6 +8213,17 @@ impl AgentInitializationEnqueueGateHandle {
 
     /// Releases the paused append or commit. Drop also releases it as failure cleanup.
     pub fn release(self) {
+        drop(self);
+    }
+
+    /// Stores the selected batch, then refuses its receipt as a failed status reconstruction.
+    /// This does not simulate a failed storage write; later commits proceed normally.
+    pub fn release_with_unreadable_commit(
+        self,
+        error: golem_worker_executor::services::oplog::OplogReadError,
+    ) {
+        assert!(self.gate.before_commit.load(Ordering::SeqCst));
+        *self.gate.status_refusal.lock().unwrap() = Some(error);
         drop(self);
     }
 

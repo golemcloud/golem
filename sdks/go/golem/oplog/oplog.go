@@ -44,9 +44,9 @@ type Entry = oplogwit.PublicOplogEntry
 type OwnerKind = oplogwit.OwnerKind
 
 const (
-	OwnerKindComponentAgent        = oplogwit.OwnerKindComponentAgent
-	OwnerKindEphemeralExternalTool = oplogwit.OwnerKindEphemeralExternalTool
-	OwnerKindOplogProcessor        = oplogwit.OwnerKindOplogProcessor
+	OwnerKindComponentAgent = oplogwit.OwnerKindComponentAgent
+	OwnerKindOplogProcessor = oplogwit.OwnerKindOplogProcessor
+	OwnerKindStandaloneTool = oplogwit.OwnerKindStandaloneTool
 )
 
 // The parameters of the commonly inspected cases.

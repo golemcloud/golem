@@ -18,7 +18,7 @@ use super::{
     PersistedInvocationTarget, ResponseLease, ResumeAttach, SessionError, SessionStreamRole,
     UsesAllDeps, WorkerCtx, WorkerExecutorError, WorkerExecutorImpl, build_resume_attempt,
     detach_durable_attachment, durable_stream_mapping_to_proto, ends_only_the_attachment,
-    invocation_response, is_attachment_termination, mpsc, persisted_result_and_finished,
+    invocation_response, is_attachment_termination, persisted_result_and_finished,
     pre_acceptance_rejection_reason, resumed_input_schema, route_durable_request,
     send_attachment_revocation, send_protocol_failure, send_resumed_finished,
     until_response_closed, with_input_server_terminals,
@@ -31,7 +31,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         &self,
         resume: ResumeAttach,
         mut inbound: tonic::Streaming<InvocationRequest>,
-        outward: mpsc::Sender<InvocationResponse>,
+        outward: super::InvocationSessionSender,
         mut protocol_state: InvocationSessionState,
         response_lease: ResponseLease,
         scope: &crate::worker::tasks::TaskScope,
@@ -92,6 +92,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                 }
                 _ => None,
             };
+            let mut queued_attachment = None;
             if let Some((attached, epoch, streams)) = worker.resume_queued_method(&attempt).await? {
                 let pending = InvocationResponse { response: Some(invocation_response::Response::Accepted(InvocationAccepted {
                     agent_id: resume.agent_id,
@@ -124,8 +125,18 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
                     attachment_ended = true;
                     return Err(WorkerExecutorError::runtime("queued resume attachment was fenced"));
                 }
+                queued_attachment = Some(streams);
             }
-            worker.resume_durable_streaming_invocation(attempt).await
+            if let Some(streams) = queued_attachment {
+                let projection = streams.projection_lease().expect("queued attachment retains its projection admission");
+                let result = worker.resume_durable_streaming_invocation_with_projection(attempt, projection).await;
+                if result.is_err() {
+                    detach_durable_attachment(Some(streams)).await;
+                }
+                result
+            } else {
+                worker.resume_durable_streaming_invocation(attempt).await
+            }
         }
         .await;
         let mut acceptance = match result {
@@ -238,19 +249,27 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
         };
 
         let state = Arc::new(tokio::sync::Mutex::new(protocol_state));
-        let (responses, mut response_rx) = mpsc::channel(32);
+        let (responses, mut response_rx) = super::InvocationSessionSender::channel(32);
         let response_state = state.clone();
         let outward_forwarder = outward.clone();
         let forwarder_guard = forwarder_stopped.clone().drop_guard();
         let forwarder = tokio::spawn(async move {
             let _guard = forwarder_guard;
             while let Some(response) = response_rx.recv().await {
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        outward_forwarder.abort(error).await;
+                        return;
+                    }
+                };
                 if let Err(error) = response_state.lock().await.validate_response(&response) {
                     tracing::error!(
                         error,
                         ?response,
                         "Invalid resumed invocation session response"
                     );
+                    outward_forwarder.abort(tonic::Status::internal(error)).await;
                     return;
                 }
                 if outward_forwarder.send(response).await.is_err() {

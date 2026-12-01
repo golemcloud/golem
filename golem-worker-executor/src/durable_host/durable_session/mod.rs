@@ -119,6 +119,7 @@ pub use forwarding::{
     durable_stream_mapping_from_proto, durable_stream_mapping_to_proto, strip_streams,
     with_input_server_terminals,
 };
+pub(crate) use input_producer::InputProducerTask;
 #[cfg(test)]
 use input_producer::durable_stream_cancel_error;
 #[cfg(test)]
@@ -180,6 +181,7 @@ pub struct StreamSession {
     recovered_mappings_through: Arc<Mutex<OplogIndex>>,
     control_metadata: Arc<Mutex<SessionControlMetadata>>,
     response_lease: Option<Arc<crate::worker::EphemeralResponseLease>>,
+    projection_lease: Option<Arc<crate::worker::SessionProjectionLease>>,
 }
 
 struct DurableInputSchema {
@@ -263,6 +265,7 @@ impl StreamSession {
             recovered_mappings_through: Arc::new(Mutex::new(OplogIndex::NONE)),
             control_metadata: Arc::new(Mutex::new(SessionControlMetadata::default())),
             response_lease: None,
+            projection_lease: None,
         }
     }
 
@@ -301,6 +304,18 @@ impl StreamSession {
     /// Returns the resident ephemeral-response lease, if one is held.
     pub fn response_lease(&self) -> Option<Arc<crate::worker::EphemeralResponseLease>> {
         self.response_lease.clone()
+    }
+
+    pub(crate) fn with_projection_lease(
+        mut self,
+        lease: Option<Arc<crate::worker::SessionProjectionLease>>,
+    ) -> Self {
+        self.projection_lease = lease;
+        self
+    }
+
+    pub(crate) fn projection_lease(&self) -> Option<Arc<crate::worker::SessionProjectionLease>> {
+        self.projection_lease.clone()
     }
 
     pub(crate) fn session_key(&self) -> &StreamInvocationId {
@@ -804,7 +819,7 @@ pub struct DurableInputProducer {
     pending: Option<DurableReceiveFuture>,
     pending_activity: Option<Arc<OnceLock<RuntimeActivityId>>>,
     live_admission: Option<oneshot::Receiver<Result<(), WorkerExecutorError>>>,
-    pending_drop: Option<BoxFuture<'static, Result<(), SessionError>>>,
+    pending_drop: Option<BoxFuture<'static, Result<(), WorkerExecutorError>>>,
     pending_guest_value: Option<wasmtime::Result<DurableInputItem>>,
     guest_delivery: Option<oneshot::Receiver<Result<StreamReadObserver, WorkerExecutorError>>>,
     pending_observation: Option<PendingConsumerObservation>,
@@ -869,7 +884,7 @@ pub struct DroppedDurableInput {
 
 struct DurableInputDropTask {
     cancellation: DroppedDurableInput,
-    result: oneshot::Sender<Result<(), SessionError>>,
+    result: oneshot::Sender<Result<(), WorkerExecutorError>>,
 }
 
 enum DurableInputItem {

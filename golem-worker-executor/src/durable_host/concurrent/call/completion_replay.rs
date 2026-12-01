@@ -423,9 +423,24 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// durable boundary. Completed responses are decoded normally and incomplete Starts become
     /// live-repair handles under the original Start index.
     pub async fn replay_reconstruction_access<T, D, Ctx>(
-        mut self,
+        self,
         store: &Accessor<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> Result<ReconstructionReplayOutcome<Pair, P>, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        self.replay_reconstruction_context(store, get_ctx, Some(store))
+            .await
+    }
+
+    pub(crate) async fn replay_reconstruction_context<T, D, Ctx>(
+        mut self,
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        guest: Option<&Accessor<T, D>>,
     ) -> Result<ReconstructionReplayOutcome<Pair, P>, WorkerExecutorError>
     where
         T: 'static,
@@ -458,16 +473,24 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
                 )
                 .await?;
                 end_durable_function_access(store, get_ctx, function_type, false).await?;
-                CompletionDelivery::replay_delivered(
-                    disposition,
-                    self.start_idx,
-                    completion_marker_recorder,
-                    self.trap_context(),
-                    self.cleanup_sink.clone(),
-                    self.teardown_probe(),
-                )
-                .deliver_at_accessor_terminal(store)
-                .await?;
+                if let Some(guest) = guest {
+                    CompletionDelivery::replay_delivered(
+                        disposition,
+                        self.start_idx,
+                        completion_marker_recorder,
+                        self.trap_context(),
+                        self.cleanup_sink.clone(),
+                        self.teardown_probe(),
+                    )
+                    .deliver_at_accessor_terminal(guest)
+                    .await?;
+                } else if let ReplayDeliveryDisposition::AtMarker(index) = disposition {
+                    return Err(WorkerExecutorError::unexpected_oplog_entry(
+                        index,
+                        "host-internal entity terminal without a completion marker",
+                        "CompletionDelivered for a host-internal entity call",
+                    ));
+                }
                 if cancelled {
                     Ok(ReconstructionReplayOutcome::Cancelled(response))
                 } else {

@@ -45,7 +45,10 @@ struct ApplyEntityReplay<T: 'static, Ctx: WorkerCtx> {
 }
 
 impl<T: 'static, Ctx: WorkerCtx> ApplyEntityReplay<T, Ctx> {
-    async fn run<D: HasData + ?Sized>(mut self, store: &Accessor<T, D>) -> wasmtime::Result<()> {
+    async fn run<D: HasData + ?Sized>(
+        mut self,
+        store: &impl DurableAccess<T, D>,
+    ) -> wasmtime::Result<()> {
         let runtime =
             store.with(|mut access| (self.get_ctx)(access.data_mut()).runtime_suspension.clone());
         loop {
@@ -69,6 +72,39 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
     pub(crate) fn capture<T: 'static, D: HasData + ?Sized>(
         store: &Accessor<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> wasmtime::Result<Self> {
+        Self::capture_access(store, get_ctx, |task| {
+            store.spawn(async move |store| task.run(store).await)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn capture_shared(
+        context: &SharedDurableContext<Ctx>,
+        tasks: &crate::worker::tasks::NativeReconstructionSpawner,
+    ) -> wasmtime::Result<Self> {
+        Self::capture_access(
+            context,
+            |ctx| ctx.durable_ctx_mut(),
+            |task| {
+                let captured = context.with_ctx(|ctx| ctx.attribution.capture());
+                let context = context.clone();
+                tasks
+                    .spawn(async move {
+                        captured
+                            .run(task.run(&context))
+                            .await
+                            .map_err(|error| WorkerExecutorError::from(anyhow::Error::from(error)))
+                    })
+                    .map_err(Into::into)
+            },
+        )
+    }
+
+    fn capture_access<T: 'static, D: HasData + ?Sized>(
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        spawn: impl FnOnce(ApplyEntityReplay<T, Ctx>) -> wasmtime::Result<()>,
     ) -> wasmtime::Result<Self> {
         let mut captured = store.with(|mut access| {
             let ctx = get_ctx(access.data_mut());
@@ -102,7 +138,7 @@ impl<Ctx: WorkerCtx> EntitySettlementContext<Ctx> {
                 settlement_activity: captured.settlement_activity.clone(),
                 requests,
             };
-            store.spawn(async move |store| task.run(store).await)?;
+            spawn(task)?;
             captured.replay_application = Some(sender);
         }
         Ok(captured)
@@ -247,7 +283,7 @@ impl<T: 'static, D: HasData + ?Sized> DurableAccess<T, D> for Accessor<T, D> {
 
 /// An independently clonable handle to the actual native context, not a WorkerCtx facade.
 /// Only synchronous windows acquire the mutex; protocol waits retain owned handles instead.
-pub(crate) struct SharedDurableContext<Ctx: WorkerCtx> {
+pub(crate) struct SharedDurableContext<Ctx> {
     ctx: Arc<SharedNativeContext<Ctx>>,
     custom_invocation_scope: Option<CustomInvocationScope>,
 }
@@ -256,10 +292,10 @@ struct SharedNativeContext<Ctx> {
     // Field order keeps the entity registered until the actual context is destroyed,
     // including when aborted children retain the last shared handle during teardown.
     ctx: std::sync::Mutex<Ctx>,
-    _registration: crate::worker::entity_slot::EntitySlotRegistration,
+    _registration: Option<crate::worker::entity_slot::EntitySlotRegistration>,
 }
 
-impl<Ctx: WorkerCtx> Clone for SharedDurableContext<Ctx> {
+impl<Ctx> Clone for SharedDurableContext<Ctx> {
     fn clone(&self) -> Self {
         Self {
             ctx: self.ctx.clone(),
@@ -277,7 +313,7 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
         Self {
             ctx: Arc::new(SharedNativeContext {
                 ctx: std::sync::Mutex::new(ctx),
-                _registration: registration,
+                _registration: Some(registration),
             }),
             custom_invocation_scope,
         }
@@ -293,6 +329,49 @@ impl<Ctx: WorkerCtx> SharedDurableContext<Ctx> {
             .ctx
             .lock()
             .expect("shared durable context mutex poisoned"))
+    }
+}
+
+impl<Ctx> SharedDurableContext<Ctx> {
+    pub(crate) fn primary(ctx: Ctx) -> Self {
+        Self {
+            ctx: Arc::new(SharedNativeContext {
+                ctx: std::sync::Mutex::new(ctx),
+                _registration: None,
+            }),
+            custom_invocation_scope: None,
+        }
+    }
+
+    pub(crate) fn try_into_primary(self) -> Result<Ctx, (Self, WorkerExecutorError)> {
+        let Self {
+            ctx,
+            custom_invocation_scope,
+        } = self;
+        match Arc::try_unwrap(ctx) {
+            Ok(SharedNativeContext { ctx, _registration }) => match ctx.into_inner() {
+                Ok(ctx) => Ok(ctx),
+                Err(poisoned) => Err((
+                    Self {
+                        ctx: Arc::new(SharedNativeContext {
+                            ctx: std::sync::Mutex::new(poisoned.into_inner()),
+                            _registration,
+                        }),
+                        custom_invocation_scope,
+                    },
+                    WorkerExecutorError::runtime("native primary context mutex poisoned"),
+                )),
+            },
+            Err(ctx) => Err((
+                Self {
+                    ctx,
+                    custom_invocation_scope,
+                },
+                WorkerExecutorError::runtime(
+                    "native primary context is still shared after helper joins",
+                ),
+            )),
+        }
     }
 }
 
@@ -555,6 +634,24 @@ mod tests {
     use test_r::test;
 
     #[test]
+    fn primary_recovery_retains_the_actual_context_when_a_helper_still_shares_it() {
+        let context = super::SharedDurableContext::primary(Box::new(37));
+        let helper = context.clone();
+        let address = helper.ctx.ctx.lock().unwrap().as_ref() as *const i32;
+        let (retained, _) = context
+            .try_into_primary()
+            .expect_err("helper still owns context");
+        assert_eq!(Arc::strong_count(&retained.ctx), 2);
+        drop(helper);
+        let recovered = retained
+            .try_into_primary()
+            .ok()
+            .expect("helper released context");
+        assert_eq!(recovered.as_ref() as *const i32, address);
+        assert_eq!(*recovered, 37);
+    }
+
+    #[test]
     fn shared_context_drops_before_its_registration() {
         let owner = OwnedAgentId::new(EnvironmentId::new(), &AgentId::from_parts(7, 1));
         let activation = Arc::new(
@@ -605,7 +702,7 @@ mod tests {
                 slot: slot.clone(),
                 observed: observed.clone(),
             }),
-            _registration: registration,
+            _registration: Some(registration),
         });
         let child = backing.clone();
         drop(backing);

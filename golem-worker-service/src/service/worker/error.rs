@@ -224,7 +224,9 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
                 Self::InternalError(worker_execution_error.into())
             }
 
-            WorkerServiceError::AuthError(_) | WorkerServiceError::AgentAccessDenied(_) => {
+            WorkerServiceError::AuthError(_)
+            | WorkerServiceError::AgentAccessDenied(_)
+            | WorkerServiceError::RegistryServiceError(RegistryServiceError::Unauthorized(_)) => {
                 Self::Unauthorized(ErrorBody {
                     error: error.to_safe_string(),
                     code: api::error_code::AUTH_UNAUTHORIZED.to_string(),
@@ -243,5 +245,24 @@ impl From<WorkerServiceError> for golem_api_grpc::proto::golem::worker::v1::agen
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use golem_api_grpc::proto::golem::worker::v1::agent_error::Error;
+    use test_r::test;
+
+    #[test]
+    fn registry_discovery_denial_remains_unauthorized() {
+        let error: Error = WorkerServiceError::RegistryServiceError(
+            RegistryServiceError::Unauthorized("MCP import inspection denied".into()),
+        )
+        .into();
+        let Error::Unauthorized(body) = error else {
+            panic!("a discovery denial must not become an internal error: {error:?}");
+        };
+        assert_eq!(body.code, api::error_code::AUTH_UNAUTHORIZED);
     }
 }

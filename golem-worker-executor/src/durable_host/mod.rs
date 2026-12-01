@@ -52,6 +52,7 @@ use authorization::context::{
 pub(crate) use error_history::{last_error, recover_stderr_logs};
 #[cfg(test)]
 use filesystem::component_file_node;
+pub(crate) use invocation::{DeferredPrimaryCause, DeferredPrimaryFailure};
 #[cfg(test)]
 use invocation::{
     FailureAttribution, drain_give_up_retry_state, ephemeral_terminal_decision,
@@ -311,7 +312,7 @@ use tracing::{Instrument, Level, debug, error, info, span, warn};
 use try_match::try_match;
 use uuid::Uuid;
 use wasmtime::component::{Instance, Resource, ResourceAny};
-use wasmtime::{AsContext, AsContextMut, MemoryKind, Store};
+use wasmtime::{AsContext, AsContextMut, MemoryKind};
 use wasmtime_wasi::{
     I32Exit, IoCtx, IoData, IoView, ResourceTable, WasiCtx, WasiCtxView, WasiView,
 };
@@ -1432,15 +1433,6 @@ impl PrivateDurableWorkerState {
     /// and runtime overlay.
     pub async fn named_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
         let mutations = self.retry_policy_mutations();
-        self.named_retry_policies_with(&mutations).await
-    }
-
-    /// The named retry policies for the retry decision of a guest trap: the agent-wide policies
-    /// overlaid with the retry policy scopes that a task of the invocation had open after its
-    /// latest scope change.
-    pub async fn guest_trap_retry_policies(&mut self) -> Vec<NamedRetryPolicy> {
-        let mut mutations = self.runtime_retry_policy_mutations.clone();
-        overlay_retry_policy_scopes(&mut mutations, &self.invocation_state().trap_retry_scopes);
         self.named_retry_policies_with(&mutations).await
     }
 

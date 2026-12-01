@@ -334,8 +334,9 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     test("owner kinds preserve the WIT discriminant") {
       assertTrue(
         OwnerKind.fromJs("component-agent") == OwnerKind.ComponentAgent,
-        OwnerKind.fromJs("ephemeral-external-tool") == OwnerKind.EphemeralExternalTool,
-        OwnerKind.fromJs("oplog-processor") == OwnerKind.OplogProcessor
+        OwnerKind.fromJs("oplog-processor") == OwnerKind.OplogProcessor,
+        OwnerKind.fromJs("standalone-tool") == OwnerKind.StandaloneTool,
+        OwnerKind.values.length == 3
       )
     }
   )

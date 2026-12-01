@@ -28,9 +28,6 @@ before (value) {}
                 oplog::OwnerKind::ComponentAgent => {
                     golem_common::model::agent::OwnerKind::ComponentAgent
                 }
-                oplog::OwnerKind::EphemeralExternalTool => {
-                    golem_common::model::agent::OwnerKind::EphemeralExternalTool
-                }
                 oplog::OwnerKind::OplogProcessor => {
                     golem_common::model::agent::OwnerKind::OplogProcessor
                 }
@@ -586,9 +583,6 @@ before (value) {}
                         owner_kind: match owner_kind {
                             golem_common::model::agent::OwnerKind::ComponentAgent => {
                                 oplog::OwnerKind::ComponentAgent
-                            }
-                            golem_common::model::agent::OwnerKind::EphemeralExternalTool => {
-                                oplog::OwnerKind::EphemeralExternalTool
                             }
                             golem_common::model::agent::OwnerKind::OplogProcessor => {
                                 oplog::OwnerKind::OplogProcessor

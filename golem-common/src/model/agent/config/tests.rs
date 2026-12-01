@@ -47,7 +47,7 @@ fn enrich_component_baseline_config_uses_component_schema_without_agent_type() {
         Default::default(),
     );
 
-    for owner_kind in [OwnerKind::EphemeralExternalTool, OwnerKind::OplogProcessor] {
+    for owner_kind in [OwnerKind::StandaloneTool, OwnerKind::OplogProcessor] {
         let enriched = UntypedAgentConfigEntry {
             path: vec!["baseline".to_string(), "value".to_string()],
             value: SchemaValue::String("configured".to_string()),

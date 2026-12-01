@@ -834,6 +834,33 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
         .await
     }
 
+    /// Starts a host-internal call with its span through the shared initiation protocol.
+    pub(crate) async fn start_context_with_options_and_span<T, D, Ctx>(
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        options: AccessClaimOptions,
+        request: Pair::Req,
+        span: golem_common::model::oplog::SpanStarted,
+    ) -> anyhow::Result<Self>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        Self::start_access_with_options_and_span_builder(
+            store,
+            get_ctx,
+            function_type,
+            options,
+            async move |_| Ok(request),
+            Some(Box::new(move |_| Ok(span))),
+            None,
+            false,
+        )
+        .await
+    }
+
     /// Starts an authority-bearing call without holding the context across protocol waits.
     /// Authority is captured at admission, or after scope recovery first makes the call live.
     pub(crate) async fn start_context_with_agent_authority<T, D, Ctx>(
@@ -1062,6 +1089,22 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
             )
         })?;
         Ok(PreparedContextStart { prepared })
+    }
+
+    pub(crate) async fn claim_replay_context_with_options<T, D, Ctx>(
+        store: &impl DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        function_type: DurableFunctionType,
+        options: AccessClaimOptions,
+    ) -> Result<ReplayAccessStartOutcome<Self>, WorkerExecutorError>
+    where
+        T: 'static,
+        D: HasData + ?Sized,
+        Ctx: WorkerCtx,
+    {
+        let identity =
+            AccessCallIdentity::capture(store, get_ctx, Pair::FQFN, &function_type, &options)?;
+        Self::claim_replay_identified(store, get_ctx, identity, function_type, options).await
     }
 
     /// Claims a replay-only accessor call whose durable request must be reconstructed from the

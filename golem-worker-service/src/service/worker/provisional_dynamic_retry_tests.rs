@@ -1,0 +1,487 @@
+// PROVISIONAL bug_finder reproducer — remove if the finding is rejected.
+mod provisional_dynamic_retry_tests {
+    use super::*;
+    use golem_common::model::mcp_import::McpImportSource;
+    use golem_mcp_import::tool::{Limits, ProjectedTool};
+    use golem_service_base::model::mcp_import::McpImportObservation;
+    use test_r::test;
+
+    #[test]
+    async fn accepted_dynamic_tool_retry_survives_unavailable_discovery() {
+        for named in [false, true] {
+            let (harness, registry) = mcp_description_harness(false, false).await;
+            *harness
+                .worker_client
+                .metadata_component_revision
+                .lock()
+                .unwrap() = None;
+            let projection = ProjectedTool::new(
+            &serde_json::json!({
+                "name": "upstream-weather",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+            }),
+            "weather",
+            Limits::default(),
+        )
+        .unwrap();
+            if named {
+                use golem_common::model::tool::{
+                    ToolBindingInput, ToolFilesystemAccess, ToolProvisionConfig,
+                };
+                use golem_common::model::tool_middleware::{
+                    RegisteredToolMiddleware, ToolMiddlewareInstallation, ToolMiddlewareName,
+                    ToolMiddlewareSource,
+                };
+                use golem_common::schema::tool::{
+                    CommandIndex, Doc, MonomorphicToolMiddlewareScope, ToolMiddleware,
+                    ToolMiddlewareScope,
+                };
+                let mut presented = projection.definition.clone();
+                let mut child = presented.commands.nodes[0].clone();
+                child.name = "current".into();
+                child.aliases = vec!["now".into()];
+                presented.commands.nodes[0].body = None;
+                presented.commands.nodes[0].subcommands = vec![CommandIndex(1)];
+                presented.commands.nodes.push(child);
+                let name = ToolMiddlewareName::try_from("project").unwrap();
+                let mut deployed = registry.deployed_tools.lock().unwrap();
+                let state = deployed.as_mut().unwrap();
+                state.registered_tool_middlewares.insert(
+                    name.clone(),
+                    RegisteredToolMiddleware {
+                        deployment_revision: DeploymentRevision::INITIAL,
+                        release_id: None,
+                        definition: ToolMiddleware {
+                            name: name.to_string(),
+                            version: "1.0.0".into(),
+                            aliases: vec![],
+                            doc: Doc::default(),
+                            parameter_schema: SchemaGraph::empty(),
+                            scope: ToolMiddlewareScope::Monomorphic(Box::new(
+                                MonomorphicToolMiddlewareScope {
+                                    presented,
+                                    expected: Some(projection.definition.clone()),
+                                },
+                            )),
+                        },
+                        provision: ToolProvisionConfig::default(),
+                        source: ToolMiddlewareSource::Component {
+                            component_id: harness.component_id,
+                            component_revision: harness.component_revision,
+                            component_name: ComponentName("middleware:project".into()),
+                        },
+                        owner_account_id: AccountId::new(),
+                        owner_account_email: AccountEmail::new("middleware@example.com"),
+                        metadata_version: "0.1.0".into(),
+                        metadata_digest: Default::default(),
+                    },
+                );
+                state
+                    .tool_middleware_configuration
+                    .environment_bindings
+                    .insert(
+                        ToolName::try_from("weather").unwrap(),
+                        ToolBindingInput {
+                            middleware: Some(vec![ToolMiddlewareInstallation {
+                                name,
+                                version: Some("1.0.0".into()),
+                                parameters: NormalizedJsonValue::new(serde_json::json!({})),
+                                account: Some(AccountEmail::new("middleware@example.com")),
+                                secret_keys_readable: None,
+                                secret_keys_revealable: None,
+                                filesystem_access: ToolFilesystemAccess::Denied,
+                            }]),
+                            ..Default::default()
+                        },
+                    );
+            }
+            *registry.mcp_observation.lock().unwrap() = Some(Ok(McpImportObservation {
+                source: McpImportSource {
+                    environment_id: harness.environment_id,
+                    deployment_revision: DeploymentRevision::INITIAL,
+                    import_index: 0,
+                    upstream_tool_name: String::new(),
+                },
+                protocol_version: "2025-06-18".into(),
+                tools: vec![projection],
+                diagnostics: vec![],
+            }));
+            harness
+                .worker_client
+                .set_invocation_output(AgentInvocationOutput {
+                    result: golem_common::model::AgentInvocationResult::ExternalTool {
+                        result: Ok(
+                            golem_common::model::tool::SerializableToolInvocationResult {
+                                result: Some(Box::new(empty_constructor_parameters())),
+                            },
+                        ),
+                    },
+                    consumed_fuel: None,
+                    invocation_status: None,
+                    component_revision: Some(harness.component_revision),
+                    agent_id: None,
+                    idempotency_key: None,
+                    oplog_index: Some(OplogIndex::from_u64(7)),
+                    agent_fingerprint: Some(harness.worker_client.fingerprint),
+                    background_failure: None,
+                });
+            let auth = scoped_invocation_auth();
+            let key = RestHarness::tool_key();
+            let mut request = harness.tool_request();
+            request.command_path = if named { vec!["now".into()] } else { vec![] };
+            harness
+                .worker_service
+                .invoke_tool_rest(
+                    harness.environment_id,
+                    request.clone(),
+                    Some(key.clone()),
+                    auth.clone(),
+                )
+                .await
+                .expect("first invocation must be accepted");
+            assert_eq!(
+                harness
+                    .worker_client
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let (owner, accepted) = harness
+                .worker_client
+                .invocation_session_starts
+                .lock()
+                .unwrap()[0]
+                .clone();
+            harness
+                .worker_client
+                .set_metadata_component_revision(harness.component_revision);
+            let mut metadata = harness
+                .worker_client
+                .get_metadata(&owner, harness.environment_id, auth.clone())
+                .await
+                .unwrap();
+            *harness
+                .worker_client
+                .metadata_component_revision
+                .lock()
+                .unwrap() = None;
+            metadata.metadata.owner_kind = OwnerKind::StandaloneTool;
+            metadata.metadata.agent_type_name = None;
+            harness
+                .worker_client
+                .retained_metadata
+                .lock()
+                .unwrap()
+                .insert(owner, metadata);
+            *registry.mcp_observation.lock().unwrap() =
+                Some(Err(RegistryServiceError::InternalServerError(
+                    "discovery unavailable after acceptance".into(),
+                )));
+            if named {
+                request.command_path = vec!["current".into()];
+            }
+            let retry = harness
+                .worker_service
+                .invoke_tool_rest(
+                    harness.environment_id,
+                    request.clone(),
+                    Some(key.clone()),
+                    auth.clone(),
+                )
+                .await;
+            assert!(
+                retry.is_ok(),
+                "same-key retry must reach the accepted owner without rediscovery: {retry:?}"
+            );
+            let _response = harness
+                .worker_service
+                .invoke_agent_session(
+                    accepted.clone(),
+                    Box::pin(stream::empty()),
+                    false,
+                    auth.clone(),
+                )
+                .await
+                .expect("the public session retry must also route to the accepted owner");
+            {
+                let starts = harness
+                    .worker_client
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap();
+                assert_eq!(starts.len(), 3);
+                for (retry_owner, retry) in &starts[1..] {
+                    assert_eq!(*retry_owner, owner);
+                    assert_eq!(retry.idempotency_key, accepted.idempotency_key);
+                    assert_eq!(retry.request_key, accepted.request_key);
+                    assert_eq!(retry.external_tool, accepted.external_tool);
+                }
+            }
+            assert!(
+                harness
+                    .worker_service
+                    .invoke_tool_rest(
+                        harness.environment_id,
+                        request.clone(),
+                        Some(IdempotencyKey::fresh()),
+                        auth.clone()
+                    )
+                    .await
+                    .is_err(),
+                "a fresh key must still require upstream discovery"
+            );
+            if named {
+                {
+                    let mut deployed = registry.deployed_tools.lock().unwrap();
+                    let state = deployed.as_mut().unwrap();
+                    let middleware = state
+                        .registered_tool_middlewares
+                        .values_mut()
+                        .next()
+                        .unwrap();
+                    let golem_common::schema::tool::ToolMiddlewareScope::Monomorphic(scope) =
+                        &mut middleware.definition.scope
+                    else {
+                        unreachable!()
+                    };
+                    scope.presented.commands.nodes[1].name = "forecast".into();
+                    scope.presented.commands.nodes[1].aliases =
+                        vec!["current".into(), "now".into()];
+                }
+                harness
+                    .worker_service
+                    .component_service
+                    .invalidate_current()
+                    .await;
+                assert!(
+                    harness
+                        .worker_service
+                        .invoke_tool_rest(harness.environment_id, request, Some(key), auth)
+                        .await
+                        .is_err(),
+                    "a remapped alias must not reach the old retained owner during an outage"
+                );
+            }
+            assert_eq!(
+                harness
+                    .worker_client
+                    .invocation_session_starts
+                    .lock()
+                    .unwrap()
+                    .len(),
+                3
+            );
+        }
+    }
+
+    #[test]
+    async fn a_previous_canonical_command_uses_its_current_alias_target() {
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        let auth = scoped_invocation_auth();
+        let key = RestHarness::tool_key();
+        let mut request = harness.tool_request();
+        request.mode = NativeToolInvocationMode::Schedule;
+        request.command_path = vec!["current".into()];
+        harness
+            .worker_service
+            .invoke_tool_rest(
+                harness.environment_id,
+                request.clone(),
+                Some(key.clone()),
+                auth.clone(),
+            )
+            .await
+            .unwrap();
+        let original = harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap()[0]
+            .clone();
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let mut metadata = harness
+            .worker_client
+            .get_metadata(&original.0, harness.environment_id, auth.clone())
+            .await
+            .unwrap();
+        *harness
+            .worker_client
+            .metadata_component_revision
+            .lock()
+            .unwrap() = None;
+        metadata.metadata.owner_kind = OwnerKind::StandaloneTool;
+        metadata.metadata.agent_type_name = None;
+        harness
+            .worker_client
+            .retained_metadata
+            .lock()
+            .unwrap()
+            .insert(original.0, metadata);
+
+        let components = harness
+            .worker_service
+            .component_service
+            .get_all_revisions(harness.component_id)
+            .await
+            .unwrap();
+        let mut definition = weather_tool_definition();
+        definition.commands.nodes[1].name = "forecast".into();
+        definition.commands.nodes[1].aliases = vec!["current".into(), "now".into()];
+        let state = crate::service::component::tests::tool_deployment_state(
+            &components[0],
+            "weather",
+            definition,
+            [ToolBindingOwner::ComponentBaseline {
+                component_id: harness.component_id,
+            }],
+        );
+        harness.worker_service.component_service = Arc::new(StaticComponentService {
+            components,
+            tool_state: Some(state),
+            tool_queries: Mutex::new(vec![]),
+            revision_gate: Mutex::new(None),
+        });
+        harness
+            .worker_service
+            .invoke_tool_rest(
+                harness.environment_id,
+                request.clone(),
+                Some(key.clone()),
+                auth.clone(),
+            )
+            .await
+            .unwrap();
+        request.command_path = vec!["forecast".into()];
+        harness
+            .worker_service
+            .invoke_tool_rest(harness.environment_id, request, Some(key), auth)
+            .await
+            .unwrap();
+
+        let starts = harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap();
+        assert_eq!(starts.len(), 3);
+        assert_ne!(
+            starts[0].0, starts[1].0,
+            "a different canonical command is a new invocation"
+        );
+        assert_eq!(
+            starts[1].0, starts[2].0,
+            "the alias and its current target converge"
+        );
+        assert_eq!(starts[1].1.idempotency_key, starts[2].1.idempotency_key);
+        assert_eq!(
+            starts[1].1.external_tool.as_ref().unwrap().command_path,
+            vec!["forecast"]
+        );
+    }
+
+    #[test]
+    async fn static_root_invocation_needs_invoke_not_environment_view() {
+        let mut harness = RestHarness::new(AgentMode::Durable);
+        let components = harness
+            .worker_service
+            .component_service
+            .get_all_revisions(harness.component_id)
+            .await
+            .unwrap();
+        let mut definition = weather_tool_definition();
+        definition.commands.nodes[0].body = definition.commands.nodes[1].body.take();
+        definition.commands.nodes[0].subcommands.clear();
+        let state = crate::service::component::tests::tool_deployment_state(
+            &components[0],
+            "weather",
+            definition,
+            [ToolBindingOwner::ComponentBaseline {
+                component_id: harness.component_id,
+            }],
+        );
+        harness.worker_service.component_service = Arc::new(StaticComponentService {
+            components,
+            tool_state: Some(state),
+            tool_queries: Mutex::new(vec![]),
+            revision_gate: Mutex::new(None),
+        });
+        let auth =
+            auth_ctx_with_permissions(vec![PermissionTarget::Agent(ClassPermissionTarget {
+                owner: AgentOwnerPattern::AnyAgents,
+                verb: Some(AgentVerb::Invoke),
+                resource: AgentResourcePattern::Any,
+            })]);
+        let mut request = harness.tool_request();
+        request.command_path.clear();
+        request.mode = NativeToolInvocationMode::Schedule;
+        let key = RestHarness::tool_key();
+        harness
+            .worker_service
+            .invoke_tool_rest(
+                harness.environment_id,
+                request.clone(),
+                Some(key.clone()),
+                auth.clone(),
+            )
+            .await
+            .expect("a fresh static root needs no environment View grant");
+        let (owner, start) = harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap()[0]
+            .clone();
+        harness
+            .worker_client
+            .set_metadata_component_revision(harness.component_revision);
+        let mut metadata = harness
+            .worker_client
+            .get_metadata(&owner, harness.environment_id, auth.clone())
+            .await
+            .unwrap();
+        *harness
+            .worker_client
+            .metadata_component_revision
+            .lock()
+            .unwrap() = None;
+        metadata.metadata.owner_kind = OwnerKind::StandaloneTool;
+        metadata.metadata.agent_type_name = None;
+        harness
+            .worker_client
+            .retained_metadata
+            .lock()
+            .unwrap()
+            .insert(owner, metadata);
+        harness
+            .worker_service
+            .invoke_tool_rest(harness.environment_id, request, Some(key), auth)
+            .await
+            .expect("an accepted root authorizes against its recorded owner");
+        let error = harness
+            .worker_service
+            .invoke_agent_session(
+                start,
+                Box::pin(stream::empty()),
+                false,
+                auth_ctx_with_permissions(vec![]),
+            )
+            .await
+            .err()
+            .expect("the retained owner still requires Invoke");
+        assert!(
+            matches!(error, WorkerServiceError::AgentAccessDenied(_)),
+            "{error:?}"
+        );
+        let starts = harness
+            .worker_client
+            .invocation_session_starts
+            .lock()
+            .unwrap();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0].0, starts[1].0);
+    }
+}

@@ -178,6 +178,18 @@ impl DeploymentService {
             .transpose()
     }
 
+    /// Called only after authorized discovery and complete projection have succeeded.
+    pub(crate) async fn allocate_discovered_tool_type_ids(
+        &self,
+        environment_id: EnvironmentId,
+        names: Vec<ToolName>,
+    ) -> Result<(), DeploymentError> {
+        self.deployment_repo
+            .allocate_environment_tool_type_ids(environment_id.0, names)
+            .await?;
+        Ok(())
+    }
+
     pub async fn resolve_tool_type_id(
         &self,
         environment_id: EnvironmentId,

@@ -596,7 +596,6 @@ fn handle_create(
         },
         owner_kind: match params.owner_kind {
             OwnerKind::ComponentAgent => "component-agent",
-            OwnerKind::EphemeralExternalTool => "ephemeral-external-tool",
             OwnerKind::OplogProcessor => "oplog-processor",
             OwnerKind::StandaloneTool => "standalone-tool",
         },
@@ -1355,6 +1354,7 @@ mod tests {
             agent_id: AgentId { uuid: uuid(1) },
             agent_type_name: Some("Agent".to_string()),
             owner_kind: OwnerKind::ComponentAgent,
+            standalone_tool: None,
             agent_mode: AgentMode::Durable,
             component_revision: 1,
             env: Vec::new(),

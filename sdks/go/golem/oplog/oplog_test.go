@@ -47,7 +47,10 @@ func TestEveryEntryCaseHasAConstant(t *testing.T) {
 }
 
 func TestEntriesSwitchOnTheCaseConstants(t *testing.T) {
-	for _, kind := range []OwnerKind{OwnerKindComponentAgent, OwnerKindEphemeralExternalTool, OwnerKindOplogProcessor} {
+	for i, kind := range []OwnerKind{OwnerKindComponentAgent, OwnerKindOplogProcessor, OwnerKindStandaloneTool} {
+		if kind != OwnerKind(i) {
+			t.Fatalf("owner kind discriminant = %d, want %d", kind, i)
+		}
 		e := oplogwit.MakePublicOplogEntryCreate(CreateParameters{OwnerKind: kind})
 		if e.Create().OwnerKind != kind {
 			t.Fatalf("owner kind = %d, want %d", e.Create().OwnerKind, kind)

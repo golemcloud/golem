@@ -57,6 +57,7 @@ pub mod agent_config;
 pub mod cut_point;
 mod durable_stream_producer;
 pub use durable_stream_producer::EphemeralResponseLease;
+pub(crate) use durable_stream_producer::SessionProjectionLease;
 pub mod durable_stream_slots;
 pub use durable_stream_slots::{
     AppendStreamSlotOutcome, AppendStreamSlotPayload, AppendToStreamSlotRequest,
@@ -248,7 +249,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, info, span, warn};
 use uuid::Uuid;
 use wasmtime::Store;
-use wasmtime::component::Instance;
 
 pub const PERMISSION_CARD_TRANSFER_PAYLOAD_CONFLICT: &str =
     "permission card transfer payload conflict";
@@ -257,7 +257,6 @@ pub const PERMISSION_CARD_INSTALL_RECIPIENT_MISMATCH: &str = "install-recipient-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WorkerCreationMode {
     ComponentAgent,
-    EphemeralExternalTool,
     OplogProcessor,
     StandaloneTool,
 }
@@ -399,7 +398,6 @@ impl WorkerCreationMode {
     fn owner_kind(self) -> OwnerKind {
         match self {
             Self::ComponentAgent => OwnerKind::ComponentAgent,
-            Self::EphemeralExternalTool => OwnerKind::EphemeralExternalTool,
             Self::OplogProcessor => OwnerKind::OplogProcessor,
             Self::StandaloneTool => OwnerKind::StandaloneTool,
         }
@@ -783,6 +781,8 @@ pub(crate) enum RetirementReason {
 /// it is the watch of the worker, set once and later than the rest when it has to be.
 pub(super) struct OwnerRetirement {
     kind: InterruptKind,
+    execution_stopped: tokio::sync::watch::Sender<Option<Result<(), WorkerExecutorError>>>,
+    projection_drain_cancelled: CancellationToken,
     stop: tokio::sync::OnceCell<
         futures::future::Shared<
             futures::future::BoxFuture<'static, Result<(), WorkerExecutorError>>,
@@ -817,7 +817,6 @@ struct DurableStreamAttachmentReconciler {
 
 struct WorkerDurableStreamConsumerJournal<Ctx: WorkerCtx> {
     state_actor: Arc<state_actor::WorkerStateActor<Ctx>>,
-    status: Arc<arc_swap::ArcSwap<AgentStatusRecord>>,
     worker_service: Arc<dyn WorkerService>,
     owner: OwnedAgentId,
     mode: AgentMode,
@@ -1154,8 +1153,7 @@ struct RunningAgent<Runtime, Adapter: SandboxFilesystemAdapter = SandboxFilesyst
 }
 
 struct RunningAgentRuntime<Ctx: WorkerCtx> {
-    instance: Instance,
-    store: ObservedPrimaryStore<async_lock::Mutex<instance::PrimaryStore<Ctx>>>,
+    store: ObservedPrimaryStore<async_lock::Mutex<instance::PrimaryRuntime<Ctx>>>,
 }
 
 pub(crate) struct ObservedPrimaryStore<T> {

@@ -33,9 +33,7 @@ impl<Ctx: WorkerCtx> InvocationLoop<Ctx> {
                 .get_last_known_status()
                 .await
                 .ephemeral_execution_begun;
-        if self.parent.initial_worker_metadata.owner_kind == OwnerKind::EphemeralExternalTool
-            || begun_ephemeral
-        {
+        if begun_ephemeral {
             // Core initialization has already entered the executable Store. Losing it
             // is terminal for an ephemeral owner, just as losing its invocation body is.
             if self

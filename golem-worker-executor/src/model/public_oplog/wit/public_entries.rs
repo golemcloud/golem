@@ -64,9 +64,6 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
             golem_common::model::agent::OwnerKind::ComponentAgent => {
                 oplog::OwnerKind::ComponentAgent
             }
-            golem_common::model::agent::OwnerKind::EphemeralExternalTool => {
-                oplog::OwnerKind::EphemeralExternalTool
-            }
             golem_common::model::agent::OwnerKind::OplogProcessor => {
                 oplog::OwnerKind::OplogProcessor
             }

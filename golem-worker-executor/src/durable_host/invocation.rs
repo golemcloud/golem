@@ -13,7 +13,400 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::SchemaValue;
+
+struct TrapRetryPolicies {
+    default: NamedRetryPolicy,
+    agent_config: Vec<NamedRetryPolicy>,
+    mutations: BTreeMap<String, Option<NamedRetryPolicy>>,
+    environment: EnvironmentId,
+    environment_state: Arc<dyn EnvironmentStateService>,
+    properties: RetryProperties,
+}
+
+pub(crate) enum DeferredPrimaryCause {
+    Trap(TrapType),
+    Infrastructure(WorkerExecutorError),
+}
+
+/// An invocation obligation retained while its shared resident context is being disposed.
+pub(crate) struct DeferredPrimaryFailure<Ctx: WorkerCtx> {
+    settlement: InvocationFailureSettlement<Ctx>,
+    policies: TrapRetryPolicies,
+    retry_from: OplogIndex,
+    name: String,
+    cause: DeferredPrimaryCause,
+    uses_streams: bool,
+    startup: bool,
+}
+
+impl<Ctx: WorkerCtx> DeferredPrimaryFailure<Ctx> {
+    pub(crate) fn mark_startup(&mut self) {
+        self.startup = true;
+    }
+
+    pub(crate) fn select_interrupt(&mut self, kind: InterruptKind) -> bool {
+        if matches!(
+            self.cause,
+            DeferredPrimaryCause::Infrastructure(
+                WorkerExecutorError::OplogFailed { .. } | WorkerExecutorError::OplogFenced { .. }
+            ) | DeferredPrimaryCause::Trap(TrapType::Interrupt(InterruptKind::ShardLost))
+        ) {
+            return false;
+        }
+        self.cause = DeferredPrimaryCause::Trap(TrapType::Interrupt(kind));
+        true
+    }
+
+    pub(crate) async fn settle_after_disposal(self) -> Result<RetryDecision, WorkerExecutorError> {
+        let worker = &self.settlement.worker;
+        if worker.retired_for_lost_shard() {
+            return Ok(RetryDecision::None);
+        }
+        let trap = match self.cause {
+            DeferredPrimaryCause::Infrastructure(error) => {
+                worker.retire_if_shard_lost(&error);
+                return Err(error);
+            }
+            DeferredPrimaryCause::Trap(trap) => trap,
+        };
+        if let TrapType::Interrupt(kind) = trap
+            && worker.retire_if_shard_lost(&WorkerExecutorError::Interrupted { kind })
+        {
+            return Ok(RetryDecision::None);
+        }
+        if matches!(trap, TrapType::Interrupt(InterruptKind::Jump)) {
+            return Ok(RetryDecision::Immediate);
+        }
+        let outcome = self
+            .settlement
+            .evaluate(
+                &self.name,
+                &trap,
+                self.retry_from,
+                &self.policies,
+                || async {},
+            )
+            .await;
+        let (decision, rejected) = match outcome {
+            InvocationFailureDecision::Retry(decision) => (decision, false),
+            InvocationFailureDecision::Rejected => (RetryDecision::None, true),
+            InvocationFailureDecision::Infrastructure(error) => return Err(error),
+        };
+        if self.uses_streams
+            && decision == RetryDecision::None
+            && (!self.startup
+                || self.settlement.emit_live
+                || matches!(trap, TrapType::Interrupt(_)))
+            && let Some(key) = self.settlement.key
+            && let Err(error) = worker
+                .fail_durable_streaming_session(&key, format!("{trap:?}"))
+                .await
+        {
+            if worker.retire_if_shard_lost(&error) {
+                return Ok(RetryDecision::None);
+            }
+            worker.notify_durable_stream_readers();
+            if matches!(
+                error,
+                WorkerExecutorError::RecoveryRequired { .. }
+                    | WorkerExecutorError::OplogFailed { .. }
+            ) {
+                return Err(error);
+            }
+        }
+        if worker.retired_for_lost_shard() {
+            return Ok(RetryDecision::None);
+        }
+        if self.startup && decision == RetryDecision::None {
+            match trap {
+                TrapType::Exit => return Err(WorkerExecutorError::PreviousInvocationExited),
+                TrapType::Error { error, .. } => {
+                    return Err(WorkerExecutorError::PreviousInvocationFailed {
+                        error,
+                        stderr: worker.event_service().get_last_invocation_errors(),
+                    });
+                }
+                TrapType::Interrupt(_) => {}
+            }
+        }
+        Ok(if rejected {
+            RetryDecision::Immediate
+        } else {
+            decision
+        })
+    }
+}
+
+impl TrapRetryPolicies {
+    async fn resolve(&self) -> Vec<NamedRetryPolicy> {
+        let environment_policies = self
+            .environment_state
+            .get_retry_policies(self.environment)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(error = %error, "Failed to fetch environment retry policies");
+                vec![]
+            });
+        merge_named_retry_policy_tiers(
+            self.default.clone(),
+            self.agent_config.clone(),
+            environment_policies,
+            &self.mutations,
+        )
+    }
+}
+
+/// The invocation failure data that remains usable after its resident context is disposed.
+pub(crate) struct InvocationFailureSettlement<Ctx: WorkerCtx> {
+    worker: Arc<Worker<Ctx>>,
+    oplog: Arc<dyn Oplog>,
+    key: Option<golem_common::model::InvocationId>,
+    after_result: bool,
+    was_live: bool,
+    emit_live: bool,
+    entity_parent_start_index: Option<OplogIndex>,
+}
+
+impl<Ctx: WorkerCtx> InvocationFailureSettlement<Ctx> {
+    async fn evaluate<F, Fut>(
+        &self,
+        full_function_name: &str,
+        trap_type: &TrapType,
+        retry_from: OplogIndex,
+        policies: &TrapRetryPolicies,
+        on_give_up: F,
+    ) -> InvocationFailureDecision
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        if let TrapType::Interrupt(kind) = trap_type {
+            self.worker.acknowledge_invocation_interrupt(*kind).await;
+        }
+        let monthly_trap = self.worker.monthly_failure(trap_type, retry_from);
+        let trap_type = monthly_trap.as_ref().unwrap_or(trap_type);
+        let suspend_trap = ephemeral_suspend_trap(self.worker.agent_mode(), trap_type, retry_from);
+        let trap_type = suspend_trap.as_ref().unwrap_or(trap_type);
+        if let TrapType::Error { error, .. } = trap_type {
+            match error {
+                AgentError::EphemeralSleepTooLong(_) => {
+                    record_non_suspending_failure("sleep-too-long")
+                }
+                AgentError::EphemeralFuelExhausted(_) => {
+                    record_non_suspending_failure("fuel-exhausted")
+                }
+                AgentError::EphemeralCannotSuspend(_) => {
+                    record_non_suspending_failure("cannot-suspend")
+                }
+                _ => {}
+            }
+        }
+        if let Err(error) = self.worker.commit_deferred_settlement().await {
+            return self
+                .refused_terminal_entry(&error, trap_type, full_function_name)
+                .await;
+        }
+        let latest_status = self.worker.get_last_known_status().await;
+        let (decision, retry_policy_state) =
+            DurableWorkerCtx::<Ctx>::get_recovery_decision_on_trap_with_semantic(
+                policies,
+                &latest_status.current_retry_state,
+                trap_type,
+                full_function_name,
+            )
+            .await;
+        let terminal_decision =
+            ephemeral_terminal_decision(self.worker.agent_mode(), decision.clone());
+        let retry_policy_state = if terminal_decision != decision {
+            Some(
+                retry_policy_state
+                    .unwrap_or(RetryPolicyState::Terminal)
+                    .exhausted(),
+            )
+        } else {
+            retry_policy_state
+        };
+        self.settle(
+            full_function_name,
+            trap_type,
+            terminal_decision,
+            retry_policy_state,
+            on_give_up,
+        )
+        .await
+    }
+
+    async fn refused_terminal_entry(
+        &self,
+        error: &OplogError,
+        trap_type: &TrapType,
+        full_function_name: &str,
+    ) -> InvocationFailureDecision {
+        match terminal_entry_refusal(error) {
+            TerminalEntryRefusal::RecoveryRequired(error) => {
+                InvocationFailureDecision::Infrastructure(error)
+            }
+            TerminalEntryRefusal::OplogFailed(error) => {
+                if let Some(key) = self.key.filter(|_| !self.after_result) {
+                    self.worker.store_invocation_failure(&key, trap_type).await;
+                    self.worker.event_service().emit_invocation_finished(
+                        full_function_name,
+                        &key,
+                        self.was_live,
+                    );
+                }
+                InvocationFailureDecision::Infrastructure(error)
+            }
+            TerminalEntryRefusal::Unpublished => {
+                InvocationFailureDecision::Retry(RetryDecision::None)
+            }
+        }
+    }
+
+    async fn settle<F, Fut>(
+        &self,
+        full_function_name: &str,
+        trap_type: &TrapType,
+        decision: RetryDecision,
+        retry_policy_state: Option<RetryPolicyState>,
+        on_give_up: F,
+    ) -> InvocationFailureDecision
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let retry_policy_state =
+            drain_give_up_retry_state(self.after_result, &decision, retry_policy_state);
+        let FailureAttribution {
+            failed_invocation,
+            rejection,
+        } = failure_attribution(self.key, trap_type, self.after_result);
+        let entity_parent_start_index = self.entity_parent_start_index;
+        // A rejected invocation keeps its error as the result even if it never started.
+        let rejection_persisted = if let (
+            Some(idempotency_key),
+            TrapType::Error {
+                error, retry_from, ..
+            },
+        ) = (&failed_invocation, trap_type)
+            && rejection
+        {
+            let rejection_recorded = self
+                .oplog
+                .add_pair(
+                    OplogEntry::cancel_pending_invocation(*idempotency_key),
+                    Box::new({
+                        let error = error.clone();
+                        let retry_policy_state = retry_policy_state.clone();
+                        let retry_from = *retry_from;
+                        let invocation_id = *idempotency_key;
+                        move |_| {
+                            OplogEntry::error(
+                                entity_parent_start_index,
+                                OplogErrorKind::Invocation,
+                                Some(invocation_id),
+                                error,
+                                retry_from,
+                                retry_policy_state,
+                                None,
+                                None,
+                            )
+                        }
+                    }),
+                )
+                .await;
+            if let Err(error) = rejection_recorded {
+                if let OplogError::Fenced(fence) = error {
+                    self.worker
+                        .refused_by(crate::services::oplog::OplogRefusal::Fenced(fence));
+                    return InvocationFailureDecision::Retry(RetryDecision::None);
+                }
+                if matches!(error, OplogError::Payload(_) | OplogError::Maintenance(_)) {
+                    panic!("oplog write: {error}");
+                }
+                return self
+                    .refused_terminal_entry(&error, trap_type, full_function_name)
+                    .await;
+            }
+            if let Err(error) = self
+                .worker
+                .commit_oplog_and_update_state(CommitLevel::Always)
+                .await
+            {
+                return self
+                    .refused_terminal_entry(&error, trap_type, full_function_name)
+                    .await;
+            }
+            true
+        } else {
+            false
+        };
+
+        let oplog_entry = match trap_type {
+            TrapType::Interrupt(InterruptKind::EntityCancellation) => {
+                unreachable!("entity cancellation must settle at its invocation boundary")
+            }
+            TrapType::Interrupt(InterruptKind::Interrupt(_)) => Some(OplogEntry::interrupted()),
+            TrapType::Interrupt(InterruptKind::Suspend(_)) => Some(OplogEntry::suspend()),
+            TrapType::Interrupt(
+                InterruptKind::Jump | InterruptKind::Restart | InterruptKind::ShardLost,
+            ) => None,
+            TrapType::Exit => Some(OplogEntry::exited()),
+            TrapType::Error { .. } if rejection_persisted => None,
+            TrapType::Error { .. } if rejection => {
+                failed_invocation.map(OplogEntry::cancel_pending_invocation)
+            }
+            TrapType::Error {
+                error, retry_from, ..
+            } => Some(OplogEntry::error(
+                entity_parent_start_index,
+                OplogErrorKind::Invocation,
+                failed_invocation,
+                error.clone(),
+                *retry_from,
+                retry_policy_state,
+                None,
+                None,
+            )),
+        };
+        if let Some(entry) = oplog_entry
+            && let Err(error) = self.worker.add_and_commit_oplog(entry).await
+        {
+            return self
+                .refused_terminal_entry(&error, trap_type, full_function_name)
+                .await;
+        }
+        let latest_status = self.worker.get_last_known_status().await;
+        let giving_up = rejection
+            || matches!(
+                latest_status.status,
+                AgentStatus::Interrupted | AgentStatus::Exited
+            )
+            || decision == RetryDecision::None;
+        if giving_up {
+            on_give_up().await;
+            if self.after_result {
+                self.worker
+                    .store_queued_invocation_failures(self.key.as_ref(), trap_type)
+                    .await;
+            } else if let Some(key) = self.key {
+                self.worker.store_invocation_failure(&key, trap_type).await;
+                self.worker.event_service().emit_invocation_finished(
+                    full_function_name,
+                    &key,
+                    self.emit_live,
+                );
+            }
+        }
+        if rejection_persisted {
+            InvocationFailureDecision::Rejected
+        } else {
+            InvocationFailureDecision::Retry(decision)
+        }
+    }
+}
 
 /// Reads the recorded terminal of the invocation the loop replays from its open invocation
 /// anchor, while the background work of the invocation replays.
@@ -463,8 +856,26 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
+    fn trap_retry_policies(&mut self) -> TrapRetryPolicies {
+        let mut mutations = self.state.runtime_retry_policy_mutations.clone();
+        overlay_retry_policy_scopes(
+            &mut mutations,
+            &self.state.invocation_state().trap_retry_scopes,
+        );
+        let mut properties = RetryProperties::default();
+        self.state.enrich_retry_properties(&mut properties);
+        TrapRetryPolicies {
+            default: NamedRetryPolicy::default_from_config(&self.state.config.retry),
+            agent_config: self.state.agent_config_retry_policies(),
+            mutations,
+            environment: self.state.owned_agent_id.environment_id,
+            environment_state: self.state.environment_state_service.clone(),
+            properties,
+        }
+    }
+
     async fn get_recovery_decision_on_trap_with_semantic(
-        &mut self,
+        policies: &TrapRetryPolicies,
         retry_state_with_current_attempt: &HashMap<OplogIndex, RetryPolicyState>,
         trap_type: &TrapType,
         full_function_name: &str,
@@ -532,13 +943,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         // named retry policies. The synthesized default-from-config has
         // `Predicate::True` so resolution is guaranteed to find a match for
         // any properties this branch produces.
-        let named_retry_policies = self.state.guest_trap_retry_policies().await;
+        let named_retry_policies = policies.resolve().await;
 
         let mut properties = RetryContext::trap(
             Self::semantic_trap_type_name(error),
             Some(full_function_name),
         );
-        self.state.enrich_retry_properties(&mut properties);
+        for (key, value) in policies.properties.iter() {
+            properties.set(key.clone(), value.clone());
+        }
 
         // Status-code-keyed user policies are deliberately skipped here (no
         // `status-code` is present in trap context). The synthesized default
@@ -838,6 +1251,29 @@ impl<Ctx: WorkerCtx> StatusManagement for DurableWorkerCtx<Ctx> {
 }
 
 impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    pub(crate) fn primary_retry_point(&self) -> OplogIndex {
+        self.state.effective_retry_point()
+    }
+
+    pub(crate) fn defer_primary_failure(
+        &mut self,
+        name: String,
+        cause: DeferredPrimaryCause,
+        uses_streams: bool,
+    ) -> DeferredPrimaryFailure<Ctx> {
+        DeferredPrimaryFailure {
+            settlement: self.invocation_failure_settlement(),
+            policies: self.trap_retry_policies(),
+            retry_from: self
+                .invocation_anchor()
+                .unwrap_or(self.state.effective_retry_point()),
+            name,
+            cause,
+            uses_streams,
+            startup: false,
+        }
+    }
+
     /// Closes the invocation the loop runs at its terminal when the terminal is not recorded at
     /// the export's return, as `on_agent_invocation_settled` does at `AgentInvocationSettled`: a
     /// parked store task then cannot resume under the finished invocation and record after its
@@ -849,45 +1285,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
-    /// Ends an invocation whose failure, or the status after it, the oplog refused to record.
-    async fn refused_terminal_entry(
-        &mut self,
-        error: &OplogError,
-        trap_type: &TrapType,
-        full_function_name: &str,
-    ) -> InvocationFailureDecision {
-        match terminal_entry_refusal(error) {
-            // The storage did not answer: the entry can be stored, but the status after it does
-            // not read. The invocation stays pending, and the agent recovers from its oplog when
-            // the storage answers again.
-            TerminalEntryRefusal::RecoveryRequired(error) => {
-                InvocationFailureDecision::Infrastructure(error)
-            }
-            // The oplog failed for good, so the invocation fails here with the trap, and the
-            // agent stops with the error, which reaches the other waiting callers.
-            TerminalEntryRefusal::OplogFailed(error) => {
-                if let Some(idempotency_key) = self
+    fn invocation_failure_settlement(&self) -> InvocationFailureSettlement<Ctx> {
+        InvocationFailureSettlement {
+            worker: self.public_state.worker(),
+            oplog: self.state.oplog.clone(),
+            key: self.state.get_current_idempotency_key(),
+            after_result: self.state.result_recorded_at_return,
+            was_live: self.is_live(),
+            emit_live: self.is_live()
+                || self
                     .state
-                    .get_current_idempotency_key()
-                    .filter(|_| !self.state.result_recorded_at_return)
-                {
-                    self.public_state
-                        .worker()
-                        .store_invocation_failure(&idempotency_key, trap_type)
-                        .await;
-                    self.public_state.event_service().emit_invocation_finished(
-                        full_function_name,
-                        &idempotency_key,
-                        self.is_live(),
-                    );
-                }
-                InvocationFailureDecision::Infrastructure(error)
-            }
-            // Refused by a fence, the shard is lost: no failure is published for its invocation,
-            // which the shard's new owner runs.
-            TerminalEntryRefusal::Unpublished => {
-                InvocationFailureDecision::Retry(RetryDecision::None)
-            }
+                    .authoritative_replay_failure
+                    .load(Ordering::Acquire),
+            entity_parent_start_index: self.entity_parent_start_index(),
         }
     }
 }
@@ -988,8 +1398,6 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
         full_function_name: &str,
         trap_type: &TrapType,
     ) -> InvocationFailureDecision {
-        let current_idempotency_key = self.get_current_idempotency_key().await;
-
         // Deliberately above the dropped-call drain: that drain appends `Cancelled` entries, and a
         // lost shard's oplog belongs to another executor now. Like a durable `Restart` or `Jump`, a
         // `ShardLost` trap records nothing - not the drain, not an entry, not a status change - and
@@ -1042,238 +1450,27 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             };
         }
 
-        if let TrapType::Interrupt(kind) = trap_type {
-            self.public_state
-                .worker()
-                .acknowledge_invocation_interrupt(*kind)
-                .await;
-        }
         let retry_from = self
             .invocation_anchor()
             .unwrap_or(self.state.effective_retry_point());
-        let monthly_trap = self
-            .public_state
-            .worker()
-            .monthly_failure(trap_type, retry_from);
-        let trap_type = monthly_trap.as_ref().unwrap_or(trap_type);
-        let suspend_trap = ephemeral_suspend_trap(self.agent_mode(), trap_type, retry_from);
-        let trap_type = suspend_trap.as_ref().unwrap_or(trap_type);
-
-        if let TrapType::Error { error, .. } = trap_type {
-            match error {
-                AgentError::EphemeralSleepTooLong(_) => {
-                    record_non_suspending_failure("sleep-too-long")
-                }
-                AgentError::EphemeralFuelExhausted(_) => {
-                    record_non_suspending_failure("fuel-exhausted")
-                }
-                AgentError::EphemeralCannotSuspend(_) => {
-                    record_non_suspending_failure("cannot-suspend")
-                }
-                _ => {}
-            }
-        }
-
-        // A failure of the next invocation before its start (admission, lowering, scope card)
-        // decides with the retry state that the previous invocation's deferred
-        // `AgentInvocationSettled` clears, so that entry is committed and folded first.
-        if let Err(error) = self
-            .public_state
-            .worker()
-            .commit_deferred_settlement()
-            .await
-        {
-            return self
-                .refused_terminal_entry(&error, trap_type, full_function_name)
-                .await;
-        }
-        let latest_status_before = self.public_state.worker().get_last_known_status().await;
-        let (decision, retry_policy_state) = self
-            .get_recovery_decision_on_trap_with_semantic(
-                &latest_status_before.current_retry_state,
-                trap_type,
+        let policies = self.trap_retry_policies();
+        let settlement = self.invocation_failure_settlement();
+        settlement
+            .evaluate(
                 full_function_name,
+                trap_type,
+                retry_from,
+                &policies,
+                || async {
+                    self.state
+                        .loop_invocation_state_mut()
+                        .authority
+                        .reach_final_outcome();
+                    self.rederive_agent_effective_surface_from_wallet();
+                    self.clear_invocation_scope_card().await;
+                },
             )
-            .await;
-
-        let terminal_decision = ephemeral_terminal_decision(self.agent_mode(), decision.clone());
-        let retry_policy_state = if terminal_decision != decision {
-            Some(
-                retry_policy_state
-                    .unwrap_or(RetryPolicyState::Terminal)
-                    .exhausted(),
-            )
-        } else {
-            retry_policy_state
-        };
-        let decision = terminal_decision;
-
-        let after_result = self.state.result_recorded_at_return;
-        let retry_policy_state =
-            drain_give_up_retry_state(after_result, &decision, retry_policy_state);
-        let FailureAttribution {
-            failed_invocation,
-            rejection,
-        } = failure_attribution(current_idempotency_key, trap_type, after_result);
-
-        let entity_parent_start_index = self.entity_parent_start_index();
-        // A rejected invocation is recorded as its cancellation followed by the rejection error,
-        // so the status fold keeps the rejection as its result even when it never started.
-        let rejection_persisted = if let (
-            Some(idempotency_key),
-            TrapType::Error {
-                error, retry_from, ..
-            },
-        ) = (&failed_invocation, trap_type)
-            && rejection
-        {
-            let rejection_recorded = self
-                .state
-                .oplog
-                .add_pair(
-                    OplogEntry::cancel_pending_invocation(*idempotency_key),
-                    Box::new({
-                        let error = error.clone();
-                        let retry_policy_state = retry_policy_state.clone();
-                        let retry_from = *retry_from;
-                        let invocation_id = *idempotency_key;
-                        move |_| {
-                            OplogEntry::error(
-                                entity_parent_start_index,
-                                OplogErrorKind::Invocation,
-                                Some(invocation_id),
-                                error,
-                                retry_from,
-                                retry_policy_state,
-                                None,
-                                None,
-                            )
-                        }
-                    }),
-                )
-                .await;
-            if let Err(error) = rejection_recorded {
-                if let OplogError::Fenced(fence) = error {
-                    // The shard moved while this failure was being recorded. The fence retires the
-                    // agent exactly as the `ShardLost` arm above does: nothing further may be
-                    // written to an oplog that belongs to another executor now.
-                    self.public_state
-                        .worker()
-                        .refused_by(crate::services::oplog::OplogRefusal::Fenced(fence));
-                    return InvocationFailureDecision::Retry(RetryDecision::None);
-                }
-                if matches!(error, OplogError::Payload(_) | OplogError::Maintenance(_)) {
-                    panic!("oplog write: {error}");
-                }
-                return self
-                    .refused_terminal_entry(&error, trap_type, full_function_name)
-                    .await;
-            }
-            // Refused, like the add above.
-            if let Err(error) = self
-                .public_state
-                .worker()
-                .commit_oplog_and_update_state(CommitLevel::Always)
-                .await
-            {
-                return self
-                    .refused_terminal_entry(&error, trap_type, full_function_name)
-                    .await;
-            }
-            true
-        } else {
-            false
-        };
-
-        let oplog_entry = match trap_type {
-            TrapType::Interrupt(InterruptKind::EntityCancellation) => {
-                unreachable!("entity cancellation must settle at its invocation boundary")
-            }
-            TrapType::Interrupt(InterruptKind::Interrupt(_)) => Some(OplogEntry::interrupted()),
-            TrapType::Interrupt(InterruptKind::Suspend(_)) => Some(OplogEntry::suspend()),
-            TrapType::Interrupt(InterruptKind::Jump) => None,
-            TrapType::Interrupt(InterruptKind::Restart) => None,
-            // The oplog is the new owner's; a stale writer must leave no trace in it.
-            TrapType::Interrupt(InterruptKind::ShardLost) => None,
-            TrapType::Exit => Some(OplogEntry::exited()),
-            TrapType::Error { .. } if rejection_persisted => None,
-            TrapType::Error { .. } if rejection => {
-                failed_invocation.map(OplogEntry::cancel_pending_invocation)
-            }
-            TrapType::Error {
-                error, retry_from, ..
-            } => Some(OplogEntry::error(
-                entity_parent_start_index,
-                OplogErrorKind::Invocation,
-                failed_invocation,
-                error.clone(),
-                *retry_from,
-                retry_policy_state,
-                None,
-                None,
-            )),
-        };
-
-        if let Some(entry) = oplog_entry
-            && let Err(error) = self.public_state.worker().add_and_commit_oplog(entry).await
-        {
-            return self
-                .refused_terminal_entry(&error, trap_type, full_function_name)
-                .await;
-        };
-
-        let latest_status = self.public_state.worker().get_last_known_status().await;
-
-        let giving_up = rejection
-            || matches!(
-                latest_status.status,
-                AgentStatus::Interrupted | AgentStatus::Exited
-            )
-            || decision == RetryDecision::None;
-
-        if giving_up {
-            self.state
-                .loop_invocation_state_mut()
-                .authority
-                .reach_final_outcome();
-            self.rederive_agent_effective_surface_from_wallet();
-            self.clear_invocation_scope_card().await;
-            // Terminal worker failures also fail queued invocations. A rejected request completes
-            // only its own idempotency key so later queued work remains available. An invocation
-            // that recorded its result keeps it.
-            if after_result {
-                self.public_state
-                    .worker()
-                    .store_queued_invocation_failures(current_idempotency_key.as_ref(), trap_type)
-                    .await;
-            } else if let Some(idempotency_key) = self.state.get_current_idempotency_key() {
-                self.public_state
-                    .worker()
-                    .store_invocation_failure(&idempotency_key, trap_type)
-                    .await;
-
-                self.public_state.event_service().emit_invocation_finished(
-                    full_function_name,
-                    &idempotency_key,
-                    self.is_live()
-                        || self
-                            .state
-                            .authoritative_replay_failure
-                            .load(Ordering::Acquire),
-                );
-            }
-        }
-
-        debug!(
-            "Recovery decision for {trap_type:?} with {:?} retries: {:?}",
-            latest_status_before.current_retry_state, decision
-        );
-
-        if rejection_persisted {
-            InvocationFailureDecision::Rejected
-        } else {
-            InvocationFailureDecision::Retry(decision)
-        }
+            .await
     }
 
     async fn record_agent_method_failure(

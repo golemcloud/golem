@@ -310,7 +310,8 @@ golden tests pin each one.
 | `AgentId::durable_stream_fork` | environment, root ID, fork name (root's tag) | Durable Streams forks |
 | `AgentId::imported_phantom` | environment, type ID, stored 1.6 name | reserved for the 1.6 import of agents without a key; no caller yet |
 | `AgentId::ephemeral_invocation` / `ephemeral_proxy` / `durable_stream_session` | owner key, constructor, route session | ephemeral instances and `phantomAgent` route sessions only |
-| `AgentId::external_tool_owner` / `random_reserved` | reserved tag | native tool owners on a component; oplog processors |
+| `AgentId::standalone_tool_invocation` | environment, registered tool type ID, invocation UUID | standalone tool owners with the tool's registered type tag |
+| `AgentId::random_reserved` | random (reserved tag) | oplog processors only |
 
 Rules that follow from it:
 
@@ -416,8 +417,7 @@ without replacing an already published outcome. An active `Suspend` also becomes
 so a lowered memory limit or failed monthly monitor cannot leave a method suffix for constructor-only
 replay. Monthly capacity exhaustion retains its specific monthly error, and a monthly-policy outage
 keeps its `Monthly enforcement unavailable` reason. Idle and pre-method suspension remain safe:
-ordinary ephemeral agents keep their outer-loop `TryStop` unchanged;
-ephemeral external-tool owners also treat it as terminal. Startup retries before a Store exists
+ordinary ephemeral agents keep their outer-loop `TryStop` unchanged. Startup retries before a Store exists
 remain unchanged, except that a begun ephemeral agent interrupted by `Restart` or `Jump` before its
 Store exists terminates. A started method never runs again live.
 Replay starts from the chosen snapshot baseline
@@ -1339,11 +1339,18 @@ If normal archival already fenced the owner, lookup joins archival through cache
 resolves an observation-only owner from storage. Archive failure or cancellation rejects the lookup;
 it never grants access to the old poisoned producer or restarts the ephemeral invocation.
 
-Normal archival and explicit interruption share `Worker::quiesce_for_owner_retirement` under
-the owner-cleanup lock: stop execution, then retire the stream producer and drain that retirement
-and lifecycle/forwarding work, commit, then stop status writers. The producer is retired after the
-stop, so an interrupted streaming invocation records its session `Finished` while the stop unwinds
-it; only a lost shard fences the producer when the retirement is recorded, and writes no terminal.
+Owner retirement stops execution before retiring the stream producer, draining lifecycle and
+forwarding work, committing and stopping status writers. Ordinary API Interrupt acknowledges
+stopped execution and terminal establishment without waiting for transport capacity. Its existing
+owned retirement task keeps the cached generation and producer until admitted attachment
+projections finish pagination, nested mapping journals and detach. Queued-to-ready transitions
+transfer the projection lease; generic execution sessions and outward response consumption do not
+hold it. The task releases the owner-cleanup lock while waiting and rechecks ownership and deletion
+after reacquiring it. New projection admission closes at retirement. Normal ephemeral archival
+waits for both response and projection leases. Environment unload, lost shard, shutdown and actual
+producer poisoning can end projection waiting; destructive escalation latches before joining
+cleanup. A lost shard fences immediately and writes no terminal. Normal retirement never leaves an
+old writable projection behind after removing its cached generation.
 An interrupt queued while the Store is suspended reaches no guest; the invocation publishes it when
 it sets the Store running (`publish_interrupt_queued_before_running`), so a guest that blocks on a
 stream read still observes it. Only explicit interruption records a pending terminal interrupt.
@@ -4363,7 +4370,7 @@ attached forwarding plugins. With both snapshot exports they use `oplog_processo
 otherwise they use `default_snapshotting`. Snapshot lowering branches on the resolved owner:
 a processor passes an empty constructor record to load-snapshot, while an agent passes its
 recorded constructor parameters. A component agent missing those parameters fails owner
-resolution; an ephemeral external-tool owner cannot load a snapshot and has snapshotting disabled.
+resolution; a standalone tool owner cannot load a snapshot and has snapshotting disabled.
 Before sending a batch, the source commits its target,
 range and serialized delivery snapshot in `OplogProcessorCheckpoint`. The snapshot pins the
 installed plugin and source metadata, including the guest-visible status, revision, environment
@@ -4372,8 +4379,16 @@ state. Historical host indexes and processor checkpoints are excluded so snapsho
 grow with source history. Reconstruction reuses this snapshot rather than current source metadata, even
 when the plugin is no longer attached. Both local and remote ambiguous failures retain the recorded
 target: a missing response does not prove that admission failed. Confirmation clears the snapshot
-but retains `source_component_revision`; public rendering resolves the installation at that revision,
-even after an update removes it. Request equality still compares the full delivered request; it has no processor-specific exemption.
+but retains `source_component_revision`; public rendering resolves an agent's installation at that
+revision even after an update removes it. Standalone owners instead select installations from the
+full activation pinned in `Create.standalone_tool`: tool list then middleware occurrence lists,
+distinct grants with the first descriptor and parameters winning. New batches and locality recovery
+use that pin without component-plugin lookup; status sets record membership only. Pending execution
+also derives from the returned owner's winning Create pin, so Create-before-Pending recovery never
+rediscovers activation. Public standalone Create and confirmed checkpoints use the pin internally
+without exposing activation or secrets. Hosted entries stay with their agent's processors, and
+standalone activate/deactivate is refused. Request equality still compares the full delivered request;
+it has no processor-specific exemption.
 The batch caller is part of that request: the installed plugin's `installed_by` account as original
 and the source agent as immediate, both pinned by the delivery snapshot. The first batch also
 creates the processor owner, so its caller is the owner's recorded creator.

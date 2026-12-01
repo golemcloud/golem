@@ -2189,6 +2189,282 @@ async fn invalidated_pending_fill_can_be_replaced_when_cache_is_at_capacity() {
 
 #[test]
 #[timeout("30s")]
+async fn registry_rpc_keeps_operator_inspection_separate_from_agent_runtime() {
+    let upstream = Upstream::new().await;
+    let mut fixture = Fixture::new(&upstream).await;
+    let client = fixture.client().await;
+    let config = RegistryServiceConfig::default();
+    let operator = fixture
+        .services
+        .auth_service
+        .authenticate_token(
+            config.initial_accounts["root"]
+                .token
+                .as_ref()
+                .unwrap()
+                .clone(),
+        )
+        .await
+        .unwrap();
+    let AuthCtx::User(mut user) = operator else {
+        unreachable!()
+    };
+    user.account_roles.clear();
+    let recipient = RecipientPattern::Account {
+        account: user.account_email.clone(),
+    };
+    let grants = [
+        EnvironmentVerb::View,
+        EnvironmentVerb::ViewDeployment,
+        EnvironmentVerb::ViewTools,
+    ]
+    .into_iter()
+    .map(|verb| {
+        PermissionPattern::Environment(ClassPermissionPattern {
+            verb: Some(verb),
+            owner: EnvironmentOwnerPattern::Environment {
+                account: user.account_email.clone(),
+                application: ApplicationName("imports".into()),
+                environment: EnvironmentName("test".into()),
+            },
+            recipient: recipient.clone(),
+            resource: EnvironmentResourcePattern::Any,
+        })
+    })
+    .collect::<Vec<_>>();
+    user.effective_surface =
+        EffectiveSurface::from_grants(&grants, &[], &[], &[], &recipient).unwrap();
+    let operator = AuthCtx::User(user.clone());
+    let impersonation = AuthCtx::admin_impersonation(
+        AccountId::new(),
+        user.account_id,
+        user.account_email.clone(),
+        user.account_roles.clone(),
+        user.account_plan_id,
+        user.effective_surface.clone(),
+    );
+    let mut denied_operator = user;
+    denied_operator.account_roles.clear();
+    denied_operator.effective_surface = EffectiveSurface::from_grants(
+        &[],
+        &[],
+        &[],
+        &[],
+        &RecipientPattern::Account {
+            account: denied_operator.account_email.clone(),
+        },
+    )
+    .unwrap();
+    let AuthCtx::Agent(mut denied_agent) = fixture.auth.clone() else {
+        unreachable!()
+    };
+    denied_agent.effective_surface = denied_operator.effective_surface.clone();
+    for authorized in [operator, impersonation] {
+        for refresh in [false, true] {
+            upstream.reply(200, json!({"tools":[tool("operator-only")]}));
+            let observation = client
+                .resolve_mcp_import(&fixture.source, &authorized, refresh)
+                .await
+                .unwrap();
+            assert_eq!(names(&observation), ["operator-only"]);
+            let allocated = fixture
+                .services
+                .deployment_service
+                .list_environment_type_ids(fixture.source.environment_id)
+                .await
+                .unwrap();
+            assert_eq!(allocated.len(), 1);
+            let calls = upstream.count();
+            for denied in [
+                AuthCtx::User(denied_operator.clone()),
+                AuthCtx::Agent(denied_agent.clone()),
+                AuthCtx::System,
+            ] {
+                assert!(
+                    client
+                        .resolve_mcp_import(&fixture.source, &denied, refresh)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    upstream.count(),
+                    calls,
+                    "denial precedes dispatch even with cached inspection"
+                );
+                assert_eq!(
+                    fixture
+                        .services
+                        .deployment_service
+                        .list_environment_type_ids(fixture.source.environment_id)
+                        .await
+                        .unwrap(),
+                    allocated
+                );
+            }
+            assert!(
+                client
+                    .get_mcp_runtime_credential(&fixture.source, &authorized)
+                    .await
+                    .is_err(),
+                "inspection must not grant runtime credential authority"
+            );
+        }
+    }
+}
+
+#[test]
+#[timeout("30s")]
+async fn registry_rpc_allocates_only_successful_projected_tools_and_retains_ids() {
+    let upstream = Upstream::new().await;
+    let mut fixture = Fixture::new(&upstream).await;
+    let client = fixture.client().await;
+    let environment = fixture.source.environment_id;
+    let lookup = |name: &str| ToolName::try_from(name).unwrap();
+    assert!(
+        fixture
+            .services
+            .deployment_service
+            .resolve_tool_type_id(environment, &lookup("first-name"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fixture
+            .services
+            .deployment_service
+            .list_environment_type_ids(environment)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    upstream.reply(200, json!({"tools":[tool("First_Name")]}));
+    client
+        .resolve_mcp_import(&fixture.source, &fixture.auth, false)
+        .await
+        .unwrap();
+    let first = fixture
+        .services
+        .deployment_service
+        .resolve_tool_type_id(environment, &lookup("first-name"))
+        .await
+        .unwrap()
+        .unwrap();
+    for listed in [
+        vec![],
+        vec![tool("second")],
+        vec![tool("First_Name"), tool("second")],
+    ] {
+        upstream.reply(200, json!({"tools":listed}));
+        client
+            .resolve_mcp_import(&fixture.source, &fixture.auth, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .services
+                .deployment_service
+                .resolve_tool_type_id(environment, &lookup("first-name"))
+                .await
+                .unwrap(),
+            Some(first)
+        );
+    }
+    let rows = fixture
+        .services
+        .deployment_service
+        .list_environment_type_ids(environment)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|(kind, _, _)| *kind == golem_common::model::type_id::TypeIdKind::Tool)
+    );
+    upstream.reply(
+        200,
+        json!({"tools":[tool("Ambiguous_Name"), tool("ambiguous-name")]}),
+    );
+    let collisions = client
+        .resolve_mcp_import(&fixture.source, &fixture.auth, true)
+        .await
+        .unwrap();
+    assert!(collisions.tools.is_empty());
+    assert_eq!(collisions.diagnostics.len(), 2);
+    assert_eq!(
+        fixture
+            .services
+            .deployment_service
+            .list_environment_type_ids(environment)
+            .await
+            .unwrap(),
+        rows
+    );
+    for reply in [
+        json!({"invalid":"response"}),
+        json!({"tools":[tool("would-allocate"), tool("abcdefab-abcd-abcd-abcd-abcdefabcdef")]}),
+    ] {
+        upstream.reply(200, reply);
+        assert!(
+            client
+                .resolve_mcp_import(&fixture.source, &fixture.auth, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fixture
+                .services
+                .deployment_service
+                .list_environment_type_ids(environment)
+                .await
+                .unwrap(),
+            rows
+        );
+    }
+    // Exhaustion must roll back the whole batch, not retain its first new name.
+    fixture.pool.with_rw("mcp-allocation-test", "exhaust").execute(
+        sqlx::query("UPDATE environment_agent_type_ids SET type_id = $1 WHERE environment_id = $2 AND name = 'second'")
+            .bind(i64::from(u32::MAX - 1)).bind(environment.0),
+    ).await.unwrap();
+    upstream.reply(200, json!({"tools":[tool("new-a"), tool("new-b")]}));
+    assert!(
+        client
+            .resolve_mcp_import(&fixture.source, &fixture.auth, true)
+            .await
+            .is_err()
+    );
+    let exhausted = fixture
+        .services
+        .deployment_service
+        .list_environment_type_ids(environment)
+        .await
+        .unwrap();
+    assert_eq!(exhausted.len(), 2);
+    assert_eq!(
+        exhausted
+            .iter()
+            .map(|(_, name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["first-name", "second"]
+    );
+    upstream.reply(200, json!({"tools":[tool("First_Name")]}));
+    client
+        .resolve_mcp_import(&fixture.source, &fixture.auth, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .services
+            .deployment_service
+            .resolve_tool_type_id(environment, &lookup("first-name"))
+            .await
+            .unwrap(),
+        Some(first)
+    );
+}
+
+#[test]
+#[timeout("30s")]
 async fn registry_rpc_resolves_cold_cached_and_refreshed_observations_with_typed_errors() {
     let upstream = Upstream::new().await;
     let mut fixture = Fixture::with_http_limit(&upstream, 2).await;

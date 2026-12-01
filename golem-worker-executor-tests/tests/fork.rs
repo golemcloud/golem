@@ -1269,7 +1269,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .append_to_stream_slot(initial_append.clone())
         .await?
         .into_inner();
-    let Some(append_to_stream_slot_response::Result::Accepted(prefix)) = accepted.result else {
+    let Some(append_to_stream_slot_response::Result::Accepted(_)) = accepted.result else {
         anyhow::bail!("{accepted:?}");
     };
     let append_deadline = accepted.expiry_deadline_millis.unwrap();
@@ -1330,6 +1330,19 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         "{rejected:?}"
     );
     executor.interrupt(&source).await?;
+    let source_head = executor
+        .client
+        .clone()
+        .read_stream_slot(read_metadata(StreamSlotReadAdmission::Head as i32, None))
+        .await?
+        .into_inner()
+        .message()
+        .await?
+        .unwrap();
+    let Some(read_stream_slot_response::Result::Success(source_head)) = source_head.result else {
+        anyhow::bail!("{source_head:?}");
+    };
+    assert!(source_head.closed);
     executor.append_after_next_oplog_commit(&source.agent_id);
     let lost = executor
         .client
@@ -1369,10 +1382,15 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .append_to_stream_slot(source_append)
         .await?
         .into_inner();
-    assert!(matches!(
-        accepted.result,
-        Some(append_to_stream_slot_response::Result::Accepted(_))
-    ));
+    // Public interruption terminally fails the source session, not the fork's copied input.
+    assert!(
+        matches!(
+            accepted.result,
+            Some(append_to_stream_slot_response::Result::Closed(_))
+        ),
+        "source append after fork returned {accepted:?}"
+    );
+    assert_eq!(accepted.stream_closed, Some(true));
     // Live admission must be folded before any status-cache eviction or full oplog refold.
     let live_admissions = executor.export_fork_admissions(&source.agent_id).await?;
     assert_eq!(live_admissions.reservations.len(), 1);
@@ -1402,8 +1420,8 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     assert!(receipt.replayed);
     assert_ne!(receipt.invocation_key, created.invocation_key);
     assert_eq!(
-        receipt.fork_offset, prefix.offset,
-        "default tail must retain the first cut"
+        receipt.fork_offset, source_head.head_offset,
+        "default tail must retain the source head selected at first admission"
     );
     let admitted_after_restart = executor
         .export_fork_admission_records(&source.agent_id)
@@ -1425,7 +1443,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         Some(admitted_before_restart[0].credit_millis)
     );
     for (agent, expected) in [
-        (&source.agent_id, vec!["shared", "source-only"]),
+        (&source.agent_id, vec!["shared"]),
         (
             &target,
             vec!["shared", "fork-initial", "fork-second", "fork-writer"],
@@ -1761,9 +1779,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         "an expired target receipt must not be replayed: {retry_after_target_expiry:?}"
     );
 
-    // The agent starts one invocation at a time, and the open input of `session` keeps its
-    // `echo` running, so a later session of `source` stays queued and has no prepared slots.
-    // A following session that must start therefore runs on an agent of its own.
+    // A separate healthy agent keeps an input open for concurrent forks and queued expiry.
     let concurrent_source = executor
         .start_agent(
             &component.id,
@@ -1867,9 +1883,10 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         "{results:?}"
     );
 
-    // The open input of `session` keeps `source` busy, so this session stays queued until it
-    // expires. Its invocation never starts, so the expiry requests the cancellation of the
-    // invocation and has no streams to cancel.
+    // The concurrent session keeps its healthy owner busy, so this session stays queued until
+    // it expires. Its invocation never starts, so expiry requests invocation cancellation and
+    // has no streams to cancel.
+    let expiry_owner = &concurrent_source;
     let expired_session = Uuid::new_v4().to_string();
     let input = schema_value_to_proto_with_streams(
         SchemaValue::Record {
@@ -1888,7 +1905,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         }),
         creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
         invocation: Some(InvocationStart {
-            target: Some(crate::agent::id_target(&source)),
+            target: Some(crate::agent::id_target(expiry_owner)),
             constructor: None,
             component_id: None,
             environment_id: Some(component.environment_id.into()),
@@ -1914,7 +1931,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let expired = executor
-                .get_oplog(&source, OplogIndex::INITIAL)
+                .get_oplog(expiry_owner, OplogIndex::INITIAL)
                 .await?
                 .iter()
                 .any(|entry| {
@@ -1934,7 +1951,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     .await
     .map_err(|_| anyhow::anyhow!("scheduled stream expiry was not committed"))??;
     let expiry_records = executor
-        .get_oplog(&source, OplogIndex::INITIAL)
+        .get_oplog(expiry_owner, OplogIndex::INITIAL)
         .await?
         .iter()
         .filter_map(|entry| {
@@ -1958,7 +1975,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
         .clone()
         .read_stream_slot(ReadStreamSlotRequest {
             route_scope: "[\"environment\",\"1\",\"route\"]".into(),
-            agent_id: Some(source.agent_id.into()),
+            agent_id: Some(expiry_owner.agent_id.into()),
             environment_id: Some(component.environment_id.into()),
             auth_ctx: Some(AuthCtx::System.into()),
             session: expired_session.clone(),
@@ -2008,7 +2025,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
             }),
             creation_intent: StreamSessionCreationIntent::ExplicitPut as i32,
             invocation: Some(InvocationStart {
-                target: Some(crate::agent::id_target(&source)),
+                target: Some(crate::agent::id_target(expiry_owner)),
                 constructor: None,
                 component_id: None,
                 environment_id: Some(component.environment_id.into()),
@@ -2035,7 +2052,7 @@ async fn exported_fork_initial_content_and_receipt_survive_lost_resume_response(
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let expired = executor
-                .get_oplog(&source, OplogIndex::INITIAL)
+                .get_oplog(expiry_owner, OplogIndex::INITIAL)
                 .await?
                 .iter()
                 .any(|entry| {

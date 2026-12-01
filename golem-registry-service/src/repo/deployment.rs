@@ -76,6 +76,13 @@ mod type_ids;
 
 #[async_trait]
 pub trait DeploymentRepo: Send + Sync {
+    /// Retains discovered tool identities, serialized with deployment allocation.
+    async fn allocate_environment_tool_type_ids(
+        &self,
+        environment_id: Uuid,
+        names: Vec<ToolName>,
+    ) -> Result<(), DeployRepoError>;
+
     async fn list_environment_type_ids(
         &self,
         environment_id: Uuid,
@@ -331,6 +338,17 @@ impl<Repo: DeploymentRepo> LoggedDeploymentRepo<Repo> {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl<Repo: DeploymentRepo> DeploymentRepo for LoggedDeploymentRepo<Repo> {
+    async fn allocate_environment_tool_type_ids(
+        &self,
+        environment_id: Uuid,
+        names: Vec<ToolName>,
+    ) -> Result<(), DeployRepoError> {
+        self.repo
+            .allocate_environment_tool_type_ids(environment_id, names)
+            .instrument(Self::span_env(environment_id))
+            .await
+    }
+
     async fn list_environment_type_ids(
         &self,
         environment_id: Uuid,
@@ -885,6 +903,45 @@ impl DbDeploymentRepo<PostgresPool> {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl DeploymentRepo for DbDeploymentRepo<PostgresPool> {
+    async fn allocate_environment_tool_type_ids(
+        &self,
+        environment_id: Uuid,
+        names: Vec<ToolName>,
+    ) -> Result<(), DeployRepoError> {
+        self.with_tx_err("allocate_environment_tool_type_ids", |tx| {
+            async move {
+                // Take the same environment row lock as claim_http_routing_epoch before
+                // reading allocations. Discovery does not change HTTP routing state.
+                let result = tx.execute(
+                    sqlx::query("UPDATE environments SET http_routing_mutation_epoch = http_routing_mutation_epoch WHERE environment_id = $1 AND deleted_at IS NULL")
+                        .bind(environment_id),
+                ).await?;
+                if result.rows_affected() == 0 {
+                    return Err(anyhow::anyhow!("Environment {environment_id} not found").into());
+                }
+                let rows: Vec<(String, String, i64)> = tx.fetch_all_as(
+                    sqlx::query_as("SELECT kind, name, type_id FROM environment_agent_type_ids WHERE environment_id = $1")
+                        .bind(environment_id),
+                ).await?;
+                let stored = rows.into_iter().map(|(kind, name, id)| {
+                    Ok(((kind.parse().map_err(anyhow::Error::msg)?, name),
+                        TypeId::try_from(id).map_err(anyhow::Error::msg)?))
+                }).collect::<anyhow::Result<std::collections::BTreeMap<_, _>>>()?;
+                let allocations = type_ids::allocate_type_ids(
+                    &stored,
+                    names.into_iter().map(|name| (TypeIdKind::Tool, name.into_inner())),
+                ).map_err(|_| DeployRepoError::TypeIdSpaceExhausted)?;
+                for ((kind, name), id) in allocations {
+                    tx.execute(
+                        sqlx::query("INSERT INTO environment_agent_type_ids (environment_id, kind, name, type_id) VALUES ($1, $2, $3, $4)")
+                            .bind(environment_id).bind(kind.as_str()).bind(name).bind(i64::from(id)),
+                    ).await?;
+                }
+                Ok(())
+            }.boxed()
+        }).await
+    }
+
     async fn list_environment_type_ids(
         &self,
         environment_id: Uuid,

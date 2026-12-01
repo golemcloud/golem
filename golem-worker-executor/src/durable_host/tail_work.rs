@@ -552,6 +552,10 @@ mod context {
             })
         }
 
+        pub(crate) fn stream_runtime_teardown_signal(&self) -> Arc<AtomicBool> {
+            self.stream_runtime_teardown.clone()
+        }
+
         pub(crate) fn begin_stream_runtime_teardown(&self) {
             self.stream_runtime_teardown.store(true, Ordering::Release);
             self.schema_producers.revoke();

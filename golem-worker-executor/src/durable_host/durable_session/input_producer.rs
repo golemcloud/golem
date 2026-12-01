@@ -14,6 +14,26 @@
 
 use super::*;
 
+pub(crate) struct InputProducerTask<Ctx>(InputProducerTaskKind<Ctx>);
+
+enum InputProducerTaskKind<Ctx> {
+    Drop(Box<DurableInputDropTask>),
+    Admission(DurableInputLiveAdmission<Ctx>),
+}
+
+impl<Ctx: WorkerCtx> InputProducerTask<Ctx> {
+    pub(crate) async fn run<T: 'static, D: wasmtime::component::HasData + ?Sized>(
+        self,
+        access: &impl crate::durable_host::concurrent::DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> wasmtime::Result<()> {
+        match self.0 {
+            InputProducerTaskKind::Drop(task) => task.run_access(access, get_ctx).await,
+            InputProducerTaskKind::Admission(task) => task.run_access(access, get_ctx).await,
+        }
+    }
+}
+
 impl std::fmt::Debug for DroppedDurableInput {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -298,14 +318,13 @@ impl DroppedDurableInput {
 }
 
 impl DurableInputDropTask {
-    async fn run<Ctx: WorkerCtx>(self, accessor: &Accessor<Ctx>) -> wasmtime::Result<()> {
-        let result = cancel_dropped_durable_input_access(
-            accessor,
-            DurableWorkerCtxView::durable_ctx_mut,
-            &self.cancellation,
-        )
-        .await
-        .map_err(SessionError::from);
+    async fn run_access<T: 'static, D: wasmtime::component::HasData + ?Sized, Ctx: WorkerCtx>(
+        self,
+        accessor: &impl crate::durable_host::concurrent::DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+    ) -> wasmtime::Result<()> {
+        let result =
+            cancel_dropped_durable_input_access(accessor, get_ctx, &self.cancellation).await;
         let _ = self.result.send(result);
         Ok(())
     }
@@ -645,6 +664,36 @@ impl DurableInputProducer {
         finish: bool,
         guest_capacity: Option<usize>,
     ) -> Poll<wasmtime::Result<DurableInputItem>> {
+        let activity = store.runtime_activity();
+        let captured = store.data().durable_ctx().attribution.capture();
+        let mut task = None;
+        let result = self.poll_value_context(
+            cx,
+            store.data_mut().durable_ctx_mut(),
+            activity,
+            finish,
+            guest_capacity,
+            &mut task,
+        );
+        if let Some(task) = task {
+            store.as_context_mut().spawn(async move |store| {
+                captured
+                    .run(task.run(store, DurableWorkerCtxView::durable_ctx_mut))
+                    .await
+            })?;
+        }
+        result
+    }
+
+    fn poll_value_context<Ctx: WorkerCtx>(
+        &mut self,
+        cx: &mut Context<'_>,
+        ctx: &mut DurableWorkerCtx<Ctx>,
+        runtime_activity: Option<wasmtime::component::RuntimeActivityId>,
+        finish: bool,
+        guest_capacity: Option<usize>,
+        task: &mut Option<InputProducerTask<Ctx>>,
+    ) -> Poll<wasmtime::Result<DurableInputItem>> {
         let guest = guest_capacity.is_some();
         if self.finished {
             return Poll::Ready(Ok(DurableInputItem::Terminal(StreamResult::Dropped)));
@@ -655,7 +704,7 @@ impl DurableInputProducer {
                 self.pending = None;
                 self.pending_activity = None;
                 let (result, receiver) = oneshot::channel();
-                let task = DurableInputDropTask {
+                let drop_task = DurableInputDropTask {
                     cancellation: DroppedDurableInput {
                         streams: self.input.streams.clone(),
                         transport_stream_id: self.input.transport_stream_id,
@@ -665,14 +714,15 @@ impl DurableInputProducer {
                     },
                     result,
                 };
-                let captured = store.data().durable_ctx().attribution.capture();
-                store
-                    .as_context_mut()
-                    .spawn(async move |store| captured.run(task.run(store)).await)?;
+                *task = Some(InputProducerTask(InputProducerTaskKind::Drop(Box::new(
+                    drop_task,
+                ))));
                 self.pending_drop = Some(Box::pin(async move {
-                    receiver
-                        .await
-                        .map_err(|_| "durable input drop task ended without a result".to_string())?
+                    receiver.await.map_err(|_| {
+                        WorkerExecutorError::runtime(
+                            "durable input drop task ended without a result",
+                        )
+                    })?
                 }));
             }
             match self
@@ -684,7 +734,7 @@ impl DurableInputProducer {
             {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
-                    return Poll::Ready(Err(wasmtime::Error::from_anyhow(error.into_trap())));
+                    return Poll::Ready(Err(wasmtime::Error::from_anyhow(error.into())));
                 }
                 Poll::Ready(Ok(_)) => {
                     self.finished = true;
@@ -695,38 +745,34 @@ impl DurableInputProducer {
             }
         }
         if self.pending.is_none() {
-            if self.input.opens_source() && self.live_admission.is_none() {
-                let ctx = store.data().durable_ctx();
-                if !ctx.is_live() {
-                    if self.pending_past_a_completed_record
-                        && ctx.rejects_live_continuation_at_replay_tail()
-                    {
-                        // Nothing wakes this read: the body gives it up, as it did when it
-                        // was recorded.
-                        return Poll::Pending;
-                    }
-                    let observation = if guest {
-                        StreamConsumerObservation::Guest {
-                            parent_start_index: ctx.entity_parent_start_index(),
-                        }
-                    } else {
-                        StreamConsumerObservation::Host
-                    };
-                    let boundary = self.input.admission_refusal(observation)?;
-                    let (result, receiver) = oneshot::channel();
-                    let task = DurableInputLiveAdmission::<Ctx> {
-                        replay_state: ctx.state.replay_state.clone(),
-                        activity: ctx.tail_work_tracker().activity(),
-                        boundary,
-                        result,
-                        _ctx: PhantomData,
-                    };
-                    let captured = ctx.attribution.capture();
-                    store
-                        .as_context_mut()
-                        .spawn(async move |store| captured.run(task.run(store)).await)?;
-                    self.live_admission = Some(receiver);
+            if self.input.opens_source() && self.live_admission.is_none() && !ctx.is_live() {
+                if self.pending_past_a_completed_record
+                    && ctx.rejects_live_continuation_at_replay_tail()
+                {
+                    // Nothing wakes this read: the body gives it up, as it did when it
+                    // was recorded.
+                    return Poll::Pending;
                 }
+                let observation = if guest {
+                    StreamConsumerObservation::Guest {
+                        parent_start_index: ctx.entity_parent_start_index(),
+                    }
+                } else {
+                    StreamConsumerObservation::Host
+                };
+                let boundary = self.input.admission_refusal(observation)?;
+                let (result, receiver) = oneshot::channel();
+                let admission_task = DurableInputLiveAdmission::<Ctx> {
+                    replay_state: ctx.state.replay_state.clone(),
+                    activity: ctx.tail_work_tracker().activity(),
+                    boundary,
+                    result,
+                    _ctx: PhantomData,
+                };
+                *task = Some(InputProducerTask(InputProducerTaskKind::Admission(
+                    admission_task,
+                )));
+                self.live_admission = Some(receiver);
             }
             if let Some(admission) = &mut self.live_admission {
                 match Pin::new(admission).poll(cx) {
@@ -745,14 +791,7 @@ impl DurableInputProducer {
                     }
                 }
             }
-            let live_call = LiveCallPermit::new(
-                store
-                    .data_mut()
-                    .durable_ctx_mut()
-                    .state
-                    .live_host_call_counter(),
-            );
-            let ctx = store.data().durable_ctx();
+            let live_call = LiveCallPermit::new(ctx.state.live_host_call_counter());
             let suspension = ctx.runtime_suspension.as_ref().map(|runtime| {
                 let activity = Arc::new(OnceLock::new());
                 self.pending_activity = Some(activity.clone());
@@ -781,7 +820,7 @@ impl DurableInputProducer {
             ));
         }
         if let Some(binding) = &self.pending_activity
-            && let Some(activity) = store.runtime_activity()
+            && let Some(activity) = runtime_activity
         {
             // The receive can survive cancellation of its original native transfer.
             // Later reads must not bind it to a second activity.
@@ -823,6 +862,49 @@ impl DurableInputProducer {
             Some(bytes) => DurableInputItem::Bytes(bytes),
             None => DurableInputItem::Value(value),
         }))
+    }
+
+    /// Host reads use the same receive, replay admission and cancellation state machine as
+    /// the stream ABI. No Store or guest-delivery observer participates in a host observation.
+    pub(crate) async fn receive_host_chunk<
+        T: 'static,
+        D: wasmtime::component::HasData + ?Sized,
+        Ctx: WorkerCtx,
+    >(
+        &mut self,
+        context: &impl crate::durable_host::concurrent::DurableAccess<T, D>,
+        get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
+        mut spawn: impl FnMut(InputProducerTask<Ctx>) -> wasmtime::Result<()>,
+        finish: bool,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let item = std::future::poll_fn(|cx| {
+            let mut task = None;
+            let result = context.with(|mut access| {
+                self.poll_value_context(
+                    cx,
+                    get_ctx(access.data_mut()),
+                    context.runtime_activity(),
+                    finish,
+                    None,
+                    &mut task,
+                )
+            });
+            if let Some(task) = task {
+                spawn(task)?;
+            }
+            result
+        })
+        .await
+        .map_err(anyhow::Error::from)?;
+        match item {
+            DurableInputItem::Value(SchemaValue::U8(byte)) => Ok(Some(vec![byte])),
+            DurableInputItem::Bytes(bytes) => Ok(Some(bytes.to_vec())),
+            DurableInputItem::Value(_) => {
+                self.finished = true;
+                anyhow::bail!("tool stdin contains a non-byte value")
+            }
+            DurableInputItem::Terminal(_) => Ok(None),
+        }
     }
 }
 

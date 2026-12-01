@@ -41,7 +41,9 @@ impl PublicOplogEntryOps for PublicOplogEntry {
         agent_type_name: Option<&AgentTypeName>,
         component_revision: ComponentRevision,
         claims: ClaimVisibility,
+        pinned_plugins: Option<&[InstalledPlugin]>,
     ) -> Result<Self, String> {
+        let standalone = owner_kind == OwnerKind::StandaloneTool;
         let value = match value {
             golem_common::model::oplog::OplogEnrichmentEntry::CreateProjection {
                 timestamp,
@@ -80,10 +82,15 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .await
                     .map_err(|err| err.to_string())?;
 
-                let initial_plugins = metadata
-                    .metadata
-                    .owner_plugins(owner_kind, agent_type_name)
-                    .unwrap_or_default()
+                let plugins = if standalone {
+                    pinned_plugins.ok_or("standalone owner has no activation")?
+                } else {
+                    metadata
+                        .metadata
+                        .owner_plugins(owner_kind, agent_type_name)
+                        .unwrap_or_default()
+                };
+                let initial_plugins = plugins
                     .iter()
                     .filter(|&p| initial_active_plugins.contains(&p.environment_plugin_grant_id))
                     .cloned()
@@ -757,21 +764,25 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 last_batch_start,
                 ..
             } => {
-                let metadata = components
-                    .get_metadata(owner_component_id, Some(source_component_revision))
-                    .await
-                    .map_err(|err| err.to_string())?;
-
-                let plugin_installation = metadata
-                    .metadata
-                    .owner_plugins(owner_kind, agent_type_name)
-                    .and_then(|plugins| {
-                        plugins
-                            .iter()
-                            .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
-                    })
-                    .cloned()
-                    .ok_or("plugin not found in metadata".to_string())?;
+                let plugin_installation = if standalone {
+                    pinned_plugins
+                        .ok_or("standalone owner has no activation")?
+                        .iter()
+                        .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                        .cloned()
+                } else {
+                    components
+                        .get_metadata(owner_component_id, Some(source_component_revision))
+                        .await
+                        .map_err(|err| err.to_string())?
+                        .metadata
+                        .owner_plugins(owner_kind, agent_type_name)
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                        .cloned()
+                }
+                .ok_or("plugin not found in metadata".to_string())?;
 
                 let desc = make_plugin_installation_description(plugin_installation);
                 Ok(PublicOplogEntry::OplogProcessorCheckpoint(

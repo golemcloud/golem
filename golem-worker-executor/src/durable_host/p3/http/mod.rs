@@ -13,6 +13,8 @@
 // limitations under the License.
 
 mod host_types;
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) mod native_head_test_support;
 mod rebuild;
 mod replay;
 mod request_body;

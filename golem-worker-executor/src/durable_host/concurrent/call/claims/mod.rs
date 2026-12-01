@@ -553,7 +553,7 @@ impl<Pair: HostPayloadPair, P: DropPolicy> DurableCallSession<Pair, P> {
     /// The claim of [`Self::claim_replay_access_with_options`] once the call's identity is
     /// captured.
     pub(super) async fn claim_replay_identified<T, D, Ctx>(
-        store: &Accessor<T, D>,
+        store: &impl DurableAccess<T, D>,
         get_ctx: fn(&mut T) -> &mut DurableWorkerCtx<Ctx>,
         identity: AccessCallIdentity,
         function_type: DurableFunctionType,

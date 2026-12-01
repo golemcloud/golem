@@ -492,6 +492,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .await
             .map_err(|_| WorkerExecutorError::runtime("schema output task owner was discarded"))?
     }
+    pub(crate) fn notify_durable_stream_readers(&self) {
+        self.durable_stream_producer.changed().notify_waiters();
+    }
+
     /// Records a failed terminal for the invocation's durable stream session.
     pub async fn fail_durable_streaming_session(
         &self,
@@ -514,55 +518,85 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         idempotency_key: &InvocationId,
         result: Result<(), String>,
     ) -> Result<(), WorkerExecutorError> {
-        let Some(status) = self.durable_stream_session_status(idempotency_key).await? else {
-            return Ok(());
-        };
-        if status.finished.is_some() {
-            return Ok(());
+        let outcome = async {
+            let Some(status) = self.durable_stream_session_status(idempotency_key).await? else {
+                return Ok(());
+            };
+            if status.finished.is_some() {
+                return Ok(());
+            }
+            let Some(index) = status.prepared else {
+                return Ok(());
+            };
+            let StreamSessionRecord::Prepared(prepared) =
+                self.read_stream_session_record(index).await?
+            else {
+                return Err(WorkerExecutorError::runtime(
+                    "stream session index does not refer to Prepared",
+                ));
+            };
+            let result_mappings = match status.invocation_result {
+                Some(index) => match self.read_stream_session_record(index).await? {
+                    StreamSessionRecord::InvocationResult(record) => record.stream_mappings,
+                    _ => {
+                        return Err(WorkerExecutorError::runtime(
+                            "stream session index does not refer to InvocationResult",
+                        ));
+                    }
+                },
+                None => Vec::new(),
+            };
+            let mappings = prepared
+                .stream_mappings
+                .iter()
+                .chain(&result_mappings)
+                .cloned();
+            let producer = self.durable_stream_producer().await?;
+            let streams = StreamSession::open(
+                producer,
+                self.oplog.clone(),
+                StreamRegistrationInvocation::Local(prepared.attempt.session_key.idempotency_key),
+                mappings,
+            )
+            .await
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
+            .with_rpc(self.rpc())
+            .with_consumer_journal(self.durable_stream_consumer_journal())
+            .with_auth_ctx(self.durable_stream_consumer_auth_ctx()?);
+            match result {
+                Ok(()) => streams.complete_or_defer_for_forwarded_inputs().await,
+                Err(details) => streams.fail(details).await,
+            }
+            .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
+            Ok(())
         }
-        let Some(index) = status.prepared else {
-            return Ok(());
-        };
-        let StreamSessionRecord::Prepared(prepared) =
-            self.read_stream_session_record(index).await?
-        else {
-            return Err(WorkerExecutorError::runtime(
-                "stream session index does not refer to Prepared",
-            ));
-        };
-        let result_mappings = match status.invocation_result {
-            Some(index) => match self.read_stream_session_record(index).await? {
-                StreamSessionRecord::InvocationResult(record) => record.stream_mappings,
-                _ => {
-                    return Err(WorkerExecutorError::runtime(
-                        "stream session index does not refer to InvocationResult",
-                    ));
+        .await;
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(error @ WorkerExecutorError::OplogFenced { .. }) => Err(error),
+            Err(error) => {
+                let session_key = StreamInvocationId {
+                    callee_environment_id: self.owned_agent_id.environment_id,
+                    callee: self.owned_agent_id.agent_id,
+                    callee_fingerprint: self.initial_worker_metadata.fingerprint,
+                    idempotency_key: *idempotency_key,
+                };
+                let proof = StreamSession::has_committed_finished_for(
+                    self.oplog.as_ref(),
+                    self.durable_stream_consumer_journal().as_ref(),
+                    &session_key,
+                    &StreamRegistrationInvocation::Local(*idempotency_key),
+                )
+                .await;
+                match proof {
+                    Ok(true) => Ok(()),
+                    Err(fence @ SessionError::Fenced(_)) => {
+                        Err(fence.into_worker_executor_error(WorkerExecutorError::runtime))
+                    }
+                    _ => Err(error),
                 }
-            },
-            None => Vec::new(),
-        };
-        let mappings = prepared
-            .stream_mappings
-            .iter()
-            .chain(&result_mappings)
-            .cloned();
-        let streams = StreamSession::open(
-            self.durable_stream_producer().await?,
-            self.oplog.clone(),
-            StreamRegistrationInvocation::Local(prepared.attempt.session_key.idempotency_key),
-            mappings,
-        )
-        .await
-        .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?
-        .with_rpc(self.rpc())
-        .with_consumer_journal(self.durable_stream_consumer_journal())
-        .with_auth_ctx(self.durable_stream_consumer_auth_ctx()?);
-        match result {
-            Ok(()) => streams.complete_or_defer_for_forwarded_inputs().await,
-            Err(details) => streams.fail(details).await,
+            }
         }
-        .map_err(|error| error.into_worker_executor_error(WorkerExecutorError::runtime))?;
-        Ok(())
     }
     pub(in crate::worker) async fn recover_finished_durable_streaming_sessions(
         &self,

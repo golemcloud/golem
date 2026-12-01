@@ -137,6 +137,7 @@ pub(super) struct StandaloneFixture {
     pub environment: Arc<TestEnvironmentStateService>,
     pub effect_gate: Arc<NativeOrderEffectGate>,
     pub effects: Arc<AtomicUsize>,
+    pub owner_loads: Arc<AtomicUsize>,
     pub checkpoints: UnboundedReceiver<CrashCheckpointArrival>,
     pub promises: UnboundedReceiver<PromiseCheckpointArrival>,
     pub release_wakes: CancellationToken,
@@ -161,6 +162,16 @@ impl StandaloneFixture {
         provider: &PrecompiledComponent,
         caller: &PrecompiledComponent,
     ) -> anyhow::Result<StandaloneSetup> {
+        Self::start_with_environment(last_unique_id, deps, provider, caller, None).await
+    }
+
+    pub async fn start_with_environment(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        provider: &PrecompiledComponent,
+        caller: &PrecompiledComponent,
+        discovery: Option<Arc<dyn EnvironmentStateService>>,
+    ) -> anyhow::Result<StandaloneSetup> {
         let context = TestContext::new(last_unique_id);
         let environment = Arc::new(TestEnvironmentStateService::default());
         let effect_gate = Arc::new(NativeOrderEffectGate::default());
@@ -175,8 +186,10 @@ impl StandaloneFixture {
         let release_wakes = CancellationToken::new();
         let storage = Arc::new(std::sync::Mutex::new(None));
         let retention_insert = Arc::new(retention_storage::RetentionInsertGate::default());
+        let owner_loads = Arc::new(AtomicUsize::new(0));
+        let loads = owner_loads.clone();
         let overrides = TestExecutorOverrides {
-            environment_state_service: Some(environment.clone()),
+            environment_state_service: Some(discovery.unwrap_or_else(|| environment.clone())),
             wrap_scheduler_storage: Some(Arc::new({
                 let release = release_wakes.clone();
                 let storage = storage.clone();
@@ -197,8 +210,9 @@ impl StandaloneFixture {
             wrap_component_service: Some(Arc::new(move |inner| {
                 Arc::new(BaselineOwnerComponentService {
                     inner,
-                    owner_loads: Default::default(),
+                    owner_loads: loads.clone(),
                     http_port,
+                    plugins: Default::default(),
                     extra_env: BTreeMap::from([
                         ("CRASH_CHECKPOINT_PORT".into(), checkpoint_port.to_string()),
                         ("CRASH_CHECKPOINT_GATE_PORT".into(), gate_port.to_string()),
@@ -237,6 +251,7 @@ impl StandaloneFixture {
             environment,
             effect_gate,
             effects,
+            owner_loads,
             checkpoints,
             promises,
             release_wakes,

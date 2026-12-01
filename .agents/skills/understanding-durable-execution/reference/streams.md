@@ -467,6 +467,18 @@ does not distinguish close from drop. Session finalization closes unread inputs 
 before appending its `Finished` record. A stream failing locally does not fail sibling streams or the invocation
 (`tests/rpc.rs::stream_local_output_failure_does_not_fail_sibling_or_invocation`).
 
+Competing invocation finalizers can encounter a retired or poisoned producer after another
+finalizer committed the session's `Finished` record. The worker reads the locator from the persisted
+control projection, independently of status publication, and checks the matching session record
+without reopening the producer. A validated finish satisfies the
+existing finalization obligation; it does not clear producer poisoning or authorize execution
+again. Missing or invalid proof preserves the original failure. An observed shard fence always
+propagates, even when the finish is committed.
+
+An invocation failure drains its output pumps and input cancellations before sending
+`Finished(Failure)`. A failed drain aborts the attachment with the original typed worker error;
+it neither records a new session failure nor invents a stream terminal.
+
 The resident live bus carries `Item` or `Terminal { authored_by, terminal }`. It forwards the
 same typed terminal through projections and output drains. Consumer terminal observations retain
 the author as well as the outcome, so replaying a projection needs no producer lookup and keeps

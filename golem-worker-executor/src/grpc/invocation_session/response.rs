@@ -17,7 +17,7 @@ use super::{
     InvocationRejectionReason, InvocationResponse, InvocationSessionCompletion, InvocationStart,
     OplogError, SchemaValueStream, SessionError, StreamSession, ToolInvocationOutput,
     WorkerExecutionError, WorkerExecutorError, decode_recursive_stream_value, invocation_response,
-    invocation_session_completion, invocation_session_result, mpsc,
+    invocation_session_completion, invocation_session_result,
 };
 
 pub(super) async fn persisted_invocation_result(
@@ -78,7 +78,7 @@ pub(super) async fn persisted_result_and_finished(
 }
 
 pub(super) async fn send_attachment_revocation(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     revocation: Result<(), SessionError>,
 ) {
     match revocation {
@@ -99,7 +99,7 @@ pub(super) async fn send_attachment_revocation(
 }
 
 pub(super) async fn send_resumed_finished(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     result: Result<(), Vec<u8>>,
 ) {
     let outcome = match result {
@@ -165,7 +165,7 @@ pub(super) fn pre_acceptance_rejection_reason(
 }
 
 pub(super) async fn send_unvalidated_rejection(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     reason: InvocationRejectionReason,
     error: String,
     idempotency_key: Option<golem_schema::proto::golem::common::Uuid>,
@@ -189,7 +189,7 @@ pub(super) async fn send_unvalidated_rejection(
 }
 
 pub(super) async fn send_rejection(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     reason: InvocationRejectionReason,
     error: String,
     start: &InvocationStart,
@@ -198,7 +198,7 @@ pub(super) async fn send_rejection(
 }
 
 pub(super) async fn send_rejection_with_worker_error(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     reason: InvocationRejectionReason,
     error: String,
     worker_error: Option<WorkerExecutionError>,
@@ -226,7 +226,7 @@ pub(super) async fn send_rejection_with_worker_error(
 }
 
 async fn send_failure(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     kind: InvocationFailureKind,
     code: &str,
     message: String,
@@ -268,7 +268,7 @@ pub(super) fn rejection_worker_error(error: &SessionError) -> Option<WorkerExecu
         SessionError::Unreadable(unreadable) => {
             Some(WorkerExecutorError::from(unreadable.clone()).into())
         }
-        error @ SessionError::IncompleteOutput(_) => Some(
+        error @ (SessionError::IncompleteOutput(_) | SessionError::RecoveryRequired) => Some(
             error
                 .clone()
                 .into_worker_executor_error(WorkerExecutorError::runtime)
@@ -278,11 +278,10 @@ pub(super) fn rejection_worker_error(error: &SessionError) -> Option<WorkerExecu
     }
 }
 
-/// Finishes the session on a failure the protocol reports as text. A refused oplog write is not
-/// one: it goes out as the worker error it is, which the worker service reads as a routing miss
-/// and retries on the shard's new owner.
+/// A protocol failure finishes the session. Infrastructure failures abort the attachment:
+/// its poisoned producer cannot certify the stream terminals required by `Finished`.
 pub(super) async fn send_protocol_failure(
-    responses: &mpsc::Sender<InvocationResponse>,
+    responses: &super::InvocationSessionSender,
     error: impl Into<SessionError>,
 ) {
     match error.into() {
@@ -296,7 +295,7 @@ pub(super) async fn send_protocol_failure(
         SessionError::Unreadable(unreadable) => {
             send_worker_failure(responses, WorkerExecutorError::from(unreadable)).await
         }
-        error @ SessionError::IncompleteOutput(_) => {
+        error @ (SessionError::IncompleteOutput(_) | SessionError::RecoveryRequired) => {
             send_worker_failure(
                 responses,
                 error.into_worker_executor_error(WorkerExecutorError::runtime),
@@ -316,10 +315,36 @@ pub(super) async fn send_protocol_failure(
     }
 }
 
-pub(super) async fn send_worker_failure(
-    responses: &mpsc::Sender<InvocationResponse>,
+pub(super) async fn abort_worker_failure(
+    responses: &super::InvocationSessionSender,
     error: WorkerExecutorError,
 ) {
+    use prost::Message;
+    let status: tonic::Status = error.clone().into();
+    let details = WorkerExecutionError::from(error).encode_to_vec();
+    responses
+        .abort(tonic::Status::with_details(
+            status.code(),
+            status.message(),
+            details.into(),
+        ))
+        .await;
+}
+
+pub(super) async fn send_worker_failure(
+    responses: &super::InvocationSessionSender,
+    error: WorkerExecutorError,
+) {
+    if matches!(
+        error,
+        WorkerExecutorError::ShardingNotReady
+            | WorkerExecutorError::OplogFenced { .. }
+            | WorkerExecutorError::OplogFailed { .. }
+            | WorkerExecutorError::RecoveryRequired { .. }
+    ) {
+        abort_worker_failure(responses, error).await;
+        return;
+    }
     let message = error.to_string();
     send_failure(
         responses,
