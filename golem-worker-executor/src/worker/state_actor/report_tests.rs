@@ -235,7 +235,8 @@ async fn failed_primary_reports_detach_before_same_key_admission_and_keep_storag
                     context.trace_id.clone(),
                     context.trace_states.clone(),
                     context.to_oplog_data(),
-                );
+                Default::default(),
+);
                 let append = || async {
                     actor
                         .append_invocation_if_version(
@@ -699,11 +700,13 @@ async fn old_invocation_result_index_preserves_authoritative_read_errors() {
                         context.trace_id.clone(),
                         context.trace_states.clone(),
                         context.to_oplog_data(),
+                        Default::default(),
                     ))
                     .await
                     .unwrap();
                 oplog
                     .add(OplogEntry::AgentInvocationStarted {
+                        ancestors: Default::default(),
                         timestamp: Timestamp::now_utc(),
                         invocation_id,
                         operation: Box::new(operation),

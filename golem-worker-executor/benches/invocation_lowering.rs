@@ -168,6 +168,7 @@ fn method_input_value() -> SchemaValue {
 
 fn agent_method_invocation() -> AgentInvocation {
     AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: InvocationId(uuid::Uuid::from_u128(1)),
         method_name: METHOD_NAME.to_string(),
         input: method_input_value().try_into().unwrap(),

@@ -188,7 +188,7 @@ Each item below becomes a token, or is removed completely where the item says so
 
 - customer values in invocations, RPC calls, host calls (every request and response field that table A does not name), stream records, tool, MCP and entity inputs and outputs, and log messages and their context;
 - `env` and config values (the names stay, B1);
-- idempotency keys, invocation IDs, trace and span IDs, trace states, span links and attributes, card, transfer and transaction IDs, entity names, tool names and command paths, retry policy names, predicates and policies, filesystem snapshot names, plugins, the invocation context and the wallet pin;
+- idempotency keys, invocation IDs, trace and span IDs, trace states, span links and attributes, card, transfer and transaction IDs, entity names, tool names and command paths, retry policy names, predicates and policies, filesystem snapshot names, plugins, the invocation context, the wallet pin and the call-tree ancestry;
 - resource IDs, consumed fuel, retry priorities and other numbers that Golem writes into the entries: these are `scalar` nodes with `golem:` tokens, so `--keep-scalars` shows them;
 - error free text (see [Errors](#errors));
 - snapshot data and the data of snapshot-based updates: removed completely, the MIME type and the size stay;

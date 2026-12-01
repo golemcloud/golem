@@ -937,6 +937,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
             stderr,
             activation,
             invocation_context,
+            ancestors,
             caller,
             scope_card,
         } => {
@@ -954,6 +955,7 @@ fn replace_streams_for_persistence(invocation: AgentInvocation) -> AgentInvocati
                 stderr,
                 activation,
                 invocation_context,
+                ancestors,
                 caller,
                 scope_card,
             }

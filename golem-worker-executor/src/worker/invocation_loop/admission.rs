@@ -158,6 +158,7 @@ mod tests {
 
     fn pending(index: u64, not_before: Option<u64>) -> PendingInvocationRef {
         PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::from(1000),
             not_before: not_before.map(Timestamp::from),
             oplog_index: OplogIndex::from_u64(index),

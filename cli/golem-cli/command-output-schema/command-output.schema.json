@@ -7315,6 +7315,16 @@
       },
       "additionalProperties": false
     },
+    "PublicAgentAncestors": {
+      "type": "object",
+      "required": ["agentId", "invocationIds", "agentWork"],
+      "properties": {
+        "agentId": { "$ref": "#/definitions/AgentId" },
+        "invocationIds": { "type": "array", "items": { "type": "string" } },
+        "agentWork": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
     "PublicInvocationWalletPin": {
       "type": "object",
       "required": ["walletToken", "scopeCardId"],
@@ -7912,12 +7922,13 @@
     },
     "PublicOplogEntryAgentInvocationStarted": {
       "type": "object",
-      "required": ["type", "timestamp", "invocation", "walletPin"],
+      "required": ["type", "timestamp", "invocation", "walletPin", "ancestors"],
       "properties": {
         "type": { "const": "AgentInvocationStarted" },
         "timestamp": { "type": "string" },
         "invocation": { "$ref": "#/definitions/PublicAgentInvocation" },
-        "walletPin": { "$ref": "#/definitions/PublicInvocationWalletPin" }
+        "walletPin": { "$ref": "#/definitions/PublicInvocationWalletPin" },
+        "ancestors": { "type": "array", "items": { "$ref": "#/definitions/PublicAgentAncestors" } }
       },
       "additionalProperties": false
     },
@@ -8002,8 +8013,8 @@
     },
     "PublicOplogEntryPendingAgentInvocation": {
       "type": "object",
-      "required": ["type", "timestamp", "invocation"],
-      "properties": { "type": { "const": "PendingAgentInvocation" }, "timestamp": { "type": "string" }, "invocation": { "$ref": "#/definitions/PublicAgentInvocation" }, "notBefore": { "type": ["string", "null"] } },
+      "required": ["type", "timestamp", "invocation", "ancestors"],
+      "properties": { "type": { "const": "PendingAgentInvocation" }, "timestamp": { "type": "string" }, "invocation": { "$ref": "#/definitions/PublicAgentInvocation" }, "notBefore": { "type": ["string", "null"] }, "ancestors": { "type": "array", "items": { "$ref": "#/definitions/PublicAgentAncestors" } } },
       "additionalProperties": false
     },
     "PublicOplogEntryPendingUpdate": {

@@ -2756,6 +2756,7 @@ async fn a_processor_batch_holds_no_user_claims_and_the_stored_oplog_keeps_them(
         authenticated_at: Timestamp::now_utc(),
     }));
     let report = OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation_id: uuid::Uuid::from_u128(0x1).into(),
         operation: Box::new(

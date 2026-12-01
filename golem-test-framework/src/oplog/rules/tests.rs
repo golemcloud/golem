@@ -31,6 +31,7 @@ use test_r::test;
 
 fn started() -> PublicOplogEntry {
     PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+        ancestors: Default::default(),
         timestamp: Timestamp::now_utc(),
         invocation: PublicAgentInvocation::SaveSnapshot(SaveSnapshotParameters {
             caller: PublicCaller::new(&Caller::anonymous(), ClaimVisibility::Hidden),

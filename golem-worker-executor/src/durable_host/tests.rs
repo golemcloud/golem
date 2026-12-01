@@ -700,6 +700,7 @@ fn a_give_up_after_the_result_records_an_exhausted_retry_state() {
             (
                 index(1),
                 OplogEntry::AgentInvocationStarted {
+                    ancestors: Default::default(),
                     timestamp: Timestamp::now_utc(),
                     invocation_id: key,
                     operation: Box::new(
@@ -2515,6 +2516,7 @@ fn shard_assignment_recovery_restarts_idle_workers_with_pending_invocations() {
         ..AgentStatusRecord::default()
     };
     status.pending_invocations.push(PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,
@@ -2571,6 +2573,7 @@ fn shard_assignment_recovery_preserves_explicit_interrupt_with_pending_work() {
     assert!(!should_restart_after_shard_assignment_change(&status));
 
     status.pending_invocations.push(PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::now_utc(),
         not_before: None,
         oplog_index: OplogIndex::INITIAL,

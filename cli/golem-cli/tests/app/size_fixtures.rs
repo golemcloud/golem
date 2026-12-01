@@ -1812,6 +1812,7 @@ fn first_call_oplog_requires_complete_network_free_evidence() {
         wrap(
             2,
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                ancestors: Default::default(),
                 timestamp: Timestamp::from(0),
                 invocation: PublicAgentInvocation::ProcessOplogEntries(
                     ProcessOplogEntriesParameters {

@@ -167,6 +167,7 @@ async fn routed_stream_session(
             TraceId::generate(),
             vec![],
             vec![],
+            Default::default(),
         ))
         .await
         .unwrap();

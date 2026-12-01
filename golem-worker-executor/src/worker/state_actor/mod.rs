@@ -1978,6 +1978,7 @@ mod tests {
 
     fn pending_invocation(key: InvocationId) -> PendingInvocationRef {
         PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             oplog_index: OplogIndex::INITIAL,

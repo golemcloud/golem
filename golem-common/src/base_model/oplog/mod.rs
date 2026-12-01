@@ -19,6 +19,8 @@ pub(crate) mod public_types;
 mod replay_divergence;
 pub mod secret;
 
+#[cfg(feature = "full")]
+use crate::base_model::InvocationAncestors;
 use crate::base_model::agent::{AgentMode, AgentTypeName, OwnerKind};
 use crate::base_model::caller::PublicCaller;
 use crate::base_model::component::ComponentRevision;
@@ -204,10 +206,12 @@ oplog_entry! {
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
             wallet_pin: Box<InvocationWalletPin>,
+            ancestors: Box<InvocationAncestors>,
         }
         public {
             invocation: PublicAgentInvocation,
             wallet_pin: PublicInvocationWalletPin,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// The export of a method whose result type contains streams returned, before its drain ended.
@@ -369,10 +373,12 @@ oplog_entry! {
             trace_id: TraceId,
             trace_states: Vec<String>,
             invocation_context: Vec<SpanData>,
+            ancestors: Box<InvocationAncestors>,
         }
         public {
             invocation: PublicAgentInvocation,
             not_before: Option<Timestamp>,
+            ancestors: Vec<PublicAgentAncestors>,
         }
     },
     /// An update request arrived and will be applied as soon the worker restarts

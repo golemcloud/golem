@@ -5692,6 +5692,7 @@ async fn entries_with_small_payload(_tracing: &Tracing) {
     let entry2 = oplog
         .add_agent_invocation_started(
             AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: invocation_id,
                 method_name: "f2".to_string(),
                 allow_streams: false,
@@ -6012,6 +6013,7 @@ async fn invocation_start_records_executing_context_for_processor_and_method(_tr
             caller: golem_common::model::caller::Caller::anonymous(),
         },
         AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: InvocationId(Uuid::new_v4()),
             method_name: "run".to_string(),
             allow_streams: false,
@@ -6118,6 +6120,7 @@ async fn owned_invocation_payload_upload_failure_writes_no_entry(_tracing: &Trac
     let result = oplog
         .add_agent_invocation_started_with_index(
             AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: InvocationId(Uuid::new_v4()),
                 method_name: "large-input".to_string(),
                 allow_streams: false,
@@ -6216,6 +6219,7 @@ async fn external_payload_indeterminate_append_survives_cold_takeover(_tracing: 
             context.trace_id,
             context.trace_states,
             spans,
+            Default::default(),
         )
         .rounded();
         let second = old.add(pending.clone()).await.unwrap();
@@ -6581,6 +6585,20 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
         assert_eq!(uploads, usize::from(inline_limit == 1));
         let pending_context = InvocationContextStack::fresh_rounded();
         let pending_spans = pending_context.to_oplog_data();
+        let ancestors: golem_common::base_model::InvocationAncestors = [
+            (
+                owned.agent_id(),
+                golem_common::base_model::AncestorInvocation::AgentWork,
+            ),
+            (
+                AgentId::from_parts(3, 9),
+                golem_common::base_model::AncestorInvocation::Invocation(InvocationId(
+                    Uuid::from_u128(77),
+                )),
+            ),
+        ]
+        .into_iter()
+        .collect();
         let pending = oplog
             .add(OplogEntry::pending_agent_invocation(
                 None,
@@ -6590,6 +6608,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
                 pending_context.trace_id,
                 pending_context.trace_states,
                 pending_spans,
+                Box::new(ancestors.clone()),
             ))
             .await
             .unwrap();
@@ -6599,6 +6618,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
         let OplogEntry::PendingAgentInvocation {
             operation: pending_operation,
             payload,
+            ancestors: pending_ancestors,
             ..
         } = service
             .read_exact(&owned, AgentMode::Durable, pending, 1)
@@ -6610,6 +6630,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
             panic!("missing committed Pending")
         };
         assert_eq!(*pending_operation, operation);
+        assert_eq!(*pending_ancestors, ancestors);
         assert_eq!(
             oplog
                 .download_request(operation.clone(), payload.clone())
@@ -6626,6 +6647,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
                 payload.clone(),
                 executing_context.clone(),
                 pin.clone(),
+                *pending_ancestors,
             )
             .await
             .unwrap();
@@ -6640,6 +6662,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
             payload: recorded,
             trace_id,
             wallet_pin,
+            ancestors: started_ancestors,
             ..
         } = service
             .read_exact(&owned, AgentMode::Durable, started, 1)
@@ -6655,6 +6678,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
         assert_eq!(idempotency_key, key);
         assert_eq!(trace_id, executing_context.trace_id);
         assert_eq!(*wallet_pin, pin);
+        assert_eq!(*started_ancestors, ancestors);
         assert_eq!(
             oplog
                 .download_request(operation.clone(), recorded.clone())
@@ -6669,6 +6693,7 @@ async fn pending_and_started_share_payload_across_cold_reads(_tracing: &Tracing)
                 recorded.clone(),
                 executing_context,
                 invocation_wallet_pin(),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -6747,6 +6772,7 @@ async fn entries_with_large_payload(_tracing: &Tracing) {
     let entry2 = oplog
         .add_agent_invocation_started(
             AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: invocation_id,
                 method_name: "f2".to_string(),
                 allow_streams: false,

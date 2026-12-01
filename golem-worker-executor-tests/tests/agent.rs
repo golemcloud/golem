@@ -1347,6 +1347,7 @@ async fn constructor_failure_refuses_admission_on_an_already_acquired_worker(
         let before = executor.stored_oplog(&worker_id.agent_id).await;
         for scheduled in [false, true] {
             let invocation = AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: InvocationId(uuid::Uuid::new_v4()),
                 method_name: "value".to_string(),
                 allow_streams: false,

@@ -1,10 +1,10 @@
 use super::*;
 use golem_common::base_model::oplog::QueuedCardEventTransfer;
-use golem_common::model::InvocationId;
 use golem_common::model::card::{
     SourceCardTransferConfirmed, SourceCardTransferIndex, SourceCardTransferRecords,
     SourceCardTransferStarted, SourceCardTransferState, StoredCard,
 };
+use golem_common::model::{AgentId, InvocationId};
 
 pub(super) fn calculate_revoked_cards(
     mut revoked_cards: HashSet<golem_common::model::card::CardId>,
@@ -41,6 +41,7 @@ pub(super) fn calculate_revoked_cards(
 /// payload stays in the oplog and is hydrated on demand by the paths that execute the invocation.
 pub(super) fn calculate_pending_invocations(
     initial: Vec<PendingInvocationRef>,
+    agent_id: Option<&AgentId>,
     steps: &BTreeMap<OplogIndex, UpdateStep>,
     entries: &BTreeMap<OplogIndex, OplogEntry>,
 ) -> Vec<PendingInvocationRef> {
@@ -56,6 +57,7 @@ pub(super) fn calculate_pending_invocations(
                     timestamp,
                     not_before,
                     invocation_id: idempotency_key,
+                    ancestors,
                     ..
                 } => {
                     // A manual update is the only invocation variant without a semantic
@@ -76,6 +78,9 @@ pub(super) fn calculate_pending_invocations(
                         idempotency_key,
                         manual_update_target_revision,
                         operation: request_operation(entry),
+                        ancestors_here: agent_id
+                            .map(|agent_id| ancestors.on(agent_id).cloned().collect())
+                            .unwrap_or_default(),
                     });
                 }
                 OplogEntry::AgentInvocationStarted {

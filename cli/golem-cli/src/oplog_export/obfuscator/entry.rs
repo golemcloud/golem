@@ -1282,12 +1282,14 @@ impl Walker<'_, '_> {
                     .build()
             }
             PublicOplogEntry::AgentInvocationStarted(AgentInvocationStartedParams {
+                ancestors,
                 timestamp: _,
                 invocation,
                 wallet_pin,
             }) => Fields::new()
                 .add("invocation", self.invocation(invocation))
                 .add("walletPin", self.tok(wallet_pin))
+                .add("ancestors", self.tok_list(ancestors))
                 .build(),
             PublicOplogEntry::AgentInvocationReturned(AgentInvocationReturnedParams {
                 timestamp: _,
@@ -1371,12 +1373,14 @@ impl Walker<'_, '_> {
                 .add("restoredRevision", number(restored_revision.get()))
                 .build(),
             PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+                ancestors,
                 timestamp: _,
                 invocation,
                 not_before,
             }) => Fields::new()
                 .add("invocation", self.invocation(invocation))
                 .opt("notBefore", not_before.as_ref().map(|t| self.datetime(t)))
+                .add("ancestors", self.tok_list(ancestors))
                 .build(),
             PublicOplogEntry::PendingUpdate(PendingUpdateParams {
                 timestamp: _,

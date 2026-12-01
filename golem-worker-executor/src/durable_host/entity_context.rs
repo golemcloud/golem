@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::caller::{Caller, Principal};
 
 impl PrimaryInvocationBody {
@@ -137,13 +138,15 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
     }
 
     /// Installs the caller of the export call the invocation loop runs. Removing it also removes
-    /// the tool that a running middleware layer wraps.
+    /// the tool that a running middleware layer wraps and the call-tree ancestry.
     pub(crate) fn set_invocation_caller(&mut self, caller: Option<Caller>) {
-        let state = self.state.loop_invocation_state_mut();
-        if caller.is_none() {
-            state.middleware_wrapped_tool = None;
-        }
-        state.caller = caller;
+        self.state.loop_invocation_state_mut().set_caller(caller);
+    }
+
+    /// Installs the call-tree ancestry of the running export call. It goes with the caller:
+    /// clearing the caller clears it, so agent-level work never inherits an invocation's map.
+    pub(crate) fn set_invocation_ancestors(&mut self, ancestors: InvocationAncestors) {
+        self.state.loop_invocation_state_mut().ancestors = ancestors;
     }
 
     /// Installs the tool that the running middleware layer wraps, whose identity the layer's own

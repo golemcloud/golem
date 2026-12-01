@@ -371,6 +371,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             method_name,
             allow_streams: true,
             input: super::invocation_session::capture_method_input(&request)?,
+            ancestors: Default::default(),
             invocation_context: from_proto_invocation_context(&request.context)
                 .limit_depth(worker.config().limits.max_invocation_context_stack_depth),
             caller: request.caller()?,

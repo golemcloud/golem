@@ -529,6 +529,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 trace_states,
                 invocation_context,
                 wallet_pin,
+                ancestors,
             } => {
                 let invocation_payload = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)
@@ -547,6 +548,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     idempotency_key,
                     invocation_payload,
                     invocation_context_stack,
+                    (*ancestors).clone(),
                 );
                 let public_invocation = agent_invocation_to_public(
                     components.clone(),
@@ -566,6 +568,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                             wallet_token: wallet_pin.wallet_token,
                             scope_card_id: wallet_pin.scope_card_id,
                         },
+                        ancestors: ancestors.to_public(),
                     },
                 ))
             }
@@ -720,6 +723,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 trace_id,
                 trace_states,
                 invocation_context,
+                ancestors,
             } => {
                 let invocation_payload = oplog_service
                     .download_payload(owned_agent_id, agent_mode, payload)
@@ -738,6 +742,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     idempotency_key,
                     invocation_payload,
                     invocation_context_stack,
+                    (*ancestors).clone(),
                 );
                 let public_invocation = agent_invocation_to_public(
                     components.clone(),
@@ -754,6 +759,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         timestamp,
                         not_before,
                         invocation: public_invocation,
+                        ancestors: ancestors.to_public(),
                     },
                 ))
             }

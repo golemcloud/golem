@@ -369,6 +369,7 @@ fn future_invocations_do_not_block_ready_work_or_idle() {
     use super::{AgentStatusRecord, PendingInvocationRef, ResidentQueue, SelectedWork};
     let deadline = Timestamp::from(2000);
     let future = PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::from(1000),
         not_before: Some(deadline),
         oplog_index: OplogIndex::from_u64(3),
@@ -430,6 +431,7 @@ fn a_busy_period_answers_reads_and_admits_nothing_while_an_update_waits() {
     );
     let running = Occupancy::Running(std::num::NonZeroUsize::new(1).unwrap());
     let call = PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::from(1000),
         not_before: None,
         oplog_index: OplogIndex::from_u64(3),

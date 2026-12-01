@@ -149,6 +149,7 @@ impl RemoteCall {
             invocation_context,
             caller: self.caller.clone(),
             scope_card: None,
+            ancestors: Default::default(),
         };
         self.rpc
             .schedule_invocation(

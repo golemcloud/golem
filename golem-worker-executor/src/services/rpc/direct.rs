@@ -738,6 +738,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 input: method_parameters
                     .try_into()
                     .map_err(|details| RpcError::ProtocolError { details })?,
+                ancestors: Default::default(),
                 invocation_context: self_stack,
                 caller,
                 scope_card,
@@ -909,6 +910,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
             method_name,
             allow_streams: true,
             input: crate::grpc::capture_method_input(&start)?,
+            ancestors: Default::default(),
             invocation_context: self_stack,
             caller,
             scope_card,
@@ -1232,6 +1234,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 input: method_parameters
                     .try_into()
                     .map_err(|details| RpcError::ProtocolError { details })?,
+                ancestors: Default::default(),
                 invocation_context: self_stack,
                 caller,
                 scope_card: None,

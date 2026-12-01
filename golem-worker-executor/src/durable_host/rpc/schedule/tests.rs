@@ -254,6 +254,7 @@ async fn remote_schedule(
         fingerprint,
         request_key,
         AgentInvocation::AgentMethod {
+            ancestors: Default::default(),
             idempotency_key: final_id.id(),
             method_name: "increment".to_string(),
             input: SchemaValue::Tuple {

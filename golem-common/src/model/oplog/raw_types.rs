@@ -116,8 +116,8 @@ impl StandaloneToolInvocation {
     }
 }
 
-/// The request that created an owner: its kind, its idempotency key, and the caller and
-/// invocation context of its creator.
+/// The request that created an owner: its kind, its idempotency key, and the caller, invocation
+/// context and call-tree ancestry of its creator. The constructor runs with that ancestry.
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
 pub struct CreateRequest {
@@ -127,6 +127,7 @@ pub struct CreateRequest {
     pub trace_id: TraceId,
     pub trace_states: Vec<String>,
     pub invocation_context: Vec<SpanData>,
+    pub ancestors: crate::base_model::InvocationAncestors,
 }
 
 impl CreateRequest {
@@ -143,7 +144,13 @@ impl CreateRequest {
             trace_id: invocation_context.trace_id.clone(),
             trace_states: invocation_context.trace_states.clone(),
             invocation_context: invocation_context.to_oplog_data(),
+            ancestors: crate::base_model::InvocationAncestors::default(),
         }
+    }
+
+    /// The request with the call-tree ancestry of the call that creates the owner.
+    pub fn with_ancestors(self, ancestors: crate::base_model::InvocationAncestors) -> Self {
+        Self { ancestors, ..self }
     }
 
     pub fn invocation_context(&self) -> InvocationContextStack {

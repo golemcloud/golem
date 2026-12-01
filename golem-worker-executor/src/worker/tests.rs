@@ -866,7 +866,7 @@ fn a_failure_that_is_a_lost_shard_is_given_up_on_every_path() {
 #[test]
 fn pending_manual_update_keeps_storage_key_but_has_no_semantic_key() {
     let target_revision = ComponentRevision::new(2).unwrap();
-    let (semantic_key, storage_key, payload, _) =
+    let (semantic_key, storage_key, payload, _, _) =
         into_pending_invocation_parts(AgentInvocation::ManualUpdate {
             target_revision,
             requester: golem_common::model::caller::Caller::anonymous(),
@@ -1874,6 +1874,7 @@ fn invocation_rejection_fails_only_the_rejected_pending_key() {
     let still_pending = InvocationId(Uuid::new_v4());
     let status = AgentStatusRecord {
         pending_invocations: vec![PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             oplog_index: OplogIndex::from_u64(2),
@@ -1900,6 +1901,7 @@ fn giving_up_after_a_recorded_result_fails_only_the_other_invocations() {
     let queued = InvocationId(Uuid::new_v4());
     let status = AgentStatusRecord {
         pending_invocations: vec![PendingInvocationRef {
+            ancestors_here: Default::default(),
             timestamp: Timestamp::now_utc(),
             not_before: None,
             oplog_index: OplogIndex::from_u64(2),
@@ -2444,6 +2446,7 @@ fn create_intent_records_the_kind_and_only_the_key_that_identifies_the_create() 
 
 fn pending(key: &InvocationId, not_before: Option<Timestamp>) -> PendingInvocationRef {
     PendingInvocationRef {
+        ancestors_here: Default::default(),
         timestamp: Timestamp::from(1_000),
         not_before,
         oplog_index: OplogIndex::from_u64(2),

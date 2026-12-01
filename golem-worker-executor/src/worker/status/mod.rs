@@ -296,8 +296,19 @@ fn update_status_with_precomputed_regions(
             &mut terminal_failure_index,
         );
 
-    let pending_invocations =
-        calculate_pending_invocations(last_known.pending_invocations, steps, &new_entries);
+    let agent_id = new_entries
+        .values()
+        .find_map(|entry| match entry {
+            OplogEntry::Create { parameters, .. } => Some(parameters.agent_id),
+            _ => None,
+        })
+        .or(last_known.agent_id);
+    let pending_invocations = calculate_pending_invocations(
+        last_known.pending_invocations,
+        agent_id.as_ref(),
+        steps,
+        &new_entries,
+    );
     let pending_card_events =
         calculate_pending_card_events(last_known.pending_card_events, &new_entries);
     let received_card_transfers =
@@ -457,6 +468,7 @@ fn update_status_with_precomputed_regions(
     }));
 
     Ok(AgentStatusRecord {
+        agent_id,
         oplog_idx: new_entries
             .keys()
             .max()

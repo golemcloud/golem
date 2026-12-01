@@ -193,6 +193,7 @@ fn a_remote_schedule_names_the_scheduling_agent_as_parent_also_for_a_tool() {
             AgentFingerprint(uuid::Uuid::from_u128(0xf1)),
             InvocationRequestKey::Unkeyed(uuid::Uuid::from_u128(0x5e)),
             AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: golem_common::model::InvocationId::from(uuid::Uuid::from_u128(1)),
                 method_name: "increment".to_string(),
                 input: golem_common::schema::SchemaValue::Tuple {

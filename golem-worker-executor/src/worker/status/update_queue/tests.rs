@@ -60,6 +60,7 @@ fn strategy(target: u64, admission: u64, snapshot: u64) -> OplogEntry {
 
 fn manual_invocation(target: u64) -> OplogEntry {
     OplogEntry::PendingAgentInvocation {
+        ancestors: Default::default(),
         timestamp: Timestamp::from(1_000),
         not_before: None,
         invocation_id: InvocationId(Uuid::new_v4()),
@@ -345,6 +346,7 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
         pending_updates: [head.clone()].into(),
         pending_invocations: vec![
             PendingInvocationRef {
+                ancestors_here: Default::default(),
                 timestamp: Timestamp::from(1_000),
                 not_before: None,
                 oplog_index: idx(6),
@@ -353,6 +355,7 @@ fn of_seeds_the_queue_and_the_manual_admissions_from_a_checkpoint_status() {
                 operation: None,
             },
             PendingInvocationRef {
+                ancestors_here: Default::default(),
                 timestamp: Timestamp::from(1_000),
                 not_before: None,
                 oplog_index: idx(7),

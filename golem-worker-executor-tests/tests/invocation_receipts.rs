@@ -44,6 +44,7 @@ fn commit_barrier_overrides() -> TestExecutorOverrides {
 
 fn increment(idempotency_key: InvocationId) -> AgentInvocation {
     AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key,
         method_name: "increment".into(),
         allow_streams: false,

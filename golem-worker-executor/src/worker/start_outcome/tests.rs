@@ -2548,6 +2548,7 @@ async fn an_unreadable_replayed_invocation_payload_keeps_an_automatic_update_pen
     };
     let invocation_id = InvocationId(uuid::Uuid::from_u128(0x5eed));
     let started = |payload| OplogEntry::AgentInvocationStarted {
+        ancestors: Default::default(),
         timestamp: Timestamp::from(2_000),
         invocation_id,
         operation: Box::new(InvocationRequestOperation::SaveSnapshot),

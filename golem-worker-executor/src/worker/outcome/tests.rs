@@ -473,6 +473,7 @@ fn initialization_started(key: InvocationId) -> OplogEntry {
             ..
         } => OplogEntry::AgentInvocationStarted {
             timestamp,
+            ancestors: Default::default(),
             invocation_id: key,
             operation: Box::new(InvocationRequestOperation::AgentInitialization),
             payload,
@@ -1100,6 +1101,7 @@ async fn a_result_lookup_on_a_detached_status_gives_the_read_error() {
             context.trace_id.clone(),
             context.trace_states.clone(),
             context.to_oplog_data(),
+            Default::default(),
         ))
         .await
         .unwrap();
@@ -1409,6 +1411,7 @@ async fn a_terminal_standalone_owner_with_an_unanswered_error_history_has_no_com
             context.trace_id.clone(),
             context.trace_states.clone(),
             context.to_oplog_data(),
+            Default::default(),
         ))
         .await
         .unwrap();
@@ -1853,6 +1856,7 @@ async fn a_repeated_queued_stream_method_reuses_its_attachment_and_refuses_anoth
     let worker = resident.worker.clone();
     let _commands = resident.install_running().await;
     let invocation = AgentInvocation::AgentMethod {
+        ancestors: Default::default(),
         idempotency_key: InvocationId(uuid::Uuid::from_u128(0x1628_0242)),
         method_name: "count".into(),
         allow_streams: true,
@@ -1986,6 +1990,7 @@ async fn a_repeated_durable_session_start_reuses_its_prepared_attempt_and_refuse
                 ..Default::default()
             };
             let invocation = AgentInvocation::AgentMethod {
+                ancestors: Default::default(),
                 idempotency_key: key,
                 method_name: "count".into(),
                 allow_streams: true,

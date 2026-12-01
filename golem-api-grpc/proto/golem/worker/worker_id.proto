@@ -4,6 +4,7 @@ package golem.worker;
 
 import "golem/common/uuid.proto";
 import "golem/schema/schema.proto";
+import "google/protobuf/empty.proto";
 
 message AgentId {
   golem.common.UUID value = 1;
@@ -31,4 +32,24 @@ enum OwnerKind {
   EPHEMERAL_EXTERNAL_TOOL = 1;
   OPLOG_PROCESSOR = 2;
   STANDALONE_TOOL = 3;
+}
+
+// The call-tree ancestry of an invocation: for each agent, the invocations on that agent that it
+// descends from through awaited calls, `trigger` and creation. Executor-authored: public
+// invocation adapters must clear it.
+message InvocationAncestors {
+  repeated AgentAncestors agents = 1;
+}
+
+message AgentAncestors {
+  AgentId agent_id = 1;
+  repeated AncestorInvocation invocations = 2;
+}
+
+message AncestorInvocation {
+  oneof ancestor {
+    golem.common.UUID invocation_id = 1;
+    // A snapshot save, a snapshot load or one of their hooks.
+    google.protobuf.Empty agent_work = 2;
+  }
 }

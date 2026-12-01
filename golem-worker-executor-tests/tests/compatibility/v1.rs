@@ -241,6 +241,7 @@ fn standalone_tool_create_roundtrips() {
             trace_id: TraceId::from_string("00112233445566778899aabbccddeeff").unwrap(),
             trace_states: vec![],
             invocation_context: vec![],
+            ancestors: Default::default(),
         },
         standalone_tool: Some(Box::new(StandaloneToolInvocation {
             tool_name: "report".to_string().try_into().unwrap(),

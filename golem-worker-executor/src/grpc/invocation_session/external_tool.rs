@@ -501,6 +501,7 @@ where
                 stdout: false,
                 stderr: false,
                 activation,
+                ancestors: Default::default(),
                 invocation_context: context.clone(),
                 caller: caller.clone(),
                 scope_card,

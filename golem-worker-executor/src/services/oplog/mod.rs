@@ -29,6 +29,7 @@ pub use compressed::{CompressedOplogArchive, CompressedOplogArchiveService, Comp
 use desert_rust::BinaryCodec;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use golem_common::base_model::InvocationAncestors;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode, SimpleCache};
 use golem_common::model::agent::AgentMode;
 use golem_common::model::card::InvocationWalletPin;
