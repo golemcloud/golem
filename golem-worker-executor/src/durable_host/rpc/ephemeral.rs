@@ -94,6 +94,7 @@ pub async fn prepare_ephemeral_identity<
     span_id: &SpanId,
     freshness: InvocationFreshnessDisposition,
     verb: &str,
+    ancestors: &golem_common::base_model::InvocationAncestors,
 ) -> anyhow::Result<Result<AgentFingerprint, InternalRpcError>> {
     let owner = handle.host_internal_owner();
     let request = preparation_request(
@@ -126,6 +127,7 @@ pub async fn prepare_ephemeral_identity<
                     invocation.clone(),
                     idempotency_key,
                     freshness,
+                    ancestors,
                     &auth_ctx,
                 );
                 let result = interruptible(accessor, handle, demand)
@@ -194,12 +196,16 @@ where
     )
     .map_err(|error| handle.trap(anyhow::Error::from(error)))?;
     let auth_ctx = handle.agent_auth_ctx().clone();
+    // A scheduled invocation runs on its own, so the instance it creates descends from no
+    // running call.
+    let ancestors = golem_common::base_model::InvocationAncestors::default();
     let demand = remote.create_demand(
         prepared,
         remote_agent_id,
         invocation,
         idempotency_key,
         freshness,
+        &ancestors,
         &auth_ctx,
     );
     let result = interruptible(accessor, handle, demand).await?;

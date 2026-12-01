@@ -304,6 +304,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     auth_ctx.clone(),
                     caller.clone(),
                     wake_target,
+                    call.ancestors().clone(),
                 ),
                 None => spawn_invoke_and_await_task(
                     ctx,
@@ -324,6 +325,7 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
                     auth_ctx.clone(),
                     caller.clone(),
                     wake_target,
+                    call.ancestors().clone(),
                 ),
             }
         })

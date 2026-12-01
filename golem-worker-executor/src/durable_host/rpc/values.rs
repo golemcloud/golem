@@ -70,6 +70,7 @@ impl PreparedRpcInvocation {
         idempotency_key: &IdempotencyKey,
         scope_card: Option<&ScopeCard>,
         logical_streaming_origin: Option<StreamInvocationId>,
+        ancestors: golem_common::base_model::InvocationAncestors,
     ) -> HostRequestGolemRpcInvoke {
         HostRequestGolemRpcInvoke {
             remote_agent_id: remote_agent_id.agent_id(),
@@ -80,6 +81,7 @@ impl PreparedRpcInvocation {
             remote_agent_type: None,
             remote_agent_parameters: None,
             scope_card: scope_card.cloned(),
+            ancestors,
         }
     }
 

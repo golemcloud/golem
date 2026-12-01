@@ -37,6 +37,7 @@ use crate::worker::target::ResolvedTarget;
 use crate::workerctx::InvocationContextManagement;
 use crate::workerctx::WorkerCtx;
 use anyhow::Error;
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::AgentId;
 use golem_common::model::IdempotencyKey;
@@ -238,6 +239,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
     created_by: AccountId,
     agent_id: AgentId,
     caller: Caller,
+    ancestors: InvocationAncestors,
     env: Vec<(String, String)>,
     config: Vec<AgentConfigEntryDto>,
     stack: InvocationContextStack,
@@ -282,6 +284,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
         let created_by = created_by;
         let agent_id = agent_id;
         let caller = caller.clone();
+        let ancestors = ancestors.clone();
         let env = env.clone();
         let stack = stack.clone();
         let auth_ctx = auth_ctx.clone();
@@ -300,6 +303,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                         created_by,
                         &agent_id,
                         &caller,
+                        &ancestors,
                         &target_activation.env,
                         stack.clone(),
                         target_activation.config,
@@ -327,6 +331,7 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                 &env,
                 stack,
                 &caller,
+                &ancestors,
                 config,
                 &auth_ctx,
                 scope_card,
@@ -424,6 +429,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     auth_ctx: AuthCtx,
     caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
+    ancestors: InvocationAncestors,
 ) -> RpcTask {
     let retry_params = {
         ctx.state.enrich_retry_properties(&mut retry_properties);
@@ -460,6 +466,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
         ctx.created_by(),
         *ctx.agent_id(),
         caller,
+        ancestors,
         env,
         config,
         ctx.clone_as_inherited_stack(span_id),
@@ -545,6 +552,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     auth_ctx: AuthCtx,
     caller: Caller,
     wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
+    ancestors: InvocationAncestors,
 ) -> RpcTask {
     let rpc = ctx.rpc();
     let created_by = ctx.created_by();
@@ -575,6 +583,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                             created_by,
                             &agent_id,
                             &caller,
+                            &ancestors,
                             &target_activation.env,
                             stack.clone(),
                             target_activation.config,
@@ -607,6 +616,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
                         &env,
                         stack,
                         &caller,
+                        &ancestors,
                         config,
                         &auth_ctx,
                         scope_card,

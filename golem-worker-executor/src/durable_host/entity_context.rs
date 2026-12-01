@@ -191,6 +191,19 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         }
     }
 
+    /// The ancestry that an outgoing call of the invocation this host call is attributed to
+    /// carries to its target. A tool body's call carries what its owner invocation's calls
+    /// carry: the owner invocation's ancestry with the owner and that invocation added.
+    pub(crate) fn outgoing_ancestors(&self) -> InvocationAncestors {
+        match &self.entity_invocation_scope {
+            Some(scope) => scope.outgoing_ancestors().clone(),
+            None => self
+                .state
+                .invocation_state()
+                .outgoing_ancestors(*self.agent_id()),
+        }
+    }
+
     /// Installs the ID of the invocation the loop runs, or removes it when `running` is false.
     pub(crate) fn set_invocation_id(&mut self, running: bool) -> Result<(), WorkerExecutorError> {
         let invocation_id = running

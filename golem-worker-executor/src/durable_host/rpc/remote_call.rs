@@ -29,6 +29,7 @@ use golem_api_grpc::proto::golem::worker::InvocationStart;
 use golem_api_grpc::proto::golem::workerexecutor::v1::{
     InvocationHandleOperation, InvocationHandleSuccess, invocation_handle_success,
 };
+use golem_common::base_model::InvocationAncestors;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::{AgentMethodInput, InvocationFreshnessDisposition};
 use golem_common::model::caller::Caller;
@@ -84,6 +85,7 @@ impl RemoteCall {
         invocation: InvocationStart,
         idempotency_key: &IdempotencyKey,
         freshness: InvocationFreshnessDisposition,
+        ancestors: &InvocationAncestors,
         auth_ctx: &AuthCtx,
     ) -> Result<Box<dyn RpcDemand>, InternalRpcError> {
         self.rpc
@@ -96,6 +98,7 @@ impl RemoteCall {
                 &prepared.env,
                 self.stack.clone(),
                 &self.caller,
+                ancestors,
                 prepared.config.clone(),
                 auth_ctx,
                 Some(idempotency_key.clone()),
@@ -127,6 +130,7 @@ impl RemoteCall {
                 &prepared.env,
                 self.stack.clone(),
                 &self.caller,
+                call.ancestors(),
                 prepared.config.clone(),
                 auth_ctx,
             )
