@@ -97,12 +97,21 @@ impl Breakdown {
     }
 }
 
-fn data_bytes(file: &[u8]) -> anyhow::Result<u64> {
+fn section_bytes(file: &[u8], section: &str) -> anyhow::Result<u64> {
     Ok(section_table(file)?
         .iter()
-        .filter(|row| row.section == "data")
+        .filter(|row| row.section == section)
         .map(|row| row.bytes)
         .sum())
+}
+
+/// The growth of the initialized data from `before` to `after`. The memory section counts with
+/// it: its minimum page count is sized to hold the data, so more data can lengthen its LEB128
+/// encoding. A smaller memory section, such as from re-encoding, does not reduce the growth.
+fn data_growth(before: &[u8], after: &[u8]) -> anyhow::Result<Option<u64>> {
+    let data = section_bytes(after, "data")?.checked_sub(section_bytes(before, "data")?);
+    let memory = section_bytes(after, "memory")?.saturating_sub(section_bytes(before, "memory")?);
+    Ok(data.map(|data| data + memory))
 }
 
 /// The initialized data growth relative to a guest with the source injected as a reference.
@@ -110,10 +119,8 @@ fn data_bytes(file: &[u8]) -> anyhow::Result<u64> {
 /// separately. This excludes source storage already attributed to the bundle, not all bytes
 /// physically written by Wizer. Other sections, such as stripped names, do not count.
 pub fn js_snapshot_bytes(dynamic: &[u8], preinitialized: &[u8]) -> anyhow::Result<u64> {
-    let (before, after) = (data_bytes(dynamic)?, data_bytes(preinitialized)?);
-    after.checked_sub(before).with_context(|| {
-        format!("the preinitialized component has less data ({after}) than its injection reference ({before})")
-    })
+    data_growth(dynamic, preinitialized)?
+        .context("the preinitialized component has less data than its injection reference")
 }
 
 /// The inputs of a JS component's breakdown.
@@ -129,8 +136,7 @@ pub struct JsComponent<'a> {
 
 impl JsComponent<'_> {
     fn bundle_and_snapshot(&self) -> anyhow::Result<(u64, u64)> {
-        let bundle = data_bytes(self.dynamic)?
-            .checked_sub(data_bytes(self.guest)?)
+        let bundle = data_growth(self.guest, self.dynamic)?
             .context("the injection reference has less data than its guest")?;
         let snapshot = if self.uploaded == self.dynamic {
             0
@@ -651,6 +657,35 @@ mod tests {
             "x".repeat(data)
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_larger_memory_minimum_belongs_to_the_bundle() {
+        // 127 pages encode in one LEB128 byte and 128 pages in two. The injection sizes the
+        // memory minimum for its data, so only the bundle may pay for the longer encoding.
+        let core = |pages: u32, data: usize| {
+            wat::parse_str(format!(
+                r#"(module (memory {pages}) (data (i32.const 0) "{}"))"#,
+                "x".repeat(data)
+            ))
+            .unwrap()
+        };
+        let guest = wrap(&[core(1, 200)]);
+        let small = wrap(&[core(127, 300)]);
+        let large = wrap(&[core(128, 500)]);
+        let map = BTreeMap::from([("src/main.ts".into(), 1)]);
+        let runtime = |dynamic: &[u8]| {
+            let component = JsComponent {
+                guest: &guest,
+                dynamic,
+                uploaded: dynamic,
+            };
+            js_breakdown(&component, &map)
+                .unwrap()
+                .bucket(Bucket::Runtime)
+        };
+        assert_eq!(runtime(&small), runtime(&large));
+        assert_eq!(runtime(&large), guest.len() as u64);
     }
 
     #[test]
