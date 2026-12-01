@@ -113,11 +113,10 @@ impl ResourcePattern {
             class: class.name().into(),
             resource: text.into(),
         };
-        if text == "*" {
-            return Ok(Self::Any);
-        }
-        if text.is_empty() {
-            return Ok(Self::Empty);
+        match text {
+            "*" => return Ok(Self::Any),
+            "" => return Ok(Self::Empty),
+            _ => {}
         }
         match class {
             Class::Filesystem => FilesystemResourcePattern::parse_resource(text)
