@@ -21,9 +21,13 @@
 //! control takes effect without its record. A denial stays a denial when its record cannot be
 //! written; the lost record is counted.
 //!
-//! A listing of agents writes its record through `decide` on the listing operation, once for
-//! each agent type that it scans; the rows that the caller may not see are dropped without a
-//! record.
+//! A listing records what it hands out. A row that the caller may not see is left out without a
+//! record, and it counts in no metric:
+//! - a listing of agents writes its record through `decide` on the listing operation, once for
+//!   each agent type that it scans;
+//! - a listing of API tokens hands out no secret, so it writes one record of `list-api-tokens`;
+//! - a listing of agent secrets hands out each secret's value, so it decides each row with
+//!   [`DecisionAudit::rows`], which writes one record for each secret that it returns.
 //!
 //! Calls that never reach `decide` write no record:
 //! - system calls;
@@ -103,6 +107,7 @@ pub struct DecisionAudit {
     sink: Arc<dyn AuditSink>,
     retry_after: Duration,
     record_allowed: bool,
+    record_denials: bool,
 }
 
 impl DecisionAudit {
@@ -111,6 +116,18 @@ impl DecisionAudit {
             sink,
             retry_after,
             record_allowed: true,
+            record_denials: true,
+        }
+    }
+
+    /// This audit, for the rows of a listing that hands out each row's data. An allowed row writes
+    /// its record, and a row whose record cannot be written still fails the listing. A refused
+    /// row is not a denial of the request: the listing leaves it out, so it writes no record and
+    /// counts in no metric.
+    pub fn rows(&self) -> Self {
+        Self {
+            record_denials: false,
+            ..self.clone()
         }
     }
 
@@ -126,12 +143,10 @@ impl DecisionAudit {
 
     /// `inner`, with every decision audited and counted.
     pub fn authorizer<A: Authorizer>(&self, inner: A) -> AuditedAuthorizer<A> {
-        let authorizer = AuditedAuthorizer::new(inner, self.sink.clone(), self.retry_after);
-        if self.record_allowed {
-            authorizer
-        } else {
-            authorizer.denials_only()
-        }
+        let mut authorizer = AuditedAuthorizer::new(inner, self.sink.clone(), self.retry_after);
+        authorizer.record_allowed = self.record_allowed;
+        authorizer.record_denials = self.record_denials;
+        authorizer
     }
 }
 
@@ -140,6 +155,7 @@ impl std::fmt::Debug for DecisionAudit {
         f.debug_struct("DecisionAudit")
             .field("retry_after", &self.retry_after)
             .field("record_allowed", &self.record_allowed)
+            .field("record_denials", &self.record_denials)
             .finish_non_exhaustive()
     }
 }
@@ -171,6 +187,7 @@ pub struct AuditedAuthorizer<A> {
     sink: Arc<dyn AuditSink>,
     retry_after: Duration,
     record_allowed: bool,
+    record_denials: bool,
 }
 
 impl<A: Authorizer> AuditedAuthorizer<A> {
@@ -180,6 +197,7 @@ impl<A: Authorizer> AuditedAuthorizer<A> {
             sink,
             retry_after,
             record_allowed: true,
+            record_denials: true,
         }
     }
 
@@ -202,6 +220,10 @@ impl<A: Authorizer> AuditedAuthorizer<A> {
         context: &AuditContext,
     ) -> Result<Decision, AuditUnavailable> {
         let decision = self.inner.decide(request).await;
+        if !self.record_denials && matches!(decision, Decision::Deny(_)) {
+            // A row of a listing that the caller may not see (see [`DecisionAudit::rows`]).
+            return Ok(decision);
+        }
         count(&request.operation, &decision, context.surface);
 
         let needs_record = match &decision {

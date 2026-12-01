@@ -1009,6 +1009,331 @@ pub async fn test_an_account_create_writes_one_audit_record(deps: &Deps) {
     assert!(records.len() == 1, "{records:?}");
 }
 
+/// An account with three API tokens, and the token service that decides with `decisions`.
+async fn token_listing_fixture(
+    deps: &Deps,
+    decisions: golem_registry_service::services::decision::Decisions,
+) -> (
+    AccountId,
+    AccountEmail,
+    Vec<golem_common::model::auth::TokenId>,
+    golem_registry_service::services::token::TokenService,
+) {
+    use golem_registry_service::repo::token::{DbTokenRepo, TokenRepo};
+    use golem_registry_service::services::token::TokenService;
+
+    let account = deps.create_account().await;
+    let account_id = AccountId(account.revision.account_id);
+    let token_repo: Arc<dyn TokenRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbTokenRepo::new(pool.clone())),
+    };
+    let tokens = TokenService::new(
+        token_repo,
+        deps.account_service(),
+        deps.test_registry_change_notifier(),
+        decisions,
+    );
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let token = tokens
+            .create(
+                account_id,
+                Timestamp::now() + jiff::SignedDuration::from_hours(24),
+                &AuthCtx::System,
+            )
+            .await
+            .unwrap();
+        ids.push(token.id);
+    }
+    (
+        account_id,
+        AccountEmail::new(account.revision.email.clone()),
+        ids,
+        tokens,
+    )
+}
+
+/// A caller that may view the account of `account` and the API tokens that `tokens` names.
+fn token_lister(
+    account: &AccountEmail,
+    tokens: golem_common::model::card::AccountTokenResourcePattern,
+) -> AuthCtx {
+    use golem_common::model::card::owner::AccountOwnerPattern;
+    use golem_common::model::card::{
+        AccountResourcePattern, AccountTokenVerb, AccountVerb, ClassPermissionTarget,
+        EffectiveSurface, GrantSurface, PermissionTarget,
+    };
+
+    let owner = AccountOwnerPattern::Account {
+        account: account.clone(),
+    };
+    AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("lister@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive: vec![
+                    PermissionTarget::Account(ClassPermissionTarget {
+                        verb: Some(AccountVerb::View),
+                        owner: owner.clone(),
+                        resource: AccountResourcePattern,
+                    }),
+                    PermissionTarget::AccountToken(ClassPermissionTarget {
+                        verb: Some(AccountTokenVerb::View),
+                        owner,
+                        resource: tokens,
+                    }),
+                ],
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    )
+}
+
+/// The operation and the outcome of each audit record, in order.
+fn record_outcomes(sink: &crate::repo::RecordingAuditSink) -> Vec<(String, String)> {
+    sink.records()
+        .iter()
+        .map(|record| {
+            (
+                record.operation.to_string(),
+                record.outcome.label().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A listing of API tokens writes one record of the listing, and none for its rows.
+pub async fn test_a_token_listing_writes_one_listing_record(deps: &Deps) {
+    use golem_common::model::card::AccountTokenResourcePattern;
+
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let (account_id, account, _, tokens) = token_listing_fixture(deps, decisions).await;
+
+    let listed = tokens
+        .list_in_account(
+            account_id,
+            &token_lister(&account, AccountTokenResourcePattern::Any),
+        )
+        .await
+        .unwrap();
+
+    assert!(listed.len() == 3);
+    let outcomes = record_outcomes(&sink);
+    assert!(
+        outcomes == vec![("list-api-tokens".to_string(), "allowed".to_string())],
+        "{outcomes:?}"
+    );
+}
+
+/// A caller that may view only one of the account's tokens gets that row. The hidden rows are
+/// not denials: the listing writes its one record and nothing for them.
+pub async fn test_a_narrowed_token_listing_hides_rows_without_a_record(deps: &Deps) {
+    use golem_common::model::card::AccountTokenResourcePattern;
+
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let (account_id, account, ids, tokens) = token_listing_fixture(deps, decisions).await;
+
+    let listed = tokens
+        .list_in_account(
+            account_id,
+            &token_lister(&account, AccountTokenResourcePattern::Token(ids[0])),
+        )
+        .await
+        .unwrap();
+
+    assert!(listed.iter().map(|token| token.id).collect::<Vec<_>>() == vec![ids[0]]);
+    let outcomes = record_outcomes(&sink);
+    assert!(
+        outcomes == vec![("list-api-tokens".to_string(), "allowed".to_string())],
+        "{outcomes:?}"
+    );
+}
+
+/// An environment with two agent secrets, and the secret service that decides with `decisions`.
+struct SecretListingFixture {
+    environment: golem_common::model::environment::Environment,
+    paths: Vec<CanonicalAgentSecretPath>,
+    secrets: golem_registry_service::services::agent_secret::AgentSecretService,
+}
+
+async fn secret_listing_fixture(
+    deps: &Deps,
+    decisions: golem_registry_service::services::decision::Decisions,
+) -> SecretListingFixture {
+    use golem_registry_service::repo::agent_secret::{AgentSecretRepo, DbAgentSecretRepo};
+    use golem_registry_service::services::agent_secret::AgentSecretService;
+
+    let owner = deps.create_account().await;
+    let app = deps.create_application(owner.revision.account_id).await;
+    let env = deps.create_env(app.revision.application_id).await;
+    let environment_id = EnvironmentId(env.revision.environment_id);
+    let paths = ["first", "second"]
+        .map(|name| CanonicalAgentSecretPath(vec![format!("{name}-{}", new_repo_uuid())]))
+        .to_vec();
+    for path in &paths {
+        let _ = deps
+            .agent_secret_repo
+            .create(AgentSecretCreationRecord::new(
+                AgentSecretId::new(),
+                environment_id,
+                AgentSecretOwner::Environment,
+                path.clone(),
+                SchemaGraph::empty(),
+                None,
+                vec![],
+                AccountId(owner.revision.account_id),
+            ))
+            .await
+            .unwrap();
+    }
+    let services = environment_service_deps(deps);
+    let environment = services
+        .environment_service
+        .get(environment_id, false, &AuthCtx::System)
+        .await
+        .unwrap();
+    let repo: Arc<dyn AgentSecretRepo> = match &deps.test_db {
+        TestDb::Postgres(pool) => Arc::new(DbAgentSecretRepo::logged(pool.clone())),
+        TestDb::Sqlite(pool) => Arc::new(DbAgentSecretRepo::logged(pool.clone())),
+    };
+    let secrets = AgentSecretService::new(
+        repo,
+        services.environment_service.clone(),
+        deps.test_registry_change_notifier(),
+        decisions,
+    );
+    SecretListingFixture {
+        environment,
+        paths,
+        secrets,
+    }
+}
+
+/// A caller that may view the agent secrets of `environment` at `paths`.
+fn secret_lister(
+    environment: &golem_common::model::environment::Environment,
+    paths: &[&CanonicalAgentSecretPath],
+) -> AuthCtx {
+    use golem_common::model::card::{
+        ClassPermissionTarget, EffectiveSurface, EnvironmentAgentSecretKeyPathPattern,
+        EnvironmentAgentSecretKeySegmentPattern, EnvironmentAgentSecretResourcePattern,
+        EnvironmentAgentSecretVerb, GrantSurface, PermissionTarget,
+    };
+
+    let positive = paths
+        .iter()
+        .map(|path| {
+            PermissionTarget::EnvironmentAgentSecret(ClassPermissionTarget {
+                verb: Some(EnvironmentAgentSecretVerb::View),
+                owner: EnvironmentOwnerPattern::Environment {
+                    account: environment.owner_account_email.clone(),
+                    application: environment.application_name.clone(),
+                    environment: environment.name.clone(),
+                },
+                resource: EnvironmentAgentSecretResourcePattern::Key(
+                    EnvironmentAgentSecretKeyPathPattern {
+                        segments: path
+                            .0
+                            .iter()
+                            .cloned()
+                            .map(EnvironmentAgentSecretKeySegmentPattern::Literal)
+                            .collect(),
+                    },
+                ),
+            })
+        })
+        .collect();
+    AuthCtx::agent_with_effective_surface(
+        AccountId::new(),
+        AccountEmail::new("secret-lister@example.com"),
+        EffectiveSurface {
+            source_card_ids: Vec::new(),
+            lower: vec![GrantSurface {
+                positive,
+                negative: Vec::new(),
+            }],
+            upper: Vec::new(),
+        },
+    )
+}
+
+/// A listing of agent secrets hands out each secret's value, so it writes one record for each
+/// secret that it returns, and none for a secret that the caller may not see.
+pub async fn test_a_secret_listing_records_only_the_returned_rows(deps: &Deps) {
+    let (decisions, sink) = crate::repo::recording_decisions();
+    let fixture = secret_listing_fixture(deps, decisions).await;
+    let view = ("view-secret".to_string(), "allowed".to_string());
+
+    let all = fixture
+        .secrets
+        .list_in_fetched_environment(
+            &fixture.environment,
+            &secret_lister(
+                &fixture.environment,
+                &[&fixture.paths[0], &fixture.paths[1]],
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(all.len() == 2);
+    let outcomes = record_outcomes(&sink);
+    assert!(outcomes == vec![view.clone(), view.clone()], "{outcomes:?}");
+
+    let narrowed = fixture
+        .secrets
+        .list_in_fetched_environment(
+            &fixture.environment,
+            &secret_lister(&fixture.environment, &[&fixture.paths[0]]),
+        )
+        .await
+        .unwrap();
+    assert!(
+        narrowed
+            .iter()
+            .map(|secret| &secret.path)
+            .collect::<Vec<_>>()
+            == vec![&fixture.paths[0]]
+    );
+    let outcomes = record_outcomes(&sink);
+    assert!(outcomes[2..] == [view], "{outcomes:?}");
+}
+
+/// A listing whose record cannot be written answers that the audit is unavailable.
+pub async fn test_a_listing_whose_record_cannot_be_written_is_unavailable(deps: &Deps) {
+    use golem_common::model::card::AccountTokenResourcePattern;
+    use golem_registry_service::services::agent_secret::AgentSecretError;
+    use golem_registry_service::services::token::TokenError;
+
+    let (account_id, account, _, tokens) =
+        token_listing_fixture(deps, crate::repo::failing_decisions()).await;
+    let error = tokens
+        .list_in_account(
+            account_id,
+            &token_lister(&account, AccountTokenResourcePattern::Any),
+        )
+        .await
+        .unwrap_err();
+    let_assert!(TokenError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+
+    let fixture = secret_listing_fixture(deps, crate::repo::failing_decisions()).await;
+    let error = fixture
+        .secrets
+        .list_in_fetched_environment(
+            &fixture.environment,
+            &secret_lister(
+                &fixture.environment,
+                &[&fixture.paths[0], &fixture.paths[1]],
+            ),
+        )
+        .await
+        .unwrap_err();
+    let_assert!(AgentSecretError::Unauthorized(AuthorizationError::AuditUnavailable(_)) = error);
+}
+
 /// A control whose audit record cannot be written must not run: the revoke answers that the
 /// audit is unavailable, and the card stays.
 pub async fn test_card_revoke_whose_record_cannot_be_written_is_unavailable_and_keeps_the_card(

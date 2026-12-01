@@ -374,6 +374,34 @@ async fn test_an_api_token_revoke_whose_record_cannot_be_written_is_unavailable(
 }
 
 #[test]
+async fn test_a_token_listing_writes_one_listing_record(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_a_token_listing_writes_one_listing_record(deps).await;
+}
+
+#[test]
+async fn test_a_narrowed_token_listing_hides_rows_without_a_record(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_a_narrowed_token_listing_hides_rows_without_a_record(deps).await;
+}
+
+#[test]
+async fn test_a_secret_listing_records_only_the_returned_rows(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_a_secret_listing_records_only_the_returned_rows(deps).await;
+}
+
+#[test]
+async fn test_a_listing_whose_record_cannot_be_written_is_unavailable(
+    #[dimension(postgres_variant)] deps: &Deps,
+) {
+    crate::repo::common::test_a_listing_whose_record_cannot_be_written_is_unavailable(deps).await;
+}
+
+#[test]
 async fn test_an_account_create_writes_one_audit_record(
     #[dimension(postgres_variant)] deps: &Deps,
 ) {

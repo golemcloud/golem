@@ -16,7 +16,7 @@ use golem_common::model::authority::{
     AccountTarget, ApplicationTarget, EnvironmentTarget, Grantors, Operation, OperationShapeError,
     Target,
 };
-use golem_common::model::card::PermissionTarget;
+use golem_common::model::card::{PartChecks, PermissionTarget};
 use golem_common::model::golem_issuer::GolemIssuer;
 use golem_service_base::model::auth::audit::DecisionAudit;
 use golem_service_base::model::auth::surface::Surface;
@@ -37,6 +37,40 @@ impl Decisions {
         Self {
             golem_issuer,
             audit,
+        }
+    }
+
+    /// Decides `operation`, whose parts today's code does not check as such: a listing whose
+    /// gate the caller has already passed, and whose rows have their own checks. It refuses
+    /// nobody, and it writes the operation's record; a record that cannot be written fails it.
+    pub async fn decide_not_checked_today(
+        &self,
+        auth: &AuthCtx,
+        operation: Result<Operation, OperationShapeError>,
+    ) -> Result<Grantors, AuthorizationError> {
+        match operation {
+            Ok(operation) => {
+                let checks = operation
+                    .parts()
+                    .iter()
+                    .map(|_| PartChecks::NotCheckedToday)
+                    .collect();
+                let request = auth.entry_request(self.golem_issuer.to_string(), operation);
+                decide_with_todays_checks(auth, request, checks, &self.audit, Surface::Rest).await
+            }
+            Err(shape) => {
+                error!("Registry operation has no valid decision request: {shape}");
+                Ok(Grantors::default())
+            }
+        }
+    }
+
+    /// These decisions, for the rows of a listing that hands out each row's data: a row that the
+    /// caller may not see writes no record and counts in no metric (see [`DecisionAudit::rows`]).
+    pub fn rows(&self) -> Self {
+        Self {
+            golem_issuer: self.golem_issuer.clone(),
+            audit: self.audit.rows(),
         }
     }
 

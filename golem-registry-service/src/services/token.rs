@@ -202,6 +202,20 @@ impl TokenService {
                     other => other.into(),
                 })?;
 
+        // The listing's one decision. Today's code checks nothing for the listing as a whole: its
+        // gate is the account check in `get` above, and each row has its own check below. The
+        // listing hands out no token secret, so this record is its audit.
+        self.decisions
+            .decide_not_checked_today(
+                auth,
+                Operation::single(
+                    CatalogOperation::ListApiTokens,
+                    Resource::All,
+                    account_target(account.id),
+                ),
+            )
+            .await?;
+
         let tokens: Vec<TokenWithSecret> = self
             .token_repo
             .get_by_account(account_id.0)
@@ -210,27 +224,19 @@ impl TokenService {
             .map(|r| r.into())
             .collect();
 
-        let mut visible = Vec::with_capacity(tokens.len());
-        for token in tokens {
-            match self
-                .authorize_token(
-                    auth,
-                    account.id,
+        // A token that the caller may not view is left out by today's check of its row. That
+        // check makes no decision, so a hidden row writes no record and counts in no metric.
+        Ok(tokens
+            .into_iter()
+            .filter(|token| {
+                auth.authorize_permission(&account_token_permission_target(
                     &account.email,
-                    CatalogOperation::ViewApiToken,
                     AccountTokenVerb::View,
-                    Some(token.id),
-                )
-                .await
-            {
-                Ok(()) => visible.push(token),
-                // A token that the caller may not view is left out; a view whose audit record
-                // cannot be written fails the listing.
-                Err(error @ AuthorizationError::AuditUnavailable(_)) => return Err(error.into()),
-                Err(_) => {}
-            }
-        }
-        Ok(visible)
+                    AccountTokenResourcePattern::Token(token.id),
+                ))
+                .is_ok()
+            })
+            .collect())
     }
 
     pub async fn create(

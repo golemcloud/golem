@@ -412,7 +412,18 @@ impl AgentSecretService {
         key: &CanonicalAgentSecretPath,
         verb: EnvironmentAgentSecretVerb,
     ) -> Result<(), AuthorizationError> {
-        self.decisions
+        Self::authorize_secret_with(&self.decisions, auth, owner, key, verb).await
+    }
+
+    /// [`Self::authorize_secret`] with the decisions that the caller chooses.
+    async fn authorize_secret_with(
+        decisions: &Decisions,
+        auth: &AuthCtx,
+        owner: &SecretOwner,
+        key: &CanonicalAgentSecretPath,
+        verb: EnvironmentAgentSecretVerb,
+    ) -> Result<(), AuthorizationError> {
+        decisions
             .decide(
                 auth,
                 Operation::single(
@@ -719,21 +730,23 @@ impl AgentSecretService {
     ) -> Result<Vec<AgentSecret>, AgentSecretError> {
         let result = self.list_in_environment_unchecked(environment.id).await?;
         let owner = SecretOwner::of_environment(environment);
+        // The listing hands out each secret's value, so each returned row gets its view record.
+        // A secret that the caller may not view is left out without a record or a metric.
+        let rows = self.decisions.rows();
 
         let mut visible = Vec::with_capacity(result.len());
         for agent_secret in result {
-            match self
-                .authorize_secret(
-                    auth,
-                    &owner,
-                    &agent_secret.path,
-                    EnvironmentAgentSecretVerb::View,
-                )
-                .await
+            match Self::authorize_secret_with(
+                &rows,
+                auth,
+                &owner,
+                &agent_secret.path,
+                EnvironmentAgentSecretVerb::View,
+            )
+            .await
             {
                 Ok(()) => visible.push(agent_secret),
-                // A secret that the caller may not view is left out; a view whose audit record
-                // cannot be written fails the listing.
+                // A view whose audit record cannot be written fails the listing.
                 Err(error @ AuthorizationError::AuditUnavailable(_)) => return Err(error.into()),
                 Err(_) => {}
             }

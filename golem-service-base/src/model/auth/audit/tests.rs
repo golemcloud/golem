@@ -437,6 +437,50 @@ async fn a_denial_that_names_no_failing_part_counts_as_unknown() {
 }
 
 #[test]
+async fn a_row_that_a_listing_leaves_out_writes_no_record_and_counts_no_denial() {
+    let sink = Arc::new(RecordingSink::default());
+    let rows = DecisionAudit::new(sink.clone(), Duration::from_secs(5)).rows();
+    let request = read_oplog(account_caller());
+    let class = request.operation.parts()[0].class().name();
+    let context = AuditContext::new(Surface::Internal);
+    let denials = [("class", class), ("surface", "internal")];
+    let before = counter("golem_authorization_denials_total", &denials);
+
+    let refused = rows
+        .authorizer(FixedAuthorizer(Decision::Deny(Denial::Forbidden {
+            missing_grant: None,
+        })))
+        .decide(&request, &context)
+        .await;
+    let allowed = rows
+        .authorizer(FixedAuthorizer(Decision::Allow(grantors())))
+        .decide(&request, &context)
+        .await;
+
+    assert!(matches!(refused, Ok(Decision::Deny(_))));
+    assert!(allowed == Ok(Decision::Allow(grantors())));
+    let records = sink.records();
+    assert!(records.len() == 1);
+    assert!(records[0].outcome == AuditOutcome::Allowed);
+    assert!(counter("golem_authorization_denials_total", &denials) == before);
+}
+
+#[test]
+async fn an_allowed_row_whose_record_cannot_be_written_fails_the_listing() {
+    let rows = DecisionAudit::new(Arc::new(FailingSink), Duration::from_secs(5)).rows();
+
+    let decision = rows
+        .authorizer(FixedAuthorizer(Decision::Allow(grantors())))
+        .decide(
+            &read_oplog(account_caller()),
+            &AuditContext::new(Surface::Internal),
+        )
+        .await;
+
+    assert!(decision.is_err());
+}
+
+#[test]
 fn the_failing_part_of_a_hosted_exec_follows_the_shape_of_its_denial() {
     let operation = hosted_exec();
 
