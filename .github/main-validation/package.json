@@ -8,7 +8,8 @@
     "lint": "oxlint --deny-warnings",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm run lint && npm run format:check",
-    "test": "bun test --timeout 180000"
+    "test": "bun test --timeout 180000",
+    "test:browser": "bun test ./observer/dashboard/browser.ts --timeout 60000"
   },
   "dependencies": {
     "effect": "4.1.2",
@@ -19,6 +20,7 @@
     "@types/node": "24.19.2",
     "dprint": "0.65.0",
     "oxlint": "1.94.0",
+    "playwright": "1.65.1",
     "typescript": "7.0.2"
   }
 }

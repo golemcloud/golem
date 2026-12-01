@@ -25,17 +25,17 @@ use super::{
     HostToolStreams, HostUnderlying, HostUnderlyingInvokeResult,
     HostUnderlyingInvokeResultWithStore, HostUnderlyingTool, HostUnderlyingToolWithStore,
     HostWithStore, InvocationResult, NotCancellable, Resource, StreamReader, StreamWriteError,
-    ToolAttachmentCounterparty, ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost,
-    ToolName, ToolOutputEntry, ToolOutputWriterEntry, ToolRpcEntry, ToolRpcError,
-    ToolStdinClosedEntry, ToolStdinEntry, ToolStdinStreamConsumer, ToolStdinStreamPumpTask,
-    ToolStdinWriterEntry, TypedSchemaValue, UnderlyingError, UnderlyingInvokeResultEntry,
-    UnderlyingToolEntry, WitRegisteredTool, WorkerCtx, admit_tool_response_secret_holds,
-    attachment_pair, boundary, cleanup_failed_tool_dispatch, close_stdin, create_output_attachment,
-    create_underlying_stdin, dispatch_tool_attempt, dispatch_tool_call, durability,
-    get_tool_invoke_results, input, invoke_tool_terminal, mpsc, observe_tool_invoke_plans,
-    project_tool_response, project_tool_unit, read_tool_attempt, reject_output,
-    reserve_invocation_id_before_await, resolve_tool_command, spawn_tool_execution,
-    tool_admission_activity, tool_rpc_for_current_owner, tool_rpc_resource,
+    ToolCallDispatch, ToolCallStdin, ToolCallTarget, ToolCommonHost, ToolName, ToolOutputEntry,
+    ToolOutputWriterEntry, ToolRpcEntry, ToolRpcError, ToolStdinClosedEntry, ToolStdinEntry,
+    ToolStdinStreamConsumer, ToolStdinStreamPumpTask, ToolStdinWriterEntry, TypedSchemaValue,
+    UnderlyingError, UnderlyingInvokeResultEntry, UnderlyingToolEntry, WitRegisteredTool,
+    WorkerCtx, admit_tool_response_secret_holds, attachment_pair, boundary,
+    cleanup_failed_tool_dispatch, close_stdin, create_output_attachment, create_underlying_stdin,
+    dispatch_tool_attempt, dispatch_tool_call, durability, get_tool_invoke_results, input,
+    invoke_tool_terminal, mpsc, observe_tool_invoke_plans, project_tool_response,
+    project_tool_unit, read_tool_attempt, reject_output, reserve_invocation_id_before_await,
+    resolve_tool_command, spawn_tool_execution, tool_admission_activity,
+    tool_rpc_for_current_owner, tool_rpc_resource,
 };
 
 impl<U: Send + 'static, Ctx: WorkerCtx> HostToolStdinWriterWithStore<U>
@@ -462,7 +462,6 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             EntityCallMode::Asynchronous,
             None,
             caller,
-            ToolAttachmentCounterparty::Guest,
         )
         .await;
         let state = match dispatch {

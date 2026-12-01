@@ -1,8 +1,8 @@
 import { Effect, Schema, Semaphore } from "effect"
 import { resolve } from "node:path"
 import { atomicJson, attempt, exists, now, object, readJson } from "../runtime.ts"
-import { instant, ProgressIdentity, ProgressState, publicRun, RunSchema } from "./model.ts"
-import type { Progress, Run } from "./model.ts"
+import { instant, ProgressIdentity, ProgressState, publicRun, RunSchema, summary, SummarySchema } from "./model.ts"
+import type { Progress, Run, Summary } from "./model.ts"
 
 const StoredRun = Schema.Struct({
   ...RunSchema.fields,
@@ -17,7 +17,20 @@ const StoredRun = Schema.Struct({
     (!run._progress_only || run.progress !== undefined)
   )
 )
-const Data = Schema.Struct({ updated_at: Schema.NullOr(RunSchema.fields.updated_at), runs: Schema.Array(StoredRun) })
+const Data = Schema.Struct({
+  updated_at: Schema.NullOr(RunSchema.fields.updated_at),
+  runs: Schema.Array(StoredRun),
+  // Newest first. Kept after the run record leaves the latest 200 attempts.
+  history: Schema.Array(SummarySchema)
+})
+const HISTORY_LIMIT = 5000
+const withSummary = (history: readonly Summary[], run: Run) => {
+  const item = summary(run)
+  const rest = history.filter((old) => old.run_id !== run.run_id || old.attempt !== run.attempt)
+  return (item ? [...rest, item] : rest)
+    .sort((a, b) => b.run_id - a.run_id || b.attempt - a.attempt)
+    .slice(0, HISTORY_LIMIT)
+}
 type Data = typeof Data.Type
 type StoredRun = typeof StoredRun.Type
 type Persist = (path: string, data: unknown) => Effect.Effect<void, Error>
@@ -42,12 +55,13 @@ export class Store {
   }
   static open = Effect.fn("Store.open")(function*(directory: string, persist: Persist = atomicJson) {
     const path = resolve(directory, "data.json")
-    const stored = (yield* exists(path)) ? yield* readJson(path) : { updated_at: null, runs: [] }
+    const stored = (yield* exists(path)) ? yield* readJson(path) : { updated_at: null, runs: [], history: [] }
     const data = yield* Schema.decodeUnknownEffect(Data)(
       yield* attempt(() => {
         const data = object(stored)
         if (!Array.isArray(data.runs)) return data
         return {
+          history: [],
           ...data,
           runs: data.runs.map((value) => {
             const run = object(value)
@@ -64,6 +78,7 @@ export class Store {
                 limits: ["Failure evidence was not recorded for this historical run."]
               },
               ...run,
+              tests: { blocked: null, ...object(run.tests) },
               analysis: { published_at: null, ...object(run.analysis) },
               ...(run.status === "completed" && run.progress !== undefined && !Object.hasOwn(run, "_progress_identity")
                 ? { _progress_identity: null }
@@ -73,7 +88,10 @@ export class Store {
         }
       })
     )
-    return new Store(path, data, persist)
+    const history = Object.hasOwn(object(stored), "history")
+      ? data
+      : { ...data, history: data.runs.reduce((all, run) => withSummary(all, run), [] as readonly Summary[]) }
+    return new Store(path, history, persist)
   })
   snapshot() {
     // Replacements publish a fully persisted immutable snapshot; readers never wait for disk IO.
@@ -85,7 +103,7 @@ export class Store {
       }
       return ["in_progress", "completed"].includes(run.status) && run.conclusion !== "cancelled"
     }).map(({ _progress_identity, _progress_only, ...run }) => run)
-    return { updated_at: this.data.updated_at, runs, skipped_wakeups: skipped }
+    return { updated_at: this.data.updated_at, runs, history: this.data.history, skipped_wakeups: skipped }
   }
   update(request: Update) {
     return this.lock.withPermits(1)(Effect.gen({ self: this }, function*() {
@@ -177,7 +195,12 @@ export class Store {
         runs = runs.filter((old) => old.run_id !== run.run_id || old.attempt !== run.attempt).concat(run)
       }
       runs.sort((a, b) => b.run_id - a.run_id || b.attempt - a.attempt)
-      const data = { updated_at: request._tag === "Progress" ? this.data.updated_at : now(), runs: runs.slice(0, 200) }
+      const history = request._tag === "Observation" ? withSummary(this.data.history, request.run) : this.data.history
+      const data = {
+        updated_at: request._tag === "Progress" ? this.data.updated_at : now(),
+        runs: runs.slice(0, 200),
+        history
+      }
       // Once a write starts, publish its confirmed result before releasing the permit.
       yield* Effect.uninterruptible(Effect.gen({ self: this }, function*() {
         yield* this.persist(this.path, data).pipe(Effect.mapError((cause) => new PersistenceError({ cause })))

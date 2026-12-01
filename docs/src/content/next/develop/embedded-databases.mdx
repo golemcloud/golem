@@ -69,8 +69,8 @@ SQLite can run in memory or store a database in the agent's isolated filesystem.
     rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "wasm32-wasi-vfs"] }
 
     [patch.crates-io]
-    rusqlite = { git = "https://github.com/golemcloud/rusqlite", rev = "40024c3f7a2e1dfc2b36aac33e3d84ee04bfb700" }
-    libsqlite3-sys = { git = "https://github.com/golemcloud/rusqlite", rev = "40024c3f7a2e1dfc2b36aac33e3d84ee04bfb700" }
+    rusqlite = { git = "https://github.com/golemcloud/rusqlite", rev = "a7b98c0ba4537935e5cdf1def8ec6c3cff8f6461" }
+    libsqlite3-sys = { git = "https://github.com/golemcloud/rusqlite", rev = "a7b98c0ba4537935e5cdf1def8ec6c3cff8f6461" }
     ```
 
     `Connection::open_in_memory()` stores the database in memory. To store it in the agent
@@ -107,9 +107,23 @@ SQLite can run in memory or store a database in the agent's isolated filesystem.
 </Tabs>
 
 <Callout type="warning">
-  Keep one connection open per database file. Concurrent connections to the same file are not
-  supported.
+  In TypeScript and Effect TypeScript agents, keep one connection open per database file.
+  Concurrent connections to the same file are not supported.
 </Callout>
+
+### SQLite file locks in Rust agents
+
+With the patched `rusqlite`, SQLite file locks work in a Rust agent. The agent and the bodies of
+its tool calls see the same database files, and their connections share the locks of each file:
+
+- The agent and its tool calls use a file one at a time. A connection waits while a connection of
+  another one reads or writes the file.
+- The connections of one call follow the rules of SQLite: readers continue beside one writer, and
+  a second writer gets `SQLITE_BUSY` at once.
+- A connection waits at most the executor's file lock wait bound (5 seconds by default). It then
+  gets `SQLITE_BUSY`.
+- A wait that would close a cycle of waits gets `SQLITE_BUSY` at once.
+- The locks of a tool call that traps or ends are released with it.
 
 ### SQLite limitations
 

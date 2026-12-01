@@ -488,7 +488,9 @@ impl AgentSecretRepo for DbAgentSecretRepo<PostgresPool> {
                         sec.owner_kind, sec.agent_id, sec.agent_fingerprint, sec.agent_type, sec.tool_name,
                         er.name AS environment_name,
                         ap.name AS application_name,
-                        a.email AS owner_account_email
+                        ap.application_id,
+                        a.email AS owner_account_email,
+                        a.account_id AS owner_account_id
                     FROM agent_secrets sec
                     JOIN environments e ON e.environment_id = sec.environment_id
                     JOIN environment_revisions er
