@@ -9147,6 +9147,7 @@ mod tests {
                         harness.create_request(false),
                         Some(key),
                         caller,
+                        Surface::HttpRoute,
                     )
                     .await
                     .unwrap()
@@ -9518,6 +9519,7 @@ mod tests {
                 account_roles: BTreeSet::<AccountRole>::new(),
                 effective_surface: surface(),
                 delegation_surface: None,
+                authenticated_by: None,
             })
         };
         let as_agent =
@@ -9544,6 +9546,7 @@ mod tests {
                         harness.create_request(false),
                         Some(key),
                         auth,
+                        Surface::Rest,
                     )
                     .await
                     .unwrap()
