@@ -164,15 +164,13 @@ fn is_domain(text: &str) -> bool {
         })
 }
 
+/// The stored form of a grant: its canonical text and its agent fingerprints. The decoders
+/// parse the text, so a stored grant passes the same checks as a grant that a user writes.
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
 #[cfg_attr(feature = "full", desert(evolution()))]
 pub(super) struct GrantRecord {
-    pub(super) class: Class,
-    pub(super) owner: OwnerPattern,
-    pub(super) recipient: Recipient,
-    pub(super) verb: Option<Verb>,
-    pub(super) resource: ResourcePattern,
+    pub(super) text: String,
     pub(super) agent_fingerprints: BTreeMap<AgentId, AgentFingerprint>,
 }
 
@@ -180,13 +178,7 @@ impl TryFrom<GrantRecord> for Grant {
     type Error = ParseError;
 
     fn try_from(record: GrantRecord) -> Result<Self, Self::Error> {
-        let mut grant = Self::new(
-            record.class,
-            record.owner,
-            record.recipient,
-            record.verb,
-            record.resource,
-        )?;
+        let mut grant: Grant = record.text.parse()?;
         grant.agent_fingerprints = record.agent_fingerprints;
         Ok(grant)
     }
@@ -195,11 +187,7 @@ impl TryFrom<GrantRecord> for Grant {
 impl From<Grant> for GrantRecord {
     fn from(grant: Grant) -> Self {
         Self {
-            class: grant.class,
-            owner: grant.owner,
-            recipient: grant.recipient,
-            verb: grant.verb,
-            resource: grant.resource,
+            text: grant.to_string(),
             agent_fingerprints: grant.agent_fingerprints,
         }
     }
@@ -226,9 +214,7 @@ impl desert_rust::BinaryDeserializer for Grant {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "full", derive(desert_rust::BinaryCodec))]
-#[cfg_attr(feature = "full", desert(evolution()))]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourcePattern {
     Any,
     Empty,
