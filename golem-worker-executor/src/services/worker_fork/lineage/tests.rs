@@ -21,6 +21,7 @@ use crate::model::ExecutionStatus;
 use crate::services::oplog::tests::{ReadCountingBlobStorage, ReadCountingIndexedStorage};
 use crate::services::oplog::{CommitLevel, PrimaryOplogService};
 use arc_swap::ArcSwap;
+use futures::StreamExt;
 use golem_common::model::account::{AccountEmail, AccountId};
 use golem_common::model::component::ComponentRevision;
 use golem_common::model::durable_stream::{
@@ -267,15 +268,11 @@ async fn revert_marker_requires_adjacent_matching_revert() {
 }
 
 #[test]
-async fn bare_revert_and_guest_jump_remain_valid_lineage_history() {
+async fn bare_revert_remains_valid_lineage_history() {
     let identity = owner("source");
     let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(37));
     let fixture = ServiceFixture::new(&identity, fingerprint).await;
-    fixture
-        .oplog
-        .add(OplogEntry::jump(None, OplogRegion::from_range(2..=2)))
-        .await
-        .unwrap();
+    fixture.oplog.add(OplogEntry::grow_memory(1)).await.unwrap();
     fixture
         .oplog
         .add(OplogEntry::revert(OplogRegion::from_range(2..=2)))
@@ -719,12 +716,11 @@ async fn suffix_discovery_is_fixed_to_its_horizon_and_finds_a_later_marker() {
 }
 
 #[test]
-#[should_panic(expected = "missing oplog entries in range [2..=2]")]
 async fn service_lineage_loader_rejects_a_missing_requested_range() {
     let source = owner("source");
     let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(37));
     let fixture = ServiceFixture::new(&source, fingerprint).await;
-    StreamForkLineage::load_from_service(
+    let error = StreamForkLineage::load_from_service(
         &*fixture.service,
         &source,
         AgentMode::Durable,
@@ -732,7 +728,15 @@ async fn service_lineage_loader_rejects_a_missing_requested_range() {
         OplogIndex::from_u64(2),
     )
     .await
-    .unwrap();
+    .expect_err("the missing range must retain its typed error");
+    assert_eq!(error.agent_id, source.agent_id);
+    assert_eq!(
+        error.error,
+        OplogReadError::Gap {
+            start: OplogIndex::from_u64(2),
+            end: OplogIndex::from_u64(2),
+        }
+    );
 }
 
 #[test]
@@ -799,8 +803,54 @@ fn test_invocation_id(value: String) -> InvocationId {
 }
 
 #[test]
+async fn an_undecodable_lineage_record_keeps_its_index_and_class() {
+    use golem_common::model::oplog::OplogPayload;
+
+    let identity = owner("source");
+    let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(41));
+    let fixture = ServiceFixture::new(&identity, fingerprint).await;
+    futures::stream::iter(1..=3)
+        .for_each(|size| {
+            let oplog = &fixture.oplog;
+            async move {
+                oplog.add(OplogEntry::grow_memory(size)).await.unwrap();
+            }
+        })
+        .await;
+    let unreadable_index = fixture
+        .oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            summary: None,
+            record: OplogPayload::SerializedInline {
+                bytes: vec![255, 7, 7],
+                cached: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let error = StreamForkLineage::load(&*fixture.oplog, &identity, fingerprint)
+        .await
+        .expect_err("an undecodable lineage record must fail the load");
+
+    assert_eq!(error.agent_id, identity.agent_id);
+    assert!(matches!(error.error, OplogReadError::Corruption { .. }));
+    let text = error.to_string();
+    assert!(
+        text.contains(&format!("at oplog index {unreadable_index}:")),
+        "{text}"
+    );
+    assert!(
+        text.contains("unknown serialization version: 255"),
+        "{text}"
+    );
+}
+
+#[test]
 async fn a_fork_cut_search_reads_from_the_retained_start() {
-    use crate::services::oplog::retention::test_oplog::{RetainedOplog, idx, jump};
+    use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry, idx};
 
     let revert = |index: u64| OplogEntry::Revert {
         timestamp: Timestamp::from(index),
@@ -815,7 +865,7 @@ async fn a_fork_cut_search_reads_from_the_retained_start() {
             if index == 3 {
                 revert(index)
             } else {
-                jump(index)
+                dated_entry(index)
             }
         }))
         .await;
@@ -844,7 +894,7 @@ async fn a_fork_cut_search_reads_from_the_retained_start() {
 
 #[test]
 async fn a_lineage_load_reads_from_the_retained_start() {
-    use crate::services::oplog::retention::test_oplog::{RetainedOplog, idx, jump};
+    use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry, idx};
 
     let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(37));
     let oplog = RetainedOplog::new().await;
@@ -856,7 +906,7 @@ async fn a_lineage_load_reads_from_the_retained_start() {
                     dropped_region: OplogRegion::from_range(2..=2),
                 }
             } else {
-                jump(index)
+                dated_entry(index)
             }
         }))
         .await;
@@ -1022,14 +1072,14 @@ impl OplogService for ScriptedReadService {
         _idx: OplogIndex,
         _n: u64,
     ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        use crate::services::oplog::retention::test_oplog::{idx, jump};
+        use crate::services::oplog::retention::test_oplog::{dated_entry, idx};
 
         let served = self
             .served
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self.reads[served.min(self.reads.len() - 1)]
             .iter()
-            .map(|index| (idx(*index), jump(*index)))
+            .map(|index| (idx(*index), dated_entry(*index)))
             .collect())
     }
 
@@ -1075,7 +1125,7 @@ impl OplogService for ScriptedReadService {
     }
 }
 
-async fn load_with_reads(reads: &[&[u64]]) -> Result<StreamForkLineage, String> {
+async fn load_with_reads(reads: &[&[u64]]) -> Result<StreamForkLineage, UnreadableOplog> {
     StreamForkLineage::load_from_service(
         &ScriptedReadService::new(reads),
         &owner("source"),
@@ -1090,11 +1140,17 @@ async fn load_with_reads(reads: &[&[u64]]) -> Result<StreamForkLineage, String> 
 async fn a_lineage_read_with_an_entry_less_fails() {
     assert_eq!(
         load_with_reads(&[&[1, 3, 4]]).await,
-        Err("missing oplog entries while discovering reverted stream history".to_string())
+        Err(UnreadableOplog::new(
+            &owner("source").agent_id,
+            lineage_corruption("missing oplog entries while discovering reverted stream history",)
+        ))
     );
     assert_eq!(
         load_with_reads(&[&[1, 2, 3, 4], &[1, 3, 4]]).await,
-        Err("missing oplog entries while loading stream fork lineage".to_string()),
+        Err(UnreadableOplog::new(
+            &owner("source").agent_id,
+            lineage_corruption("missing oplog entries while loading stream fork lineage",)
+        )),
         "the second pass checks its read too"
     );
     assert_eq!(
@@ -1106,7 +1162,10 @@ async fn a_lineage_read_with_an_entry_less_fails() {
             OplogIndex::from_u64(4),
         )
         .await,
-        Err("missing oplog entries while discovering stream fork lineage".to_string())
+        Err(UnreadableOplog::new(
+            &owner("source").agent_id,
+            lineage_corruption("missing oplog entries while discovering stream fork lineage",)
+        ))
     );
 }
 
@@ -1114,6 +1173,9 @@ async fn a_lineage_read_with_an_entry_less_fails() {
 async fn a_lineage_read_with_a_gap_fails() {
     assert_eq!(
         load_with_reads(&[&[1, 3, 4, 5]]).await,
-        Err("noncontiguous oplog while discovering reverted stream history".to_string())
+        Err(UnreadableOplog::new(
+            &owner("source").agent_id,
+            lineage_corruption("noncontiguous oplog while discovering reverted stream history",)
+        ))
     );
 }

@@ -15,7 +15,6 @@
 use super::*;
 use crate::services::golem_config::ScanBudget;
 use crate::services::oplog::retention::{OplogRange, OplogRetention};
-use crate::services::oplog::{OplogReadError, UnreadableOplog};
 use golem_common::model::oplog::{OplogCursor, OplogScan, OplogScanAllowance};
 use golem_service_base::error::worker_executor::StaleCursorReason;
 use std::collections::BTreeMap;
@@ -259,7 +258,7 @@ pub async fn get_public_oplog_entry(
 /// Reads up to `count` oplog entries from `initial_oplog_index` and adds the entries that match
 /// `filter` to the chunk, in the form that `builder` selects. The chunk ends early at the first
 /// matching entry that does not fit; the cursor of the chunk then points to that entry, and the
-/// returned flag is `true`. `retention` gives the entries that the read reads: see
+/// returned flag is `true`. A stored value that does not read keeps its entry index. `retention` gives the entries that the read reads: see
 /// [`OplogRetention::page`].
 #[allow(clippy::too_many_arguments)]
 async fn read_public_oplog_chunk<B: ChunkBuilder>(
@@ -282,8 +281,7 @@ async fn read_public_oplog_chunk<B: ChunkBuilder>(
     let initial_oplog_index = initial_oplog_index.max(OplogIndex::INITIAL);
     let last_index = oplog_service
         .get_last_index(owned_agent_id, agent_mode)
-        .await
-        .map_err(public_oplog_read_error)?;
+        .await?;
     let page = retention.page(
         &owned_agent_id.agent_id,
         initial_oplog_index,
@@ -335,10 +333,11 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
     pinned_plugins: &mut Option<Vec<InstalledPlugin>>,
 ) -> Result<(PublicOplogChunk<B::Entry>, bool), WorkerExecutorError> {
     let raw_entries = match range {
-        Some(range) => oplog_service
-            .read_exact(owned_agent_id, agent_mode, range.start, range.count)
-            .await
-            .map_err(public_oplog_read_error)?,
+        Some(range) => {
+            oplog_service
+                .read_exact(owned_agent_id, agent_mode, range.start, range.count)
+                .await?
+        }
         None => BTreeMap::new(),
     };
 
@@ -357,8 +356,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
         } else {
             create = oplog_service
                 .read_exact(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
-                .await
-                .map_err(public_oplog_read_error)?;
+                .await?;
             create.get(&OplogIndex::INITIAL).ok_or_else(|| {
                 WorkerExecutorError::unknown("standalone owner has no Create entry")
             })?
@@ -404,9 +402,9 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
         let attribution = attribution_resolver
             .attribution_for_entry(index, &raw_entry)
             .await?;
-        let entry = PublicOplogEntry::from_oplog_entry(
+        let entry = PublicOplogEntry::from_enrichment_entry(
             index,
-            raw_entry,
+            raw_entry.into(),
             oplog_service.clone(),
             components.clone(),
             owned_agent_id,
@@ -418,8 +416,7 @@ async fn read_public_oplog_range<B: ChunkBuilder>(
             claims,
             pinned_plugins.as_deref(),
         )
-        .await
-        .map_err(WorkerExecutorError::unknown)?;
+        .await?;
         if filter.is_none_or(|query| entry.matches(query)) {
             let entry = PublicOplogEntryWithIndex {
                 oplog_index: index,
@@ -1146,14 +1143,6 @@ pub async fn search_guest_oplog(
     }
 }
 
-/// A public entry read keeps typed expiry. Other storage failures keep their public error text.
-pub(super) fn public_oplog_read_error(error: UnreadableOplog) -> WorkerExecutorError {
-    match error.error {
-        OplogReadError::Expired { .. } => error.into(),
-        _ => WorkerExecutorError::unknown(error.to_string()),
-    }
-}
-
 /// The text of a failed guest oplog read. The guest gets it in `internal-error`, because the
 /// guest oplog API has no case for an expired read. An entry or a query without a public form
 /// gives its own text, and every other error gives its display text, so an expired read names
@@ -1260,5 +1249,180 @@ pub async fn oplog_page_start(
             .await?;
             Ok((start, revision))
         }
+    }
+}
+
+#[cfg(test)]
+mod read_error_tests {
+    use super::*;
+    use crate::services::oplog::tests::{
+        default_execution_status, default_last_known_status, make_agent_metadata,
+    };
+    use crate::services::oplog::{CommitLevel, PrimaryOplogService};
+    use crate::services::worker::session_index_tests::UnusedComponentService;
+    use crate::storage::indexed::memory::InMemoryIndexedStorage;
+    use futures::StreamExt;
+    use golem_common::model::account::AccountId;
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::{RetryConfig, Timestamp};
+    use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
+    use test_r::test;
+    use uuid::Uuid;
+
+    /// A durable oplog whose entry 6 is an `End` with a response that does not decode.
+    async fn oplog_with_undecodable_end() -> (Arc<dyn OplogService>, OwnedAgentId) {
+        let service = Arc::new(
+            PrimaryOplogService::new(
+                Arc::new(InMemoryIndexedStorage::new()),
+                Arc::new(InMemoryBlobStorage::new()),
+                1,
+                1,
+                100,
+                32,
+                RetryConfig::default(),
+            )
+            .await,
+        );
+        let agent_id = crate::test_agent_id("public-oplog-unreadable");
+        let environment_id = EnvironmentId::new();
+        let owned_agent_id = OwnedAgentId::new(environment_id, &agent_id);
+        let oplog = service
+            .open(
+                &mut service.lock_lifecycle(&agent_id).await,
+                &owned_agent_id,
+                AgentMode::Durable,
+                None,
+                make_agent_metadata(agent_id, AccountId::new(), environment_id),
+                default_last_known_status(),
+                default_execution_status(AgentMode::Durable),
+                None,
+            )
+            .await
+            .unwrap();
+        futures::stream::iter(1..=5)
+            .for_each(|size| {
+                let oplog = &oplog;
+                async move {
+                    oplog.add(OplogEntry::grow_memory(size)).await.unwrap();
+                }
+            })
+            .await;
+        oplog
+            .add(OplogEntry::End {
+                timestamp: Timestamp::now_utc(),
+                start_index: OplogIndex::from_u64(5),
+                response: Some(OplogPayload::SerializedInline {
+                    bytes: vec![255, 7, 7],
+                    cached: None,
+                }),
+                forced_commit: false,
+                span_finished: None,
+                span_attributes: None,
+            })
+            .await
+            .unwrap();
+        oplog.add(OplogEntry::grow_memory(6)).await.unwrap();
+        oplog.commit(CommitLevel::Always).await.unwrap();
+        (service, owned_agent_id)
+    }
+
+    #[test]
+    async fn an_undecodable_payload_fails_the_entry_read_as_unreadable_at_its_index() {
+        let (service, owned_agent_id) = oplog_with_undecodable_end().await;
+
+        let error = get_public_oplog_entry(
+            Arc::new(UnusedComponentService),
+            service,
+            &owned_agent_id,
+            AgentMode::Durable,
+            ComponentId(Uuid::from_u128(0xc0)),
+            OwnerKind::ComponentAgent,
+            None,
+            OplogIndex::from_u64(6),
+            Some(ComponentRevision::INITIAL),
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .expect_err("an undecodable payload must fail the read");
+
+        assert_unreadable_at_entry_6(&owned_agent_id, error);
+    }
+
+    #[test]
+    async fn an_undecodable_payload_names_its_entry_and_version_in_a_page_read() {
+        let (service, owned_agent_id) = oplog_with_undecodable_end().await;
+
+        let error = get_public_oplog_page(
+            Arc::new(UnusedComponentService),
+            service,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            ComponentId(Uuid::from_u128(0xc0)),
+            OwnerKind::ComponentAgent,
+            None,
+            ComponentRevision::INITIAL,
+            OplogIndex::from_u64(2),
+            PublicOplogPageLimits {
+                count: 10,
+                max_bytes: 1 << 20,
+                max_entry_bytes: 1 << 20,
+            },
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .err()
+        .expect("an undecodable payload must fail the page");
+
+        assert_unreadable_at_entry_6(&owned_agent_id, error);
+    }
+
+    #[test]
+    async fn an_undecodable_payload_names_its_entry_and_version_in_a_search_page() {
+        let (service, owned_agent_id) = oplog_with_undecodable_end().await;
+
+        let error = search_public_oplog_page(
+            Arc::new(UnusedComponentService),
+            service,
+            &owned_agent_id,
+            AgentMode::Durable,
+            OplogRetention::FULL,
+            ComponentId(Uuid::from_u128(0xc0)),
+            OwnerKind::ComponentAgent,
+            None,
+            ComponentRevision::INITIAL,
+            OplogIndex::from_u64(2),
+            PublicOplogPageLimits {
+                count: 10,
+                max_bytes: 1 << 20,
+                max_entry_bytes: 1 << 20,
+            },
+            "end",
+            ScanBudget::default(),
+            ClaimVisibility::Hidden,
+        )
+        .await
+        .err()
+        .expect("an undecodable payload must fail the search");
+
+        assert_unreadable_at_entry_6(&owned_agent_id, error);
+    }
+
+    /// The error is `OplogFailed` for the agent that owns the oplog, and names entry 6 and the
+    /// version byte that does not decode.
+    fn assert_unreadable_at_entry_6(owned_agent_id: &OwnedAgentId, error: WorkerExecutorError) {
+        let WorkerExecutorError::OplogFailed {
+            agent_id,
+            failure: golem_service_base::error::worker_executor::OplogFailure::Failed { details },
+        } = &error
+        else {
+            panic!("expected an unreadable oplog, got {error:?}");
+        };
+        assert_eq!(*agent_id, owned_agent_id.agent_id);
+        assert!(details.contains("at oplog index 6:"), "{details}");
+        assert!(
+            details.contains("unknown serialization version: 255"),
+            "{details}"
+        );
     }
 }

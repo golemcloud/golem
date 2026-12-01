@@ -260,6 +260,7 @@ where
             | OplogEntry::Cancelled { .. }
             | OplogEntry::CompletionDiscarded { .. }
             | OplogEntry::CompletionDelivered { .. }
+            | OplogEntry::FilesystemOrderingPoint { .. }
             | OplogEntry::AgentInvocationStarted { .. }
             | OplogEntry::AgentInvocationReturned { .. }
             | OplogEntry::AgentInvocationFinished { .. }
@@ -268,7 +269,6 @@ where
             | OplogEntry::Suspend { .. }
             | OplogEntry::Error { .. }
             | OplogEntry::RecoverySucceeded { .. }
-            | OplogEntry::Jump { .. }
             | OplogEntry::Interrupted { .. }
             | OplogEntry::Exited { .. }
             | OplogEntry::PendingAgentInvocation { .. }

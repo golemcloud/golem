@@ -1282,7 +1282,7 @@ async fn merge_named_retry_policy_tiers_precedence_removal_and_sorting() {
 
 #[test]
 async fn the_error_count_reads_from_the_retry_point_or_the_retained_start() {
-    use crate::services::oplog::retention::test_oplog::{RetainedOplog, idx, jump};
+    use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry, idx};
     use golem_common::model::oplog::AgentError;
 
     let error = |index: u64, retry_from: u64| OplogEntry::Error {
@@ -1302,7 +1302,7 @@ async fn the_error_count_reads_from_the_retry_point_or_the_retained_start() {
             3 | 5 | 9 => error(index, 2),
             // The last entry is an error, as when the count follows the write of an error.
             7 | 10 => error(index, 6),
-            _ => jump(index),
+            _ => dated_entry(index),
         }))
         .await;
 

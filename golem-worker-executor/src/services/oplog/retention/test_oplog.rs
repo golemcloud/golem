@@ -40,7 +40,6 @@ use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::oplog::{
     CreateRequest, CreateRequestKind, OplogEntry, OplogIndex, PayloadId, RawOplogPayload,
 };
-use golem_common::model::regions::OplogRegion;
 use golem_common::model::type_id::TypeId;
 use golem_common::model::{
     AgentFingerprint, AgentId, AgentMetadata, AgentStatusRecord, OwnedAgentId, ScanCursor,
@@ -81,16 +80,11 @@ pub(crate) fn retained_handle(
     ))
 }
 
-/// An entry with a fixed timestamp, because the oplog stores timestamps in milliseconds. The jump
-/// names its own index, so that each entry is different.
-pub(crate) fn jump(index: u64) -> OplogEntry {
-    OplogEntry::Jump {
+/// A zero-size memory entry with a distinct fixed timestamp for each index.
+pub(crate) fn dated_entry(index: u64) -> OplogEntry {
+    OplogEntry::GrowMemory {
         timestamp: Timestamp::from(index),
-        entity_parent_start_index: None,
-        jump: OplogRegion {
-            start: idx(index),
-            end: idx(index),
-        },
+        delta: 0,
     }
 }
 
@@ -319,9 +313,9 @@ impl RetainedOplog {
         oplog.commit(CommitLevel::Always).await.unwrap();
     }
 
-    /// An oplog with the entries 1 to `last`, each made by [`jump`].
+    /// An oplog with the entries 1 to `last`, each made by [`dated_entry`].
     pub async fn with_jumps(&self, last: u64) {
-        self.add((1..=last).map(jump)).await;
+        self.add((1..=last).map(dated_entry)).await;
     }
 
     pub async fn advance(&self, to: u64) -> OplogRetention {
@@ -436,7 +430,7 @@ impl Oplog for RecordingOplog {
     ) -> Result<Vec<(OplogIndex, OplogEntry)>, OplogError> {
         let records = make_batch(idx(21));
         self.record(format!("add_durable_stream_batch({})", records.len()));
-        Ok(vec![(idx(21), jump(21))])
+        Ok(vec![(idx(21), dated_entry(21))])
     }
 
     async fn drop_prefix(&self, last_dropped_id: OplogIndex) -> u64 {
@@ -454,7 +448,7 @@ impl Oplog for RecordingOplog {
         level: CommitLevel,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogError> {
         self.record(format!("commit({level:?})"));
-        Ok(BTreeMap::from([(idx(8), jump(8))]))
+        Ok(BTreeMap::from([(idx(8), dated_entry(8))]))
     }
 
     async fn current_oplog_index(&self) -> OplogIndex {
@@ -847,7 +841,7 @@ impl OplogService for RecordingOplogService {
             "read_source({owned_agent_id}, {agent_mode:?}, {start}, {n})"
         ));
         Ok((start.as_u64()..start.as_u64() + n)
-            .map(|index| (idx(index), jump(index)))
+            .map(|index| (idx(index), dated_entry(index)))
             .collect())
     }
 

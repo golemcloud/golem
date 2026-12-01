@@ -251,6 +251,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
             "durable" => AgentMode::Durable,
             other => panic!("unknown mode {other}"),
         },
+        serial: true,
         snapshotting: if input["snapshot"] == true {
             Snapshotting::Enabled(SnapshottingConfig::Default(Empty {}))
         } else {
@@ -271,6 +272,7 @@ fn agent(input: &Value) -> AgentTypeSchema {
             file_response_headers: vec![],
             openapi_provider_method: input["provider"].as_str().map(str::to_string),
         }),
+        a2a: None,
     }
 }
 

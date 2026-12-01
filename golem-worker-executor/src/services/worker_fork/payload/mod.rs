@@ -81,7 +81,6 @@ where
         | OplogEntry::Suspend { .. }
         | OplogEntry::Error { .. }
         | OplogEntry::RecoverySucceeded { .. }
-        | OplogEntry::Jump { .. }
         | OplogEntry::Interrupted { .. }
         | OplogEntry::Resumed { .. }
         | OplogEntry::Exited { .. }
@@ -123,6 +122,7 @@ where
         | OplogEntry::CardTransferConfirmed { .. }
         | OplogEntry::CompletionDiscarded { .. }
         | OplogEntry::CompletionDelivered { .. }
+        | OplogEntry::FilesystemOrderingPoint { .. }
         | OplogEntry::ToolAttachmentControl { .. }
         | OplogEntry::SnapshotConfirmed { .. }
         | OplogEntry::SpanClosed { .. } => {}

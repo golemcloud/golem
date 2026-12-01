@@ -13,7 +13,10 @@
 // limitations under the License.
 
 use crate::services::oplog::retention::OplogRetention;
-use crate::services::oplog::{Oplog, OplogOps, OplogService, OplogServiceOps, UnreadableOplog};
+use crate::services::oplog::{
+    Oplog, OplogOps, OplogReadError, OplogReadSource, OplogService, OplogServiceOps,
+    UnreadableOplog,
+};
 use golem_common::model::agent::AgentMode;
 use golem_common::model::durable_stream::{
     DURABLE_STREAM_FORMAT_VERSION, LocalStreamId, StreamForkCutRecord, StreamItemsPayload,
@@ -41,6 +44,10 @@ enum LineageSource<'a> {
     },
 }
 
+fn lineage_corruption(detail: impl Into<String>) -> OplogReadError {
+    OplogReadError::corruption(OplogReadSource::Other("stream fork lineage"), detail)
+}
+
 impl LineageSource<'_> {
     async fn retention(&self) -> Result<OplogRetention, UnreadableOplog> {
         match self {
@@ -57,7 +64,7 @@ impl LineageSource<'_> {
         &self,
         index: OplogIndex,
         count: u64,
-    ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+    ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
         match self {
             Self::Open(oplog) => oplog.read_exact(index, count).await,
             Self::Service {
@@ -66,40 +73,43 @@ impl LineageSource<'_> {
                 mode,
             } => service.read_exact(owner, *mode, index, count).await,
         }
+        .map_err(|error| error.error)
     }
 
     async fn download_session(
         &self,
+        index: OplogIndex,
         payload: golem_common::model::oplog::OplogPayload<StreamSessionRecord>,
-    ) -> Result<StreamSessionRecord, String> {
+    ) -> Result<StreamSessionRecord, OplogReadError> {
         match self {
-            Self::Open(oplog) => oplog.download_payload(payload).await,
+            Self::Open(oplog) => oplog.download_payload_classified(payload).await,
             Self::Service {
                 service,
                 owner,
                 mode,
-            } => service
-                .download_payload(owner, *mode, payload)
-                .await
-                .map_err(String::from),
+            } => service.download_payload(owner, *mode, payload).await,
         }
+        .map_err(|error| {
+            OplogReadError::of_payload(OplogReadSource::Other("stream fork lineage"), index, error)
+        })
     }
 
     async fn download_registration(
         &self,
+        index: OplogIndex,
         payload: golem_common::model::oplog::OplogPayload<StreamRegisteredRecord>,
-    ) -> Result<StreamRegisteredRecord, String> {
+    ) -> Result<StreamRegisteredRecord, OplogReadError> {
         match self {
-            Self::Open(oplog) => oplog.download_payload(payload).await,
+            Self::Open(oplog) => oplog.download_payload_classified(payload).await,
             Self::Service {
                 service,
                 owner,
                 mode,
-            } => service
-                .download_payload(owner, *mode, payload)
-                .await
-                .map_err(String::from),
+            } => service.download_payload(owner, *mode, payload).await,
         }
+        .map_err(|error| {
+            OplogReadError::of_payload(OplogReadSource::Other("stream fork lineage"), index, error)
+        })
     }
 }
 
@@ -110,7 +120,8 @@ impl StreamForkLineage {
         mode: AgentMode,
         from: OplogIndex,
         horizon: OplogIndex,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, UnreadableOplog> {
+        let unreadable = |error| UnreadableOplog::new(&owner.agent_id, error);
         if from > horizon {
             return Ok(false);
         }
@@ -119,23 +130,24 @@ impl StreamForkLineage {
             owner,
             mode,
         };
-        let retention = source
-            .retention()
-            .await
-            .map_err(|error| error.to_string())?;
+        let retention = source.retention().await?;
         let mut next = from;
         while let Some(chunk) = retention.chunk(next, horizon, 1024) {
             let entries = source
                 .read_exact(chunk.start, chunk.count)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(unreadable)?;
             if entries.len() as u64 != chunk.count {
-                return Err("missing oplog entries while discovering stream fork lineage".into());
+                return Err(unreadable(lineage_corruption(
+                    "missing oplog entries while discovering stream fork lineage",
+                )));
             }
             next = chunk.start;
             for (index, entry) in entries {
                 if index != next {
-                    return Err("noncontiguous oplog while discovering stream fork lineage".into());
+                    return Err(unreadable(lineage_corruption(
+                        "noncontiguous oplog while discovering stream fork lineage",
+                    )));
                 }
                 next = index.next();
                 if matches!(entry, OplogEntry::Revert { .. }) {
@@ -143,7 +155,10 @@ impl StreamForkLineage {
                 }
                 if let OplogEntry::StreamSession { record, .. } = entry
                     && matches!(
-                        source.download_session(record).await?,
+                        source
+                            .download_session(index, record)
+                            .await
+                            .map_err(unreadable)?,
                         StreamSessionRecord::ForkCut(_)
                     )
                 {
@@ -158,25 +173,35 @@ impl StreamForkLineage {
         oplog: &dyn Oplog,
         owner: &OwnedAgentId,
         fingerprint: AgentFingerprint,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, UnreadableOplog> {
         let horizon = oplog.current_oplog_index().await;
         Self::load_at_horizon(oplog, owner, fingerprint, horizon).await
     }
 
+    /// Loads the lineage of the open oplog of `owner` up to `horizon`. An entry that does not read
+    /// or a lineage that is not valid makes the oplog of `owner` unreadable.
     pub(crate) async fn load_at_horizon(
         oplog: &dyn Oplog,
-        _owner: &OwnedAgentId,
+        owner: &OwnedAgentId,
         _fingerprint: AgentFingerprint,
         horizon: OplogIndex,
-    ) -> Result<Self, String> {
-        Self::load_from_source(LineageSource::Open(oplog), horizon, None).await
+    ) -> Result<Self, UnreadableOplog> {
+        Self::load_from_source(LineageSource::Open(oplog), horizon, None)
+            .await
+            .map_err(|error| UnreadableOplog::new(&owner.agent_id, error))
     }
 
+    /// Validates `cut` against the lineage of the open oplog of `owner` up to its cut index. An
+    /// entry that does not read or a lineage that is not valid with `cut` makes the oplog of
+    /// `owner` unreadable.
     pub(crate) async fn validate_fork_cut(
         oplog: &dyn Oplog,
+        owner: &OwnedAgentId,
         cut: StreamForkCutRecord,
-    ) -> Result<Self, String> {
-        Self::load_from_source(LineageSource::Open(oplog), cut.cut_index, Some(cut)).await
+    ) -> Result<Self, UnreadableOplog> {
+        Self::load_from_source(LineageSource::Open(oplog), cut.cut_index, Some(cut))
+            .await
+            .map_err(|error| UnreadableOplog::new(&owner.agent_id, error))
     }
 
     pub async fn load_from_service(
@@ -185,7 +210,7 @@ impl StreamForkLineage {
         mode: AgentMode,
         _fingerprint: AgentFingerprint,
         horizon: OplogIndex,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, UnreadableOplog> {
         Self::load_from_source(
             LineageSource::Service {
                 service,
@@ -196,39 +221,33 @@ impl StreamForkLineage {
             None,
         )
         .await
+        .map_err(|error| UnreadableOplog::new(&owner.agent_id, error))
     }
 
     async fn load_from_source(
         source: LineageSource<'_>,
         horizon: OplogIndex,
         pending_cut: Option<StreamForkCutRecord>,
-    ) -> Result<Self, String> {
-        // Both passes start at the retained start of the oplog: the history before it is gone.
+    ) -> Result<Self, OplogReadError> {
         // The first bounded pass reads no external payloads. It builds the complete deletion mask
         // used by the second pass, so payloads in deleted regions are never downloaded.
-        let retention = source
-            .retention()
-            .await
-            .map_err(|error| error.to_string())?;
+        let retention = source.retention().await.map_err(|error| error.error)?;
         let mut reverts = Vec::new();
         let mut first_stream_entry = None;
         let mut next = OplogIndex::NONE;
         while let Some(chunk) = retention.chunk(next, horizon, 1024) {
-            let entries = source
-                .read_exact(chunk.start, chunk.count)
-                .await
-                .map_err(|error| error.to_string())?;
+            let entries = source.read_exact(chunk.start, chunk.count).await?;
             if entries.len() as u64 != chunk.count {
-                return Err(
-                    "missing oplog entries while discovering reverted stream history".into(),
-                );
+                return Err(lineage_corruption(
+                    "missing oplog entries while discovering reverted stream history",
+                ));
             }
             next = chunk.start;
             for (index, entry) in entries {
                 if index != next {
-                    return Err(
-                        "noncontiguous oplog while discovering reverted stream history".into(),
-                    );
+                    return Err(lineage_corruption(
+                        "noncontiguous oplog while discovering reverted stream history",
+                    ));
                 }
                 next = index.next();
                 if matches!(
@@ -254,17 +273,18 @@ impl StreamForkLineage {
         let mut finished = Vec::new();
         let mut next = OplogIndex::NONE;
         while let Some(chunk) = retention.chunk(next, horizon, 1024) {
-            let entries = source
-                .read_exact(chunk.start, chunk.count)
-                .await
-                .map_err(|error| error.to_string())?;
+            let entries = source.read_exact(chunk.start, chunk.count).await?;
             if entries.len() as u64 != chunk.count {
-                return Err("missing oplog entries while loading stream fork lineage".into());
+                return Err(lineage_corruption(
+                    "missing oplog entries while loading stream fork lineage",
+                ));
             }
             next = chunk.start;
             for (index, entry) in entries {
                 if index != next {
-                    return Err("noncontiguous oplog while loading stream fork lineage".into());
+                    return Err(lineage_corruption(
+                        "noncontiguous oplog while loading stream fork lineage",
+                    ));
                 }
                 next = index.next();
                 if deleted_regions.is_in_deleted_region(index) {
@@ -272,12 +292,14 @@ impl StreamForkLineage {
                 }
                 match entry {
                     OplogEntry::StreamRegistered { record, .. } => {
-                        registrations.push((index, source.download_registration(record).await?));
+                        registrations
+                            .push((index, source.download_registration(index, record).await?));
                     }
                     OplogEntry::StreamSession { record, .. } => {
-                        match source.download_session(record).await? {
+                        match source.download_session(index, record).await? {
                             StreamSessionRecord::ForkCut(cut) => {
-                                validate_revert_adjacency(index, &cut, &reverts)?;
+                                validate_revert_adjacency(index, &cut, &reverts)
+                                    .map_err(lineage_corruption)?;
                                 cuts.push((index, cut));
                             }
                             StreamSessionRecord::Finished(record) => {
@@ -291,7 +313,7 @@ impl StreamForkLineage {
             }
         }
         if let Some(cut) = pending_cut {
-            let marker = marker_index(&cut)?;
+            let marker = marker_index(&cut).map_err(lineage_corruption)?;
             cuts.push((marker, cut));
         }
         for (index, region) in &reverts {
@@ -301,10 +323,13 @@ impl StreamForkLineage {
                     index.next() == *marker && cut.revert.as_ref() == Some(region)
                 })
             {
-                return Err("reverted stream history has no adjacent fork marker".into());
+                return Err(lineage_corruption(
+                    "reverted stream history has no adjacent fork marker",
+                ));
             }
         }
-        let mut lineage = Self::validate_history(cuts, &registrations, &finished)?;
+        let mut lineage =
+            Self::validate_history(cuts, &registrations, &finished).map_err(lineage_corruption)?;
         lineage.deleted_regions = deleted_regions;
         lineage.revert_regions = reverts;
         Ok(lineage)

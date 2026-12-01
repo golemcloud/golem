@@ -1835,6 +1835,7 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
     };
     item.observation = StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     item.recursive_mappings.push(nested.clone());
     live.append_session_record(None, original.clone())
@@ -1848,6 +1849,7 @@ async fn consumer_reobservation_retains_progress_and_nested_reader_identity() {
     item.reobserves = Some(original_index);
     item.observation = StreamConsumerObservation::Guest {
         parent_start_index: Some(OplogIndex::from_u64(42)),
+        invocation: None,
     };
     live.append_session_record(None, replacement.clone())
         .await
@@ -3710,6 +3712,7 @@ async fn reobserved_input_allows_source_loss_overlay() {
     };
     item.observation = golem_common::model::durable_stream::StreamConsumerObservation::Guest {
         parent_start_index: None,
+        invocation: None,
     };
     consumer
         .prepare_consumer_observation(None, record.clone())
@@ -3720,17 +3723,6 @@ async fn reobserved_input_allows_source_loss_overlay() {
         .await
         .unwrap();
     let original_index = consumer.oplog.current_oplog_index().await;
-    consumer
-        .oplog
-        .add(OplogEntry::Jump {
-            timestamp: golem_common::model::Timestamp::now_utc(),
-            entity_parent_start_index: None,
-            jump: golem_common::model::regions::OplogRegion::from_range(
-                original_index.as_u64()..=original_index.as_u64(),
-            ),
-        })
-        .await
-        .unwrap();
     let StreamSessionRecord::ConsumerItemValue(item) = &mut record else {
         unreachable!()
     };
@@ -3765,6 +3757,7 @@ async fn reobserved_input_allows_source_loss_overlay() {
                 format_version: STREAM_CONSUMER_RECORD_FORMAT_VERSION,
                 observation: StreamConsumerObservation::Guest {
                     parent_start_index: None,
+                    invocation: None,
                 },
                 reobserves: None,
                 session_key: StreamRegistrationInvocation::Local(key.session_key.idempotency_key),
@@ -10840,19 +10833,77 @@ async fn successful_session_finishes_agent_writers_but_abandons_tool_writers() {
     }
 }
 
+/// The session `RemoteResult` of a non-method target whose payload does not decode is corrupt
+/// history of the producer at that entry. The error names the producer, the entry and the
+/// version byte, and does not show the stored bytes.
+#[test]
+async fn an_undecodable_session_result_payload_names_the_producer_and_its_entry() {
+    use crate::services::oplog::OplogReadError;
+    use golem_common::model::Timestamp;
+
+    let identity = identity();
+    let oplog = Arc::new(TestOplog::default());
+    let store = DurableStreamStore::load(
+        oplog.clone(),
+        identity.environment_id,
+        identity.agent_id,
+        identity.fingerprint,
+        None,
+    )
+    .await
+    .unwrap();
+    let index = oplog
+        .add(OplogEntry::StreamSession {
+            timestamp: Timestamp::now_utc(),
+            entity_parent_start_index: None,
+            summary: None,
+            record: OplogPayload::SerializedInline {
+                bytes: vec![255, 0xA5, 0x5A],
+                cached: None,
+            },
+        })
+        .await
+        .unwrap();
+
+    let error = store
+        .read_invocation_result_value(index, identity.invocation.idempotency_key)
+        .await
+        .expect_err("an undecodable session result must fail the read");
+
+    let StreamStoreError::Unreadable(unreadable) = &error else {
+        panic!("expected an unreadable oplog, got {error:?}");
+    };
+    assert_eq!(unreadable.agent_id, identity.agent_id);
+    assert!(
+        matches!(unreadable.error, OplogReadError::Corruption { .. }),
+        "a payload that does not decode is permanent: {unreadable:?}"
+    );
+    let text = unreadable.to_string();
+    assert!(text.contains(&format!("at oplog index {index}:")), "{text}");
+    assert!(text.contains("invocation result"), "{text}");
+    assert!(
+        text.contains("unknown serialization version: 255"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("165, 90") && !text.contains("a55a"),
+        "the stored bytes stay out of the error: {text}"
+    );
+}
+
 /// The stream readers of a store go by the retained start of its oplog: the load of the stream
 /// index and the refresh of the session control metadata read no entry below the start. With the
 /// full oplog, the same readers read from index 1.
 #[test]
 async fn the_stream_index_and_the_control_refresh_read_from_the_retained_start() {
     use crate::durable_host::durable_stream::session_state::SessionControlMetadata;
-    use crate::services::oplog::retention::test_oplog::{at, idx, jump, retained_handle};
+    use crate::services::oplog::retention::test_oplog::{at, dated_entry, idx, retained_handle};
     use futures::{StreamExt, TryStreamExt};
 
     let identity = identity();
     let physical = Arc::new(TestOplog::default());
     futures::stream::iter(1..=6)
-        .then(|index| physical.add(jump(index)))
+        .then(|index| physical.add(dated_entry(index)))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -10902,14 +10953,14 @@ async fn the_stream_index_and_the_control_refresh_read_from_the_retained_start()
 /// oplog. Each item keeps the offset that its write gave, which holds the original oplog index.
 #[test]
 async fn items_read_after_the_retained_start_keep_their_original_offsets() {
-    use crate::services::oplog::retention::test_oplog::{at, jump, retained_handle};
+    use crate::services::oplog::retention::test_oplog::{at, dated_entry, retained_handle};
     use futures::{StreamExt, TryStreamExt};
     use golem_common::model::durable_stream::StreamHandleReadRequest;
 
     let identity = identity();
     let physical = Arc::new(TestOplog::default());
     futures::stream::iter(1..=3)
-        .then(|index| physical.add(jump(index)))
+        .then(|index| physical.add(dated_entry(index)))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -10972,7 +11023,9 @@ async fn items_read_after_the_retained_start_keep_their_original_offsets() {
 #[test]
 async fn an_attach_of_a_reader_introduced_below_the_retained_start_is_expired() {
     use crate::services::oplog::UnreadableOplog;
-    use crate::services::oplog::retention::test_oplog::{at, expired, jump, retained_handle};
+    use crate::services::oplog::retention::test_oplog::{
+        at, dated_entry, expired, retained_handle,
+    };
     use futures::{StreamExt, TryStreamExt};
 
     let source_identity = identity();
@@ -11001,7 +11054,7 @@ async fn an_attach_of_a_reader_introduced_below_the_retained_start_is_expired() 
     };
     let physical = Arc::new(TestOplog::default());
     futures::stream::iter(1..=2)
-        .then(|index| physical.add(jump(index)))
+        .then(|index| physical.add(dated_entry(index)))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -11026,7 +11079,7 @@ async fn an_attach_of_a_reader_introduced_below_the_retained_start_is_expired() 
         binding_slot: 0,
     };
     assert_eq!(reader_id.introducing_oplog_index, OplogIndex::from_u64(3));
-    physical.add(jump(4)).await.unwrap();
+    physical.add(dated_entry(4)).await.unwrap();
     let offset = offsets[0];
     let attach = |retention| {
         let physical = physical.clone();
@@ -11089,12 +11142,12 @@ async fn stream_registered_after(
     Arc<DurableStreamStore>,
     golem_common::base_model::durable_stream::DurableStreamHandle,
 ) {
-    use crate::services::oplog::retention::test_oplog::jump;
+    use crate::services::oplog::retention::test_oplog::dated_entry;
     use futures::{StreamExt, TryStreamExt};
 
     let physical = Arc::new(TestOplog::default());
     futures::stream::iter(1..=last)
-        .then(|index| physical.add(jump(index)))
+        .then(|index| physical.add(dated_entry(index)))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
@@ -11179,12 +11232,12 @@ fn an_unknown_local_stream_is_expired_only_below_the_retained_start() {
 #[test]
 async fn a_handle_of_a_stream_registered_below_the_retained_start_is_expired() {
     use crate::services::oplog::UnreadableOplog;
-    use crate::services::oplog::retention::test_oplog::{at, expired, jump};
+    use crate::services::oplog::retention::test_oplog::{at, dated_entry, expired};
 
     let identity = identity();
     let (physical, live, handle) = stream_registered_after(3, &identity).await;
     drop(live);
-    physical.add(jump(5)).await.unwrap();
+    physical.add(dated_entry(5)).await.unwrap();
 
     let retained = store_at(physical.clone(), &identity, at(5)).await.unwrap();
     assert_eq!(
@@ -11254,13 +11307,13 @@ async fn a_cursor_below_the_retained_start_is_expired() {
 /// retained start, not from index 1.
 #[test]
 async fn the_consumer_journal_refresh_reads_from_the_retained_start() {
-    use crate::services::oplog::retention::test_oplog::{at, idx, jump};
+    use crate::services::oplog::retention::test_oplog::{at, dated_entry, idx};
     use futures::{StreamExt, TryStreamExt};
 
     let identity = identity();
     let physical = Arc::new(TestOplog::default());
     futures::stream::iter(1..=4)
-        .then(|index| physical.add(jump(index)))
+        .then(|index| physical.add(dated_entry(index)))
         .try_collect::<Vec<_>>()
         .await
         .unwrap();

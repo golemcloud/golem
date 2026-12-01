@@ -85,10 +85,8 @@ impl DurableStreamStore {
                 ..
             } => {
                 let value = self
-                    .oplog
-                    .download_payload(result)
-                    .await
-                    .map_err(StreamStoreError::Oplog)?;
+                    .download_result_payload(reader_id.introducing_oplog_index, result)
+                    .await?;
                 ((reader_id.binding_slot as usize) < value.stream_bindings.len())
                     .then_some(StreamRegistrationInvocation::Local(invocation_id))
             }

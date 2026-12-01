@@ -98,7 +98,6 @@ pub struct ForkCallOwner {
     pub parent_start_index: Option<OplogIndex>,
     pub invocation_id: Option<DurableInvocationId>,
     pub observational_owner: Option<OplogIndex>,
-    pub driver: Option<OplogIndex>,
 }
 
 #[async_trait]

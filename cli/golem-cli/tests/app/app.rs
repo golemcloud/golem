@@ -7943,13 +7943,14 @@ async fn manifest_plugins_install_on_deploy_and_uninstall_when_removed(_tracing:
     };
 
     write_manifest(&format!(
-        r#"[{{ name: golem-otlp-exporter, version: "{version}", parameters: {{ endpoint: "http://127.0.0.1:4318" }} }}]"#
+        r#"[{{ installationName: export-telemetry, name: golem-otlp-exporter, version: "{version}", parameters: {{ endpoint: "http://127.0.0.1:4318" }} }}]"#
     ));
     let outputs = ctx.cli([cmd::DEPLOY, flag::YES]).await;
     assert!(outputs.success_or_dump());
     let plugins = installed_plugins().await;
     assert_eq!(plugins.len(), 1, "{plugins:?}");
     assert_eq!(plugins[0]["pluginName"], "golem-otlp-exporter");
+    assert_eq!(plugins[0]["installationName"], "export-telemetry");
     assert_eq!(plugins[0]["pluginVersion"], version.as_str());
     assert_eq!(
         plugins[0]["parameters"]["endpoint"],

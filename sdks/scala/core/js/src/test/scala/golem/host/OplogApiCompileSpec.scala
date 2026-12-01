@@ -30,7 +30,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
   private val sampleTyped: TypedSchemaValue = IntoSchema[String].toTyped("test")
 
   private val invocationUuid = new java.util.UUID(1L, 2L)
-  private val pluginDesc     = PluginInstallationDescription("plug", "1.0", Map("key" -> "val"))
+  private val pluginDesc     = PluginInstallationDescription(invocationUuid, "first", "plug", "1.0", Map("key" -> "val"))
   private val oplogRegion    = OplogRegion(BigInt(0), BigInt(10))
   private val walletPin      = PublicInvocationWalletPin(
     PermissionsApi.WalletVersionToken(Vector[Byte](1, 2, 3), BigInt(7)),
@@ -112,7 +112,6 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.Suspend(t)                      => s"suspend(${t.seconds})"
     case OplogEntry.Error(p)                        => s"error(${p.kind},${p.error})"
     case OplogEntry.RecoverySucceeded(t)            => s"recovery-succeeded(${t.seconds})"
-    case OplogEntry.Jump(p)                         => s"jump(${p.jump.start})"
     case OplogEntry.Interrupted(t)                  => s"interrupted(${t.seconds})"
     case OplogEntry.Exited(t)                       => s"exited(${t.seconds})"
     case OplogEntry.SetRetryPolicy(p)               => s"set-retry(${p.name})"
@@ -141,6 +140,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
     case OplogEntry.Snapshot(ts, _, mime, fs)       => s"snapshot($ts,$mime,$fs)"
     case OplogEntry.SnapshotConfirmed(ts, fs)       => s"snapshot-confirmed($ts,$fs)"
     case OplogEntry.SpanClosed(ts, idx, sf)         => s"span-closed($ts,$idx,${sf.outcome})"
+    case e: OplogEntry.FilesystemOrderingPoint      => s"filesystem-ordering-point(${e.anchor},${e.point})"
     case OplogEntry.OplogProcessorCheckpoint(p)     => s"checkpoint(${p.confirmedUpTo})"
   }
 
@@ -174,11 +174,10 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
       OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Invocation, Some(invocationUuid), "boom", BigInt(5))),
       OplogEntry.Error(ErrorParameters(ts, OplogErrorKind.Recovery, None, "replay failed", BigInt(5))),
       OplogEntry.RecoverySucceeded(ts),
-      OplogEntry.Jump(JumpParameters(ts, oplogRegion)),
       OplogEntry.SetRetryPolicy(
-        SetRetryPolicyParameters(ts, "default", 0, """{"nodes":[]}""", """{"nodes":[]}""")
+        SetRetryPolicyParameters(ts, None, "default", 0, """{"nodes":[]}""", """{"nodes":[]}""")
       ),
-      OplogEntry.RemoveRetryPolicy(RemoveRetryPolicyParameters(ts, "default")),
+      OplogEntry.RemoveRetryPolicy(RemoveRetryPolicyParameters(ts, None, "default")),
       OplogEntry.EndRemoteWrite(EndRemoteWriteParameters(ts, BigInt(2))),
       OplogEntry.GrowMemory(GrowMemoryParameters(ts, BigInt(65536))),
       OplogEntry.CancelPendingInvocation(CancelPendingInvocationParameters(ts, invocationUuid)),
@@ -191,6 +190,7 @@ object OplogApiCompileSpec extends ZIOSpecDefault {
         .Snapshot(ts, Array[Byte](1), "application/octet-stream", Some("p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9")),
       OplogEntry.SnapshotConfirmed(ts, "p-3f2a1b0c-9d8e-4f7a-b6c5-d4e3f2a1b0c9"),
       OplogEntry.SpanClosed(ts, Some(BigInt(7)), SpanFinished("span-1", ts, SpanOutcome.Completed)),
+      OplogEntry.FilesystemOrderingPoint(ts, BigInt(21), BigInt(1)),
       OplogEntry.AgentInvocationFinished(
         AgentInvocationFinishedParameters(ts, invocationUuid, Some(sampleTyped), 1000L)
       ),

@@ -16,7 +16,7 @@ use super::*;
 use test_r::test;
 
 use crate::services::golem_config::GolemConfig;
-use crate::services::oplog::retention::test_oplog::{RetainedOplog, at, idx, jump};
+use crate::services::oplog::retention::test_oplog::{RetainedOplog, at, dated_entry, idx};
 use crate::storage::keyvalue::KeyValueStorageError;
 use crate::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
@@ -131,7 +131,7 @@ fn started() -> OplogEntry {
 #[test]
 async fn the_last_error_walk_stops_at_the_retained_start() {
     let retained = Retained::new(vec![
-        jump(1),
+        dated_entry(1),
         OplogEntry::Error {
             timestamp: Timestamp::from(2),
             entity_parent_start_index: None,
@@ -143,9 +143,9 @@ async fn the_last_error_walk_stops_at_the_retained_start() {
             retry_at: None,
             retrying_start_index: None,
         },
-        jump(3),
-        jump(4),
-        jump(5),
+        dated_entry(3),
+        dated_entry(4),
+        dated_entry(5),
     ])
     .await;
     let status = AgentStatusRecord {
@@ -161,29 +161,34 @@ async fn the_last_error_walk_stops_at_the_retained_start() {
         )
     };
     assert_eq!(
-        last().await.map(|last| last.error),
+        last().await.unwrap().map(|last| last.error),
         Some(AgentError::Unknown("below".to_string()))
     );
     retained.oplog.advance(3).await;
-    let expired = last().await.expect("a failed agent has a last error");
+    let expired = last().await.unwrap_err();
     assert!(
         matches!(
             &expired.error,
-            AgentError::InternalError(text)
-                if text.ends_with("expired: it starts at index 3")
+            crate::services::oplog::OplogReadError::Expired { retained_start }
+                if *retained_start == idx(3)
         ),
         "{:?}",
         expired.error
     );
-    assert_eq!(expired.retry_from, OplogIndex::NONE);
-    assert_eq!(expired.stderr, "");
 }
 
 /// A walk that ends at an invocation boundary at or after the start gives no last error, also
 /// when the start is above 1: the error of the agent is not in the current invocation.
 #[test]
 async fn a_boundary_after_the_retained_start_gives_no_last_error() {
-    let retained = Retained::new(vec![jump(1), error(2, 1), jump(3), started(), jump(5)]).await;
+    let retained = Retained::new(vec![
+        dated_entry(1),
+        error(2, 1),
+        dated_entry(3),
+        started(),
+        dated_entry(5),
+    ])
+    .await;
     retained.oplog.advance(3).await;
     let failed = AgentStatusRecord {
         status: AgentStatus::Failed,
@@ -197,6 +202,7 @@ async fn a_boundary_after_the_retained_start_gives_no_last_error() {
             &failed,
         )
         .await
+        .unwrap()
         .map(|last| last.error),
         None
     );
@@ -206,7 +212,13 @@ async fn a_boundary_after_the_retained_start_gives_no_last_error() {
 /// when the walk reaches the start: it has no error to report.
 #[test]
 async fn a_running_agent_with_a_retry_state_gives_no_expired_error() {
-    let retained = Retained::new(vec![jump(1), error(2, 1), jump(3), jump(4)]).await;
+    let retained = Retained::new(vec![
+        dated_entry(1),
+        error(2, 1),
+        dated_entry(3),
+        dated_entry(4),
+    ])
+    .await;
     retained.oplog.advance(3).await;
     let running = AgentStatusRecord {
         status: AgentStatus::Running,
@@ -223,6 +235,7 @@ async fn a_running_agent_with_a_retry_state_gives_no_expired_error() {
             &running,
         )
         .await
+        .unwrap()
         .map(|last| last.error),
         None
     );
@@ -233,7 +246,7 @@ async fn a_running_agent_with_a_retry_state_gives_no_expired_error() {
 #[test]
 async fn the_stderr_walk_stops_at_the_retained_start() {
     let retained = Retained::new(vec![
-        jump(1),
+        dated_entry(1),
         stderr("old"),
         started(),
         stderr("new"),
@@ -258,7 +271,7 @@ async fn the_stderr_walk_stops_at_the_retained_start() {
 /// does not guess a start, because the oplog can drop index 1.
 #[test]
 async fn a_retention_that_does_not_read_is_the_last_error() {
-    let (retained, faults) = Retained::with_faults(vec![jump(1), error(2, 1)]).await;
+    let (retained, faults) = Retained::with_faults(vec![dated_entry(1), error(2, 1)]).await;
     let status = AgentStatusRecord {
         status: AgentStatus::Failed,
         ..Default::default()
@@ -272,20 +285,22 @@ async fn a_retention_that_does_not_read_is_the_last_error() {
         &status,
     )
     .await
-    .expect("a failed agent has a last error");
+    .unwrap_err();
     assert!(
-        matches!(&last.error, AgentError::InternalError(text) if text.contains("the retention record does not read")),
-        "{:?}",
-        last.error
+        last.is_transient()
+            && last
+                .to_string()
+                .contains("the retention record does not read"),
+        "{last:?}"
     );
-    assert_eq!(last.retry_from, OplogIndex::NONE);
 }
 
 /// When the retention of the oplog does not read, the stderr walk reads no entry and gives no
 /// stderr.
 #[test]
 async fn a_retention_that_does_not_read_gives_no_stderr() {
-    let (retained, faults) = Retained::with_faults(vec![jump(1), started(), stderr("tail")]).await;
+    let (retained, faults) =
+        Retained::with_faults(vec![dated_entry(1), started(), stderr("tail")]).await;
     faults.fail("read_retention", 1, unavailable());
 
     assert_eq!(
@@ -307,7 +322,7 @@ async fn a_window_that_does_not_read_keeps_the_stderr_of_the_later_windows() {
     let last = BACKWARD_OPLOG_SCAN_WINDOW + 2;
     let (retained, faults) = Retained::with_faults(
         (1..=last - 2)
-            .map(jump)
+            .map(dated_entry)
             .chain([started(), stderr("tail")])
             .collect(),
     )

@@ -21,14 +21,14 @@ use test_r::test;
 #[test]
 async fn only_a_batch_that_read_moves_a_guest_search() {
     use crate::model::public_oplog::guest_search_start;
-    use crate::services::oplog::retention::test_oplog::{RetainedOplog, at, idx, jump};
+    use crate::services::oplog::retention::test_oplog::{RetainedOplog, at, dated_entry, idx};
     use futures::StreamExt;
     use golem_common::model::ShardEpoch;
     use golem_common::model::agent::AgentMode;
 
     let oplog = RetainedOplog::new().await;
     let handle = oplog.create(oplog.create_entry(), ShardEpoch(1)).await;
-    oplog.add((2..=10).map(jump)).await;
+    oplog.add((2..=10).map(dated_entry)).await;
     drop(handle);
     oplog.advance(5).await;
     let new_search = || {

@@ -412,7 +412,18 @@ impl AgentSecretService {
         key: &CanonicalAgentSecretPath,
         verb: EnvironmentAgentSecretVerb,
     ) -> Result<(), AuthorizationError> {
-        self.decisions
+        Self::authorize_secret_with(&self.decisions, auth, owner, key, verb).await
+    }
+
+    /// [`Self::authorize_secret`] with the decisions that the caller chooses.
+    async fn authorize_secret_with(
+        decisions: &Decisions,
+        auth: &AuthCtx,
+        owner: &SecretOwner,
+        key: &CanonicalAgentSecretPath,
+        verb: EnvironmentAgentSecretVerb,
+    ) -> Result<(), AuthorizationError> {
+        decisions
             .decide(
                 auth,
                 Operation::single(
@@ -518,6 +529,7 @@ impl AgentSecretService {
         &self,
         agent_secret_id: AgentSecretId,
         update: AgentSecretUpdate,
+        destinations: Option<Vec<SecretDestination>>,
         auth: &AuthCtx,
     ) -> Result<AgentSecret, AgentSecretError> {
         let (mut agent_secret, owner) = self.get_with_environment(agent_secret_id, auth).await?;
@@ -550,10 +562,14 @@ impl AgentSecretService {
         }
 
         let audit = DeletableRevisionAuditFields::new(auth.actor_account_id().0);
+        let mut revision = AgentSecretRevisionRecord::from_model(agent_secret, audit);
+        if let Some(destinations) = destinations {
+            revision.destinations = AgentSecretDestinations::Set(destinations);
+        }
 
         let stored_agent_secret = self
             .agent_secret_repo
-            .update(AgentSecretRevisionRecord::from_model(agent_secret, audit))
+            .update(revision)
             .await
             .map_err(|err| match err {
                 AgentSecretRepoError::ConcurrentModification => {
@@ -574,37 +590,16 @@ impl AgentSecretService {
         destinations: Vec<SecretDestination>,
         auth: &AuthCtx,
     ) -> Result<AgentSecret, AgentSecretError> {
-        let (mut agent_secret, owner) = self.get_with_environment(agent_secret_id, auth).await?;
-
-        self.authorize_secret(
+        self.update(
+            agent_secret_id,
+            AgentSecretUpdate {
+                current_revision,
+                secret_value: OptionalFieldUpdate::NoChange,
+            },
+            Some(destinations),
             auth,
-            &owner,
-            &agent_secret.path,
-            EnvironmentAgentSecretVerb::Update,
         )
-        .await?;
-
-        if current_revision != agent_secret.revision {
-            return Err(AgentSecretError::ConcurrentModification);
-        }
-        agent_secret.revision = current_revision.next()?;
-
-        let audit = DeletableRevisionAuditFields::new(auth.actor_account_id().0);
-        let mut revision = AgentSecretRevisionRecord::from_model(agent_secret, audit);
-        revision.destinations = AgentSecretDestinations::Set(destinations);
-
-        self.agent_secret_repo
-            .update(revision)
-            .await
-            .map_err(|err| match err {
-                AgentSecretRepoError::ConcurrentModification => {
-                    AgentSecretError::ConcurrentModification
-                }
-                other => other.into(),
-            })?
-            .signal_new_events_available(&self.registry_change_notifier)
-            .try_into()
-            .map_err(Into::into)
+        .await
     }
 
     pub async fn delete(
@@ -676,9 +671,11 @@ impl AgentSecretService {
             })?;
         self.authorize_secret(auth, &owner, &path, EnvironmentAgentSecretVerb::View)
             .await
-            .map_err(|_| AgentSecretError::AgentSecretByPathNotFound {
-                environment_id,
-                path: path.clone(),
+            .map_err(|error| {
+                error.hide_denial(|| AgentSecretError::AgentSecretByPathNotFound {
+                    environment_id,
+                    path: path.clone(),
+                })
             })?;
         self.agent_secret_repo
             .get_for_environment_and_path(environment_id.0, path.0.clone())
@@ -717,20 +714,25 @@ impl AgentSecretService {
     ) -> Result<Vec<AgentSecret>, AgentSecretError> {
         let result = self.list_in_environment_unchecked(environment.id).await?;
         let owner = SecretOwner::of_environment(environment);
+        // The listing hands out each secret's value, so each returned row gets its view record.
+        // A secret that the caller may not view is left out without a record or a metric.
+        let rows = self.decisions.rows();
 
         let mut visible = Vec::with_capacity(result.len());
         for agent_secret in result {
-            if self
-                .authorize_secret(
-                    auth,
-                    &owner,
-                    &agent_secret.path,
-                    EnvironmentAgentSecretVerb::View,
-                )
-                .await
-                .is_ok()
+            match Self::authorize_secret_with(
+                &rows,
+                auth,
+                &owner,
+                &agent_secret.path,
+                EnvironmentAgentSecretVerb::View,
+            )
+            .await
             {
-                visible.push(agent_secret);
+                Ok(()) => visible.push(agent_secret),
+                // A view whose audit record cannot be written fails the listing.
+                Err(error @ AuthorizationError::AuditUnavailable(_)) => return Err(error.into()),
+                Err(_) => {}
             }
         }
         Ok(visible)
@@ -800,7 +802,9 @@ impl AgentSecretService {
             EnvironmentAgentSecretVerb::View,
         )
         .await
-        .map_err(|_| AgentSecretError::AgentSecretNotFound(agent_secret_id))?;
+        .map_err(|error| {
+            error.hide_denial(|| AgentSecretError::AgentSecretNotFound(agent_secret_id))
+        })?;
 
         Ok((agent_secret, owner))
     }

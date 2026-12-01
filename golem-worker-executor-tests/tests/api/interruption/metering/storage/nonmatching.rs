@@ -340,7 +340,7 @@ async fn nonmatching_storage(
     assert!(
         !stopped_raw
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
     );
     shutdown.cancel();
     Ok(())

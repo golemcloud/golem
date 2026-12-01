@@ -52,7 +52,9 @@ fn a_revert_cut_error_keeps_an_unreadable_oplog() {
 async fn a_revert_walk_counts_the_invocations_back_to_the_retained_start() {
     use crate::services::golem_config::GolemConfig;
     use crate::services::oplog::OplogService;
-    use crate::services::oplog::retention::test_oplog::{RetainedOplog, invocation_started, jump};
+    use crate::services::oplog::retention::test_oplog::{
+        RetainedOplog, dated_entry, invocation_started,
+    };
     use crate::services::shard::ShardServiceDefault;
     use crate::services::worker::session_index_tests::UnusedComponentService;
     use crate::services::worker::{DefaultWorkerService, WorkerService};
@@ -79,10 +81,10 @@ async fn a_revert_walk_counts_the_invocations_back_to_the_retained_start() {
     let handle = oplog.create(oplog.create_entry(), ShardEpoch(1)).await;
     futures::stream::iter([
         invocation_started(),
-        jump(3),
-        jump(4),
+        dated_entry(3),
+        dated_entry(4),
         invocation_started(),
-        jump(6),
+        dated_entry(6),
     ])
     .then(|entry| handle.add(entry))
     .try_collect::<Vec<_>>()

@@ -90,9 +90,11 @@ pub(crate) fn synthetic_agent_type(
         methods,
         dependencies: vec![],
         mode: AgentMode::Ephemeral,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
+        a2a: None,
     })
 }
 

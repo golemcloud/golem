@@ -41,6 +41,7 @@ async fn an_oplog_page_without_a_start_requires_permission_for_the_entries_it_gi
             None,
             ClaimVisibility::Hidden,
             auth_ctx.clone(),
+            Surface::Rest,
         )
         .await
         .unwrap();
@@ -48,9 +49,9 @@ async fn an_oplog_page_without_a_start_requires_permission_for_the_entries_it_gi
     *harness.worker_client.oplog_page_first_index.lock().unwrap() = 10;
     assert!(matches!(
         harness.worker_service.get_oplog(
-            &owned, None, None, 3, None, None, ClaimVisibility::Shown, auth_ctx,
+            &owned, None, None, 3, None, None, ClaimVisibility::Shown, auth_ctx, Surface::Rest,
         ).await,
-        Err(WorkerServiceError::AgentAccessDenied(id)) if id == agent_id
+        Err(WorkerServiceError::AgentAccessDenied { agent_id: id, .. }) if id == agent_id
     ));
     assert_eq!(
         *harness.worker_client.oplog_page_requests.lock().unwrap(),
@@ -99,6 +100,7 @@ async fn an_oplog_page_without_a_start_only_requires_the_effective_window() {
             }),
             ClaimVisibility::Shown,
             auth,
+            Surface::Rest,
         )
     };
     let page = read(None, auth_ctx.clone()).await.unwrap();
@@ -120,7 +122,7 @@ async fn an_oplog_page_without_a_start_only_requires_the_effective_window() {
     )]);
     assert!(matches!(
         read(mismatch, denied).await,
-        Err(WorkerServiceError::AgentAccessDenied(_))
+        Err(WorkerServiceError::AgentAccessDenied { .. })
     ));
     assert!(matches!(
         read(mismatch, auth_ctx.clone()).await,
@@ -134,7 +136,7 @@ async fn an_oplog_page_without_a_start_only_requires_the_effective_window() {
 
     harness
         .worker_service
-        .get_metadata(&owned, None, AuthCtx::system())
+        .get_metadata(&owned, None, AuthCtx::system(), Surface::Rest)
         .await
         .unwrap();
     assert_eq!(
@@ -165,6 +167,7 @@ async fn an_oplog_page_for_a_missing_agent_checks_permission_without_dispatching
             None,
             ClaimVisibility::Shown,
             auth,
+            Surface::Rest,
         )
     };
     let grant = |start, end| {
@@ -182,7 +185,7 @@ async fn an_oplog_page_for_a_missing_agent_checks_permission_without_dispatching
     };
     assert!(matches!(
         read(grant(10, 12)).await,
-        Err(WorkerServiceError::AgentAccessDenied(id)) if id == agent_id
+        Err(WorkerServiceError::AgentAccessDenied { agent_id: id, .. }) if id == agent_id
     ));
     assert!(matches!(
         read(grant(1, 3)).await,
