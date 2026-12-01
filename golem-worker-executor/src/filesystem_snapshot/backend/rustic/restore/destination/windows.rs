@@ -16,6 +16,7 @@ use super::{ClearEntry, Hooks, MOST_CLEAR_DEPTH, clear_entry};
 use cap_fs_ext::{DirExt, MetadataExt};
 use cap_std::fs::Dir;
 use std::ffi::OsString;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 struct Level {
@@ -43,49 +44,84 @@ pub(super) fn walk(into: &Path, hooks: Hooks<'_>) -> std::io::Result<()> {
     #[cfg(windows)]
     require_local_root(&root, into)?;
     let device = root.dir_metadata()?.dev();
-    let mut stack = vec![Level::new(root, into.to_path_buf())?];
-    loop {
-        let depth = stack.len();
-        let Some(level) = stack.last_mut() else {
-            return Ok(());
-        };
-        if let Some(name) = level.names.next() {
-            let metadata = level.directory.symlink_metadata(&name)?;
-            reject_unknown_reparse_point(&metadata)?;
-            if metadata.is_dir() && !metadata.is_symlink() {
-                hooks.before_open(&level.path, &name);
-                let below = level.directory.open_dir_nofollow(&name)?;
-                let metadata = below.dir_metadata()?;
-                reject_unknown_reparse_point(&metadata)?;
-                match clear_entry(true, metadata.dev() == device) {
-                    ClearEntry::OtherDevice => {
-                        return Err(std::io::Error::other(format!(
-                            "the directory {} of the restore is on another device",
-                            level.path.join(&name).display()
-                        )));
-                    }
-                    ClearEntry::ChmodThenEnter if depth > MOST_CLEAR_DEPTH => {
-                        return Err(std::io::Error::other(format!(
-                            "the tree of the restore is deeper than {MOST_CLEAR_DEPTH} levels"
-                        )));
-                    }
-                    _ => {}
-                }
-                hooks.before_mode(&level.path, &name);
-                let path = level.path.join(name);
-                stack.push(Level::new(below, path)?);
-            } else {
-                remove_leaf(&level.directory, Path::new(&name))?;
-                hooks.after_entry()?;
+    let stack = vec![Level::new(root, into.to_path_buf())?];
+    match std::iter::repeat(()).try_fold(stack, |stack, ()| step(stack, device, hooks)) {
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(_) => Ok(()),
+    }
+}
+
+fn step(
+    mut stack: Vec<Level>,
+    device: u64,
+    hooks: Hooks<'_>,
+) -> ControlFlow<std::io::Result<()>, Vec<Level>> {
+    let depth = stack.len();
+    let Some(level) = stack.last_mut() else {
+        return ControlFlow::Break(Ok(()));
+    };
+    match level.names.next() {
+        Some(name) => match entered(level, &name, device, depth, hooks) {
+            Ok(Some(below)) => {
+                stack.push(below);
+                ControlFlow::Continue(stack)
             }
-        } else {
+            Ok(None) => match hooks.after_entry() {
+                Ok(()) => ControlFlow::Continue(stack),
+                Err(error) => ControlFlow::Break(Err(error)),
+            },
+            Err(error) => ControlFlow::Break(Err(error)),
+        },
+        None => {
             let done = stack.pop().unwrap();
             if stack.is_empty() {
-                return Ok(());
+                return ControlFlow::Break(Ok(()));
             }
-            done.directory.remove_open_dir()?;
-            hooks.after_entry()?;
+            match done
+                .directory
+                .remove_open_dir()
+                .and_then(|()| hooks.after_entry())
+            {
+                Ok(()) => ControlFlow::Continue(stack),
+                Err(error) => ControlFlow::Break(Err(error)),
+            }
         }
+    }
+}
+
+fn entered(
+    level: &Level,
+    name: &std::ffi::OsStr,
+    device: u64,
+    depth: usize,
+    hooks: Hooks<'_>,
+) -> std::io::Result<Option<Level>> {
+    let metadata = level.directory.symlink_metadata(name)?;
+    reject_unknown_reparse_point(&metadata)?;
+    if metadata.is_dir() && !metadata.is_symlink() {
+        hooks.before_open(&level.path, name);
+        let below = level.directory.open_dir_nofollow(name)?;
+        let metadata = below.dir_metadata()?;
+        reject_unknown_reparse_point(&metadata)?;
+        match clear_entry(true, metadata.dev() == device) {
+            ClearEntry::OtherDevice => {
+                return Err(std::io::Error::other(format!(
+                    "the directory {} of the restore is on another device",
+                    level.path.join(name).display()
+                )));
+            }
+            ClearEntry::ChmodThenEnter if depth > MOST_CLEAR_DEPTH => {
+                return Err(std::io::Error::other(format!(
+                    "the tree of the restore is deeper than {MOST_CLEAR_DEPTH} levels"
+                )));
+            }
+            _ => {}
+        }
+        hooks.before_mode(&level.path, name);
+        Level::new(below, level.path.join(name)).map(Some)
+    } else {
+        remove_leaf(&level.directory, Path::new(name))?;
+        Ok(None)
     }
 }
 
