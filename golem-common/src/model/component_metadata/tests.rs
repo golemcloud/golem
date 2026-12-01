@@ -483,6 +483,7 @@ fn component_metadata_response_pairs_declarations_with_optional_type_ids() {
         methods: vec![],
         dependencies: vec![],
         mode: AgentMode::Durable,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(golem_schema::Empty {}),
         config: vec![],

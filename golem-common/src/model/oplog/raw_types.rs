@@ -15,7 +15,7 @@
 use crate::base_model::account::AccountId;
 use crate::base_model::agent::{AgentMode, OwnerKind};
 use crate::base_model::caller::Caller;
-use crate::base_model::environment_plugin_grant::EnvironmentPluginGrantId;
+use crate::base_model::component::PluginInstallationId;
 use crate::base_model::regions::OplogRegion;
 use crate::base_model::{AgentId, IdempotencyKey, OplogIndex};
 use crate::model::Timestamp;
@@ -37,6 +37,27 @@ use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use uuid::Uuid;
+
+/// The value returned before an invocation's output streams end.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+pub struct ReturnedValue {
+    pub value: Vec<u8>,
+    pub stream_bindings: Vec<crate::model::durable_stream::StreamBindingRecord>,
+}
+
+/// A completed invocation owns its scalar payload or refers to its stream-bearing return.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+pub enum FinishedResult {
+    Payload(OplogPayload<crate::model::AgentInvocationResult>),
+    Returned(OplogIndex),
+}
 
 #[derive(Clone, Debug, PartialEq, BinaryCodec)]
 #[desert(evolution())]
@@ -60,7 +81,7 @@ pub struct CreateParameters {
     pub parent: Option<AgentId>,
     pub component_size: u64,
     pub initial_total_linear_memory_size: u64,
-    pub initial_active_plugins: HashSet<EnvironmentPluginGrantId>,
+    pub initial_active_plugins: HashSet<PluginInstallationId>,
     pub local_agent_config: Vec<UntypedAgentConfigEntry>,
     pub instance_id: Uuid,
     pub create_request: CreateRequest,
@@ -78,6 +99,7 @@ pub struct StandaloneToolInvocation {
     pub command_path: Vec<String>,
     pub invocation_id: crate::model::InvocationId,
     pub caller: Caller,
+    pub activation: crate::model::tool::ToolActivationSnapshot,
 }
 
 impl StandaloneToolInvocation {
@@ -171,7 +193,7 @@ pub struct CreateProjectionParameters {
     pub parent: Option<AgentId>,
     pub component_size: u64,
     pub initial_total_linear_memory_size: u64,
-    pub initial_active_plugins: HashSet<EnvironmentPluginGrantId>,
+    pub initial_active_plugins: HashSet<PluginInstallationId>,
     pub local_agent_config: Vec<UntypedAgentConfigEntry>,
     pub instance_id: Uuid,
     pub never_live: bool,
@@ -302,7 +324,7 @@ impl DurableStreamEventSummary {
     pub fn session(record: &crate::model::durable_stream::StreamSessionRecord) -> Option<Self> {
         use crate::model::durable_stream::StreamSessionRecord;
         match record {
-            StreamSessionRecord::InvocationResult(_) => Some(Self::SessionResult),
+            StreamSessionRecord::RemoteResult(_) => Some(Self::SessionResult),
             StreamSessionRecord::Finished(record) => Some(Self::SessionFinished {
                 outcome: if record.result.is_ok() {
                     DurableStreamOutcome::Success

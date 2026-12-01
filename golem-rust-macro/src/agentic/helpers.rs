@@ -15,6 +15,13 @@
 use syn::visit_mut::VisitMut;
 use syn::{ReturnType, Type};
 
+/// Whether the method takes `&mut self`, in either the short or the typed form.
+pub fn takes_mut_self(sig: &syn::Signature) -> bool {
+    sig.receiver().is_some_and(
+        |receiver| matches!(&*receiver.ty, Type::Reference(r) if r.mutability.is_some()),
+    )
+}
+
 pub fn is_constructor_method(sig: &syn::Signature, agent_impl_type: Option<&str>) -> bool {
     match &sig.output {
         ReturnType::Type(_, ty) => match &**ty {

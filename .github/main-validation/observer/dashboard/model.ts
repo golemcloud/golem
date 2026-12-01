@@ -193,7 +193,17 @@ export const RunSchema = Schema.Struct({
     reports: Schema.Array(Schema.Struct({ file: Schema.String, tool: Schema.String })),
     unreadable: Schema.Array(Schema.Struct({ file: Schema.String, error: Schema.String })),
     failed: Schema.Array(TestResult),
-    recovered: Schema.Array(TestResult)
+    recovered: Schema.Array(TestResult),
+    // Tests in tasks that never ran, counted from each task's latest earlier passing run.
+    // Estimated counts come from suite totals of comparable runs, not per-task reports.
+    blocked: Schema.NullOr(
+      Schema.Struct({
+        tests: NonnegativeInteger,
+        tasks: NonnegativeInteger,
+        unknown: NonnegativeInteger,
+        estimated: Schema.Boolean
+      })
+    )
   }),
   evidence: Schema.Struct({
     tasks: Schema.Array(Schema.Struct({
@@ -295,7 +305,12 @@ export function publicRun(input: unknown) {
       reports: objects(tests.reports).map((report) => ({ file: text(report.file), tool: text(report.tool) })),
       unreadable: objects(tests.unreadable).map((report) => ({ file: text(report.file), error: text(report.error) })),
       failed: testList(tests.failed),
-      recovered: testList(tests.recovered)
+      recovered: testList(tests.recovered),
+      blocked: tests.blocked
+        ? (({ tests, tasks, unknown, estimated }) => ({ tests, tasks, unknown, estimated: estimated === true }))(
+          object(tests.blocked)
+        )
+        : null
     },
     evidence: {
       tasks: objects(evidence.tasks).map((task) => ({
@@ -339,3 +354,44 @@ export function publicRun(input: unknown) {
 }
 export type Progress = typeof ProgressSchema.Type
 export type Run = typeof RunSchema.Type
+
+/** One finished run in the history chart. History outlives the detailed run records. */
+export const SummarySchema = Schema.Struct({
+  run_id: Positive,
+  attempt: Positive,
+  context: RunSchema.fields.context,
+  started_at: Timestamp,
+  completed_at: Timestamp,
+  classification: Schema.String,
+  failed_tests: NonnegativeInteger,
+  failed_tasks: NonnegativeInteger,
+  blocked: RunSchema.fields.tests.fields.blocked
+})
+export type Summary = typeof SummarySchema.Type
+/** Finished, selected, not cancelled runs; the run interval spans its jobs. */
+export function summary(run: Run): Summary | null {
+  if (run.status !== "completed" || run.selected !== true || run.conclusion === "cancelled") return null
+  if (run.classification === "no-selection") return null
+  const times = (field: "started_at" | "completed_at") =>
+    run.jobs.map((job) => job[field]).flatMap((value) => {
+      try {
+        return [instant(value)]
+      } catch {
+        return []
+      }
+    })
+  const starts = times("started_at"), ends = times("completed_at")
+  const start = starts.length ? Math.min(...starts) : instant(run.created_at)
+  const end = Math.max(start, ends.length ? Math.max(...ends) : instant(run.updated_at))
+  return {
+    run_id: run.run_id,
+    attempt: run.attempt,
+    context: run.context,
+    started_at: new Date(start).toISOString(),
+    completed_at: new Date(end).toISOString(),
+    classification: run.classification,
+    failed_tests: run.tests.totals.failed,
+    failed_tasks: run.evidence.tasks.length,
+    blocked: run.tests.blocked
+  }
+}

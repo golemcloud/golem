@@ -18,7 +18,7 @@ Golem agents can be exposed over HTTP using code-first route definitions. This i
 |---|---|
 | `golem-http-params-ts` | Path/query/header variable mapping, body mapping, supported types, response mapping |
 | `golem-make-http-request-ts` | Making outgoing HTTP requests from agent code, especially when calling other Golem agent endpoints (required for correct JSON body formatting) |
-| `golem-add-http-auth-ts` | Enabling authentication and receiving `Principal` |
+| `golem-add-http-auth-ts` | Enabling authentication and reading `ctx.caller` |
 | `golem-add-cors-ts` | Configuring CORS allowed origins |
 | `golem-configure-api-domain` | Setting up `httpApi` in `golem.yaml`, security schemes, domain deployments, and `subdomain` versus `domain` choices |
 
@@ -68,7 +68,7 @@ http: http.mount('/tasks/{instance}', {
 
 For query addressing, use `http.mount('/tasks', { agentId: http.agentId.query('instance'), create: '/tasks/create' })`. The ID is required; there is no optional binding or keyed fallback. ID mounts cannot bind constructor fields or combine with `phantomAgent` or ephemeral mode. The query ID name is reserved from explicit and implicit method query bindings and protocol controls.
 
-`create` declares a full exact POST path, not a mount suffix, and requires an ID mount. Only literals and system variables are allowed in this path. Send a JSON object with one field per user-supplied constructor parameter, as an endpoint body has one field per method parameter, for example `{"name": "first"}`; an optional parameter may be left out. Other fields, such as `env`, `config` or `keyed`, are rejected with `400`. The new agent has no key. Route authentication does not grant configuration authority. Use authorized operator REST creation or SDK creation for overrides. Creation inherits mount authentication/CORS, waits for the constructor, and returns `201 Created` with `agentId`/`agentFingerprint` JSON and an ID-mounted `Location`. Current HTTP callers have no caller scope, even with authentication, so `Idempotency-Key` is ignored; retries create new unkeyed agents.
+`create` declares a full exact POST path, not a mount suffix, and requires an ID mount. Only literals and system variables are allowed in this path. Send a JSON object with one field per user-supplied constructor parameter, as an endpoint body has one field per method parameter, for example `{"name": "first"}`; an optional parameter may be left out. Other fields, such as `env`, `config` or `keyed`, are rejected with `400`. The new agent has no key. Route authentication does not grant configuration authority. Use authorized operator REST creation or SDK creation for overrides. Creation inherits mount authentication/CORS, waits for the constructor, and returns `201 Created` with `agentId`/`agentFingerprint` JSON and an ID-mounted `Location`. `Idempotency-Key` is scoped by the signed-in caller of the route: a retry with the same key from the same user returns the agent of the first attempt, and another user with the same key gets its own agent. An anonymous caller has no scope, so its key is ignored and each retry creates a new unkeyed agent.
 
 ID selection never creates an agent. File serving supports both key and ID mounts but is lookup-only: missing keys and unknown, deleted, wrong-type or wrong-environment IDs return terminal `404`, without creation or handler fallback. Missing files on an existing target retain normal mapping fallback.
 

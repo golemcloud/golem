@@ -41,7 +41,6 @@ dirs = { workspace = true }
 figment = { workspace = true }
 hex = { workspace = true }
 opentelemetry = { workspace = true }
-opentelemetry-prometheus-text-exporter = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 poem = { workspace = true }
 prometheus = { workspace = true }
@@ -54,6 +53,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 sqlx = { workspace = true }
 uuid = { workspace = true }
 

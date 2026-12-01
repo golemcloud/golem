@@ -21,6 +21,7 @@ mod file;
 pub mod fingerprint;
 pub mod graph;
 pub mod host_managed;
+pub mod json;
 pub mod metadata;
 pub mod multimodal;
 #[cfg(feature = "protobuf")]

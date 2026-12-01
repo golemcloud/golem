@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::Tracing;
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use axum::Router;
 use axum::extract::Query;
 use axum::http::HeaderMap;
@@ -28,7 +28,9 @@ use golem_common::model::agent::{
     AgentConfigEntryDto, AgentFileSystemNode, AgentFileSystemNodeKind, AgentMode, AgentTypeName,
     OwnedAgentId,
 };
-use golem_common::model::caller::{PublicCaller, PublicPrincipal};
+use golem_common::model::caller::{
+    AccountAuthentication, AccountPrincipal, Caller, Principal, PublicCaller, PublicPrincipal,
+};
 use golem_common::model::component::{AgentFilePermissions, CanonicalFilePath};
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::oplog::public_oplog_entry::AgentInvocationStartedParams;
@@ -40,6 +42,7 @@ use golem_common::model::{
 use golem_common::schema::schema_value::ResultValuePayload;
 use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
+use golem_service_base::storage::blob::BlobStorageNamespace;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, WorkerLogEventStream, update_counts};
 use golem_test_framework::model::IFSEntry;
@@ -423,7 +426,7 @@ async fn remote_rpc_create_waits_for_constructor_and_reports_rejection(
         assert_eq!(started.len(), 1, "the child must run its constructor once");
         assert_eq!(pending, started);
         let parent_invocation_id = InvocationRequestKey::external(
-            Some(IdempotencyScope::User(*user.account_id())),
+            Some(rest_idempotency_scope(*user.account_id())),
             Some(&invocation_key),
         )
         .finalize(
@@ -444,6 +447,17 @@ async fn remote_rpc_create_waits_for_constructor_and_reports_rejection(
         );
     }
     Ok(())
+}
+
+/// The caller scope of the idempotency keys that an account sends through REST: the scope of
+/// the account's pair, which is the pair of the original caller of such a request.
+fn rest_idempotency_scope(account_id: AccountId) -> IdempotencyScope {
+    IdempotencyScope::of(&Caller::entry(Principal::Account(AccountPrincipal {
+        issuer: golem_test_framework::components::TEST_GOLEM_ISSUER.to_string(),
+        account_id,
+        authentication: AccountAuthentication::ApiToken,
+    })))
+    .expect("an account has a pair")
 }
 
 /// A REST invocation authenticated with an account token reaches the agent as that account, in
@@ -556,21 +570,78 @@ async fn dynamic_worker_creation(
     Ok(())
 }
 
-#[test]
 #[tracing::instrument]
-#[timeout("4m")]
-async fn counter_resource_test_1(
+pub(crate) async fn counter_resource_test_1(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    if std::env::var("GOLEM_TEST_GATEWAY_SESSION_STORAGE").as_deref() == Ok("sqlite") {
+        let data_dir = match deps.rdb().info() {
+            golem_test_framework::components::rdb::DbInfo::Sqlite(path) => path,
+            _ => deps.temp_directory().join("worker-service"),
+        };
+        let database = data_dir.join("gateway-sessions.db");
+        let sessions = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&database)
+                .create_if_missing(false)
+                .read_only(true),
+        )
+        .await?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('oidc_session', 'mcp_session') ORDER BY name",
+        )
+        .fetch_all(&sessions)
+        .await?;
+        assert_eq!(tables, vec!["mcp_session", "oidc_session"]);
+        sessions.close().await;
+    }
+
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
+    // A unique custom section prevents a cache hit from hiding the compiler's write.
+    let fixture = deps.temp_directory().join(format!("counter-{}", env.id));
+    let mut wasm = tokio::fs::read(
+        deps.component_directory()
+            .join("golem_it_agent_rpc_rust_release.wasm"),
+    )
+    .await?;
+    wasm.extend_from_slice(&[0, 18, 1, b'x']);
+    wasm.extend_from_slice(Uuid::new_v4().as_bytes());
+    tokio::fs::write(fixture.with_extension("wasm"), wasm).await?;
     let component = user
-        .component(&env.id, "golem_it_agent_rpc_rust_release")
+        .component(&env.id, fixture.to_str().context("fixture path")?)
         .name("golem-it:agent-rpc-rust")
         .unique()
         .store()
         .await?;
+
+    const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(90);
+    let compiled_path = PathBuf::from(component.wasm_hash.to_string());
+    let blob_storage = deps.blob_storage();
+    tokio::time::timeout(ARTIFACT_TIMEOUT, async {
+        loop {
+            let artifacts = blob_storage
+                .list_blobs_below(
+                    "settings-test",
+                    "compiler-write",
+                    BlobStorageNamespace::CompilationCache,
+                    &compiled_path,
+                )
+                .await?;
+            if !artifacts.is_empty() && artifacts.iter().all(|blob| blob.size > 0) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "compiler did not write a nonempty artifact for {} to the selected blob root",
+            component.wasm_hash
+        )
+    })??;
 
     let parsed_agent_id = agent_key!("RpcCounter", "counter1");
     let agent_id = user
@@ -590,6 +661,78 @@ async fn counter_resource_test_1(
     assert_eq!(result_value, SchemaValue::U64(5));
 
     user.check_oplog_is_queryable(&agent_id).await?;
+
+    // A malformed read emits an ERROR with the native filter and does not change agent state.
+    futures::future::try_join_all(deps.worker_executor_cluster().to_vec().into_iter().map(
+        |executor| async move {
+            use golem_api_grpc::proto::golem::workerexecutor::v1::{
+                GetAgentMetadataRequest, get_agent_metadata_response,
+                worker_executor_client::WorkerExecutorClient,
+            };
+            let mut client = WorkerExecutorClient::connect(format!(
+                "http://{}:{}",
+                executor.grpc_host(),
+                executor.grpc_port()
+            ))
+            .await?;
+            let response = client
+                .get_agent_metadata(GetAgentMetadataRequest::default())
+                .await?
+                .into_inner();
+            assert!(matches!(
+                response.result,
+                Some(get_agent_metadata_response::Result::Failure(_))
+            ));
+            Ok::<(), anyhow::Error>(())
+        },
+    ))
+    .await?;
+
+    let log_paths = std::fs::read_dir(deps.temp_directory().join("executor-logs"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(log_paths.len(), deps.worker_executor_cluster().size());
+    log_paths
+        .into_iter()
+        .try_for_each(|path| -> anyhow::Result<()> {
+            let contents = std::fs::read_to_string(&path)?;
+            let record = contents
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find(|record| {
+                    record
+                        .pointer("/fields/message")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|message| message == "API request failed")
+                        && record
+                            .pointer("/fields/error")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|error| error.contains("agent_id not found"))
+                })
+                .ok_or_else(|| anyhow!("executor did not write nested JSON fields at {path:?}"))?;
+            assert!(
+                record.get("message").is_none(),
+                "executor flattened event fields"
+            );
+            assert!(
+                record
+                    .get("filename")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|file| {
+                        std::path::Path::new(file)
+                            .ends_with(std::path::Path::new("src").join("metrics.rs"))
+                    }),
+                "executor omitted the source filename"
+            );
+            assert!(
+                record
+                    .get("line_number")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|line| line > 0),
+                "executor omitted the source line"
+            );
+            Ok(())
+        })?;
     Ok(())
 }
 
@@ -953,6 +1096,7 @@ async fn invalid_worker_enumeration_requests_return_http_400(
                     cursor: Some(ScanCursor::new("not-a-valid-cursor".to_string())),
                     count: Some(1),
                     precise: Some(false),
+                    page_scan: None,
                 },
             )
             .await
@@ -985,6 +1129,7 @@ async fn invalid_worker_enumeration_requests_return_http_400(
                         cursor: None,
                         count: Some(count),
                         precise: Some(false),
+                        page_scan: None,
                     },
                 )
                 .await
@@ -1178,7 +1323,7 @@ async fn get_running_workers(
         let name = agent_key!("EphemeralHttpClient4");
         let key = IdempotencyKey::fresh();
         let owner_key = InvocationRequestKey::external(
-            Some(IdempotencyScope::User(*user.account_id())),
+            Some(rest_idempotency_scope(*user.account_id())),
             Some(&key),
         )
         .owner_key("get_for_quota_wait");
@@ -2611,6 +2756,10 @@ async fn worker_suspends_when_running_out_of_fuel(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    let plan = deps
+        .registry_service()
+        .low_fuel_plan()
+        .context("fixture requires the low-fuel plan")?;
     let admin = deps.admin().await;
     let admin_client = admin.registry_service_client().await;
 
@@ -2622,7 +2771,7 @@ async fn worker_suspends_when_running_out_of_fuel(
             &user.account_id.0,
             &AccountSetPlan {
                 current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_fuel_plan(),
+                plan,
             },
         )
         .await?;
@@ -2958,6 +3107,10 @@ async fn worker_suspends_when_monthly_http_call_limit_exhausted(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    let plan = deps
+        .registry_service()
+        .low_http_calls_plan()
+        .context("fixture requires the low-HTTP-calls plan")?;
     let admin = deps.admin().await;
     let admin_client = admin.registry_service_client().await;
 
@@ -2968,7 +3121,7 @@ async fn worker_suspends_when_monthly_http_call_limit_exhausted(
             &user.account_id.0,
             &AccountSetPlan {
                 current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_http_calls_plan(),
+                plan,
             },
         )
         .await?;
@@ -3046,6 +3199,10 @@ async fn worker_suspends_when_monthly_rpc_call_limit_exhausted(
     deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    let plan = deps
+        .registry_service()
+        .low_rpc_calls_plan()
+        .context("fixture requires the low-RPC-calls plan")?;
     let admin = deps.admin().await;
     let admin_client = admin.registry_service_client().await;
 
@@ -3056,7 +3213,7 @@ async fn worker_suspends_when_monthly_rpc_call_limit_exhausted(
             &user.account_id.0,
             &AccountSetPlan {
                 current_revision: AccountRevision::INITIAL,
-                plan: deps.registry_service().low_rpc_calls_plan(),
+                plan,
             },
         )
         .await?;

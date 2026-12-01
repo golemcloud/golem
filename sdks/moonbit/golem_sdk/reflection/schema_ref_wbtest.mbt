@@ -1,4 +1,52 @@
 ///|
+test "JSON leaf reflection uses the host depth boundary" {
+  let schema = test_schema(@model.Json)
+  for depth in [127, 128] {
+    let mut value : Json = "quoted \\\" [{}] \\ brackets"
+    for i in 0..<depth {
+      value = if i % 2 == 0 { [value] } else { { "child": value } }
+    }
+    if depth <= 127 {
+      assert_eq(schema.unpack_json(schema.pack_json(value)), value)
+    } else {
+      try schema.pack_json(value) catch {
+        error => assert_true(repr(error).contains("maximum depth of 127"))
+      } noraise {
+        _ => fail("expected depth error")
+      }
+      try
+        schema.unpack_json(@model.SchemaValue::Json(value.stringify()))
+      catch {
+        error => assert_true(repr(error).contains("maximum depth of 127"))
+      } noraise {
+        _ => fail("expected depth error")
+      }
+    }
+  }
+}
+
+///|
+test "JSON leaf projects inline and optional JSON uses anyOf" {
+  let schema = test_schema(@model.Json)
+  assert_eq(schema.to_json_schema(include_draft_marker=false), Json::object({}))
+  for
+    value in (
+      [{ "x": [1, null] }, [false, 2], null, false, 1.5, "text"] : Array[Json]) {
+    assert_eq(schema.unpack_json(schema.pack_json(value)), value)
+  }
+  let optional = test_schema(Option(@model.schema_type(@model.Json)))
+  assert_eq(optional.to_json_schema(include_draft_marker=false), {
+    "anyOf": [{ "type": "null" }, {}],
+  })
+  try schema.unpack_json(@model.SchemaValue::Json("{")) catch {
+    Schema(_) => ()
+    error => fail("unexpected error: \{repr(error)}")
+  } noraise {
+    _ => fail("expected malformed JSON rejection")
+  }
+}
+
+///|
 fn test_schema(body : @model.SchemaTypeBody) -> SchemaRef {
   SchemaRef::new({ defs: [], root: @model.schema_type(body), })
 }

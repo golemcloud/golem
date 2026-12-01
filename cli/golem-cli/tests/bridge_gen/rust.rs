@@ -1525,7 +1525,8 @@ fn guest_generation_emits_wasm_rpc_cargo_dependencies_and_api_shape() {
     assert!(cargo_toml.contains("export_golem_agentic"));
     assert!(cargo_toml.contains("jiff = \"1.0.1\""));
     assert!(
-        cargo_toml.contains("features = [\"export_golem_agentic\", \"macro\"]"),
+        cargo_toml
+            .contains("features = [\"export_golem_agentic\", \"macro\", \"serde_json_types\"]"),
         "{cargo_toml}"
     );
     assert!(cargo_toml.contains("url = \"2.5.7\""));
@@ -2555,6 +2556,7 @@ fn minimal_agent_type(type_name: &str) -> AgentTypeSchema {
         methods: vec![],
         dependencies: vec![],
         mode: AgentMode::Ephemeral,
+        serial: true,
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: vec![],
@@ -2819,6 +2821,24 @@ fn colliding_names_tool() -> Tool {
             nodes: vec![root, sub],
         },
         schema: SchemaGraph::empty(),
+    }
+}
+
+#[test]
+fn native_json_clients_compile_in_both_modes() {
+    for mode in [RustBridgeMode::ExternalRest, RustBridgeMode::GuestWasmRpc] {
+        let dir = TempDir::new().unwrap();
+        let package_dir = Utf8Path::from_path(dir.path()).unwrap();
+        RustBridgeGenerator::new_with_mode(
+            crate::bridge_gen::fixtures::json_agent("rust"),
+            package_dir,
+            true,
+            mode,
+        )
+        .unwrap()
+        .generate()
+        .unwrap();
+        cargo_check(package_dir);
     }
 }
 

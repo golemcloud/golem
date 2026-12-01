@@ -37,7 +37,7 @@ fn completed_invocation_payload(
     anyhow::ensure!(
         !entries
             .values()
-            .any(|entry| matches!(entry, OplogEntry::Jump { .. })),
+            .any(|entry| matches!(entry, OplogEntry::Revert { .. })),
         "completed reconstruction must not depend on discarded history"
     );
     let OplogPayload::External {

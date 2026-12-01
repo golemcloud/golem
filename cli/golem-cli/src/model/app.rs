@@ -866,6 +866,7 @@ pub struct Application {
     app_root_dir_str: String,
     golem_temp_dir_str: String,
     cargo_workspace_mode: bool,
+    development_roots: BTreeMap<PathBuf, (PathBuf, Option<String>)>,
 
     application_name: WithSource<ApplicationName>,
     environments: BTreeMap<EnvironmentName, app_raw::Environment>,
@@ -965,16 +966,23 @@ impl Application {
     /// Returns the cargo manifest directory used to resolve the `cargoTarget` template
     /// variable for a component located at `component_dir`.
     ///
-    /// In a cargo workspace the target directory is shared at the application root; otherwise
-    /// it is resolved relative to the component directory. The directory is only used to query
+    /// For the consuming app's workspace, resolve from its root. For a development package,
+    /// resolve from the component directory, where its Cargo build runs. The directory is only used to query
     /// cargo (see [`resolve_cargo_target_dir`]) lazily, when a template actually references
     /// `cargoTarget`.
-    fn cargo_manifest_dir_for(&self, component_dir: &str) -> String {
-        if self.cargo_workspace_mode {
+    fn cargo_manifest_dir_for(&self, source: &Path, component_dir: &str) -> String {
+        if self.cargo_workspace_mode && !self.development_roots.contains_key(source) {
             self.app_root_dir_str.clone()
         } else {
             component_dir.to_string()
         }
+    }
+
+    pub(crate) fn component_build_root(&self, name: &ComponentName) -> &Path {
+        self.development_roots
+            .get(self.component(name).source())
+            .map(|(root, _)| root.as_path())
+            .unwrap_or(&self.app_root_dir)
     }
 
     pub fn preload_from_raw_apps(
@@ -1538,6 +1546,7 @@ impl Application {
         {
             let component = self.component(component_name);
             let template_apply_ctx = ComponentLayerApplyContext::new(
+                Some(&self.application_name.value),
                 Some(component_name.clone()),
                 Some(self.app_root_dir_str.clone()),
                 Some(self.golem_temp_dir_str.clone()),
@@ -1546,7 +1555,9 @@ impl Application {
                     .map(|s| s.to_string()),
                 fs::path_to_str(component.component_dir())
                     .ok()
-                    .map(|component_dir| self.cargo_manifest_dir_for(component_dir)),
+                    .map(|component_dir| {
+                        self.cargo_manifest_dir_for(component.source(), component_dir)
+                    }),
             );
 
             let template_names = agent.templates.clone().into_vec();
@@ -1770,6 +1781,7 @@ impl Application {
                 (
                     Some(component_id),
                     ComponentLayerApplyContext::new(
+                        Some(&self.application_name.value),
                         Some(component_name.clone()),
                         Some(self.app_root_dir_str.clone()),
                         Some(self.golem_temp_dir_str.clone()),
@@ -1778,13 +1790,16 @@ impl Application {
                             .map(str::to_string),
                         fs::path_to_str(component.component_dir())
                             .ok()
-                            .map(|component_dir| self.cargo_manifest_dir_for(component_dir)),
+                            .map(|component_dir| {
+                                self.cargo_manifest_dir_for(component.source(), component_dir)
+                            }),
                     ),
                 )
             }
             None => (
                 None,
                 ComponentLayerApplyContext::new(
+                    Some(&self.application_name.value),
                     None,
                     Some(self.app_root_dir_str.clone()),
                     Some(self.golem_temp_dir_str.clone()),
@@ -2386,15 +2401,18 @@ pub struct ComponentLayerApplyContext {
     env: minijinja::Environment<'static>,
     component_name: Option<ComponentName>,
     app_root_dir: Option<String>,
+    component_build_root_dir: Option<String>,
     golem_temp_dir: Option<String>,
     component_dir: Option<String>,
     component_dir_rel: Option<String>,
     cargo_manifest_dir: Option<String>,
     moonbit_build_package_path: Option<String>,
+    moonbit_producer_name: Option<String>,
 }
 
 impl ComponentLayerApplyContext {
     pub fn new(
+        application_name: Option<&ApplicationName>,
         component_name: Option<ComponentName>,
         app_root_dir: Option<String>,
         golem_temp_dir: Option<String>,
@@ -2425,18 +2443,10 @@ impl ComponentLayerApplyContext {
         // emits the .wasm artifact for this component. `moon build` writes either
         // `<root_pkg>.wasm` for a root-level package or `<dir>/<last-segment>.wasm`
         // for a sub-package, where the package name is the last segment of the
-        // package directory, not the whole directory path. By convention the moon
-        // module name equals the application name, which equals the part of
-        // `componentName` before `:`. Pre-computing this here lets the moonbit
-        // template avoid embedding that branching.
-        let moonbit_build_package_path = match (
-            component_dir_rel.as_deref(),
-            component_name.as_ref().map(|n| n.0.as_str()),
-        ) {
-            (Some(""), Some(name)) => {
-                let root_pkg = name.split(':').next().unwrap_or(name);
-                Some(format!("{root_pkg}.wasm"))
-            }
+        // package directory, not the whole directory path. The generated MoonBit
+        // module has the application name, independently of the component namespace.
+        let moonbit_build_package_path = match (component_dir_rel.as_deref(), application_name) {
+            (Some(""), Some(name)) => Some(format!("{}.wasm", name.0)),
             (Some(rel), _) if !rel.is_empty() => {
                 // `component_dir_rel` is always unix-separated, see above.
                 let package_name = rel.rsplit('/').next().unwrap_or(rel);
@@ -2449,11 +2459,13 @@ impl ComponentLayerApplyContext {
             env: Self::new_template_env(),
             component_name,
             app_root_dir,
+            component_build_root_dir: None,
             golem_temp_dir,
             component_dir,
             component_dir_rel,
             cargo_manifest_dir,
             moonbit_build_package_path,
+            moonbit_producer_name: None,
         }
     }
 
@@ -2488,11 +2500,13 @@ impl ComponentLayerApplyContext {
         minijinja::Value::from_object(ComponentLayerTemplateContext {
             component_name: self.component_name.as_ref().map(|name| name.0.clone()),
             app_root_dir: self.app_root_dir.clone(),
+            component_build_root_dir: self.component_build_root_dir.clone(),
             golem_temp_dir: self.golem_temp_dir.clone(),
             component_dir: self.component_dir.clone(),
             component_dir_rel: self.component_dir_rel.clone(),
             cargo_manifest_dir: self.cargo_manifest_dir.clone(),
             moonbit_build_package_path: self.moonbit_build_package_path.clone(),
+            moonbit_producer_name: self.moonbit_producer_name.clone(),
         })
     }
 }
@@ -2507,11 +2521,13 @@ impl ComponentLayerApplyContext {
 struct ComponentLayerTemplateContext {
     component_name: Option<String>,
     app_root_dir: Option<String>,
+    component_build_root_dir: Option<String>,
     golem_temp_dir: Option<String>,
     component_dir: Option<String>,
     component_dir_rel: Option<String>,
     cargo_manifest_dir: Option<String>,
     moonbit_build_package_path: Option<String>,
+    moonbit_producer_name: Option<String>,
 }
 
 impl minijinja::value::Object for ComponentLayerTemplateContext {
@@ -2521,6 +2537,11 @@ impl minijinja::value::Object for ComponentLayerTemplateContext {
                 self.component_name.as_deref().map(minijinja::Value::from)
             }
             "appRootDir" => self.app_root_dir.as_deref().map(minijinja::Value::from),
+            "componentBuildRootDir" => self
+                .component_build_root_dir
+                .as_deref()
+                .or(self.app_root_dir.as_deref())
+                .map(minijinja::Value::from),
             "golemTempDir" => self.golem_temp_dir.as_deref().map(minijinja::Value::from),
             "componentDir" => self.component_dir.as_deref().map(minijinja::Value::from),
             "componentDirRel" => self
@@ -2535,6 +2556,10 @@ impl minijinja::value::Object for ComponentLayerTemplateContext {
                 .moonbit_build_package_path
                 .as_deref()
                 .map(minijinja::Value::from),
+            "moonbitProducerName" => self
+                .moonbit_producer_name
+                .as_deref()
+                .map(minijinja::Value::from),
             _ => None,
         }
     }
@@ -2544,11 +2569,13 @@ impl minijinja::value::Object for ComponentLayerTemplateContext {
             "componentName",
             "component_name",
             "appRootDir",
+            "componentBuildRootDir",
             "golemTempDir",
             "componentDir",
             "componentDirRel",
             "cargoTarget",
             "moonbitBuildPackagePath",
+            "moonbitProducerName",
         ])
     }
 }
@@ -4398,6 +4425,7 @@ impl InitialComponentFileSource {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginInstallation {
+    pub installation_name: String,
     pub account: Option<String>,
     pub name: String,
     pub version: String,
@@ -4411,6 +4439,7 @@ impl PluginInstallation {
         file: app_raw::PluginInstallation,
     ) -> Option<PluginInstallation> {
         Some(PluginInstallation {
+            installation_name: file.installation_name,
             account: file.account,
             name: file.name,
             version: file.version,
@@ -4896,6 +4925,7 @@ mod app_builder {
         app_root_dir_str: String,
         golem_temp_dir_str: String,
         cargo_workspace_mode: bool,
+        development_roots: BTreeMap<PathBuf, (PathBuf, Option<String>)>,
 
         // For app build
         include: Vec<String>,
@@ -5005,7 +5035,11 @@ mod app_builder {
 
             builder.validate_environment_preset_references(&mut validation);
             builder.validate_selected_preset_references(&mut validation, &component_presets);
-            builder.resolve_and_validate_components(&mut validation, &component_presets);
+            builder.resolve_and_validate_components(
+                &mut validation,
+                &component_presets,
+                &application_name.value,
+            );
             builder.validate_unique_sources(&mut validation);
             builder.validate_tool_release_configuration(&mut validation);
             builder.validate_http_api_deployments(&mut validation, &environments);
@@ -5017,6 +5051,7 @@ mod app_builder {
                 app_root_dir_str: builder.app_root_dir_str,
                 golem_temp_dir_str: builder.golem_temp_dir_str,
                 cargo_workspace_mode: builder.cargo_workspace_mode,
+                development_roots: builder.development_roots,
                 environments,
                 environment_sources: builder.environment_sources,
                 component_preset_selector: component_presets,
@@ -5176,6 +5211,9 @@ mod app_builder {
                 |validation| {
                     let app_source_dir = fs::parent_or_err(&app.source).expect("Failed to get parent");
                     self.all_sources.insert(app.source.clone());
+                    if let Some(root) = app.development_root {
+                        self.development_roots.insert(app.source.clone(), root);
+                    }
 
                     for environment_name in app.application.environments.keys() {
                         if let Ok(environment_name) = environment_name.parse::<EnvironmentName>() {
@@ -6228,6 +6266,7 @@ mod app_builder {
             &mut self,
             validation: &mut ValidationBuilder,
             component_presets: &ComponentPresetSelector,
+            application_name: &ApplicationName,
         ) {
             for (component_name, (source, dir)) in self.component_names_to_source_and_dir.clone() {
                 validation.with_context(
@@ -6239,6 +6278,7 @@ mod app_builder {
                         self.resolve_and_validate_component(
                             validation,
                             component_presets,
+                            application_name,
                             source,
                             dir,
                             component_name,
@@ -6252,6 +6292,7 @@ mod app_builder {
             &mut self,
             validation: &mut ValidationBuilder,
             component_presets: &ComponentPresetSelector,
+            application_name: &ApplicationName,
             source: PathBuf,
             dir: Option<PathBuf>,
             component_name: ComponentName,
@@ -6278,17 +6319,51 @@ mod app_builder {
                     }
                 };
 
-            let ctx = ComponentLayerApplyContext::new(
+            let development_root = self.development_roots.get(&source);
+            let build_root = match development_root
+                .map(|(root, _)| fs::path_to_str(root))
+                .transpose()
+            {
+                Ok(root) => root.unwrap_or(&self.app_root_dir_str),
+                Err(err) => {
+                    validation.add_error(err.to_string());
+                    return;
+                }
+            };
+            let mut ctx = ComponentLayerApplyContext::new(
+                Some(application_name),
                 Some(component_name.clone()),
                 Some(self.app_root_dir_str.clone()),
                 Some(self.golem_temp_dir_str.clone()),
                 Some(component_dir_str.clone()),
-                Some(if self.cargo_workspace_mode {
+                Some(if self.cargo_workspace_mode && development_root.is_none() {
                     self.app_root_dir_str.clone()
                 } else {
                     component_dir_str.clone()
                 }),
             );
+            ctx.component_build_root_dir = Some(build_root.to_owned());
+            if let Some((_, producer_name)) = development_root {
+                let producer_application =
+                    ApplicationName(producer_name.clone().unwrap_or_else(|| {
+                        component_name
+                            .0
+                            .split(':')
+                            .next()
+                            .unwrap_or(&component_name.0)
+                            .to_owned()
+                    }));
+                let build_ctx = ComponentLayerApplyContext::new(
+                    Some(&producer_application),
+                    Some(component_name.clone()),
+                    Some(build_root.to_owned()),
+                    None,
+                    Some(component_dir_str.clone()),
+                    None,
+                );
+                ctx.moonbit_build_package_path = build_ctx.moonbit_build_package_path;
+                ctx.moonbit_producer_name = producer_name.clone();
+            }
 
             match self.component_layer_store.value(
                 &ComponentLayerId::ComponentCustomPresets(component_name.clone()),
@@ -6736,6 +6811,7 @@ mod test {
     use crate::model::config::resolver::ConfigSourcePlan;
     use crate::model::language::GuestLanguage;
     use golem_common::model::agent::AgentTypeName;
+    use golem_common::model::application::ApplicationName;
     use golem_common::model::component::ComponentName;
     use golem_common::model::domain_registration::Domain;
     use golem_common::model::environment::EnvironmentName;
@@ -11876,6 +11952,7 @@ bridge:
                 .fold(app_root_dir.clone(), |dir, segment| dir.join(segment));
 
             ComponentLayerApplyContext::new(
+                Some(&ApplicationName("myapp".to_string())),
                 Some(ComponentName::try_from(component_name).unwrap()),
                 Some(fs::path_to_str(&app_root_dir).unwrap().to_string()),
                 Some(
@@ -11895,8 +11972,8 @@ bridge:
 
         // Root-level package: moon names the artifact after the module.
         assert_eq!(
-            package_path("app-root:moonbit-main", ""),
-            Some("app-root.wasm".to_string())
+            package_path("other-ns:moonbit-main", ""),
+            Some("myapp.wasm".to_string())
         );
 
         // Sub-package: moon names the artifact after the last directory segment,

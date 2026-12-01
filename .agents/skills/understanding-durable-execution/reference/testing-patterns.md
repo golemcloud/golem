@@ -101,10 +101,11 @@ after its terminal (`AgentInvocationFinished` or `AgentInvocationFailed`) when i
 load including a manual update's, oplog-processor batches and external-tool invocations; hint entries such as stream-session
 completion may follow), expected `CompletionDelivered` markers present. Background work of an
 invocation appends its `Start`/`End` entries between its terminal and its `Settled`. The
-exception is the terminal of a retained call or deferred destructor that a later invocation
-drives, or a task parked at a safe park point; such a terminal lands before the driving
-invocation's `Settled`, possibly after its `AgentInvocationFinished`, and a `Start` the resumed
-task records carries that invocation as `driver`. When
+exception is the terminal of a retained call or deferred destructor that resumes in a later
+invocation, or of a task parked at a safe park point; such work keeps its own invocation's
+attribution and lands after the later invocation's `AgentInvocationStarted` and before the next
+`AgentInvocationStarted`, because the serial gate waits for idle in between. Work that outlives
+its invocation's `Settled` the same way lies before the next `AgentInvocationStarted`. When
 component
 revision, plugins or metadata matter, the restart must go through instance creation
 (`recovering_an_old_worker_after_updating_a_component`).
@@ -124,7 +125,7 @@ Copy: `tests/api/mod.rs::p3_promise_suspend_survives_executor_restart`,
 The completed Counter increment is pure guest code. Use the supported
 `oplog.max_payload_size = 1` inline threshold to store its invocation input externally, then select
 the exact payload from its original Started and require a Finished before the next invocation.
-Require uncached external data and no Jump. The normal replay path must acquire that recorded input
+Require uncached external data and no revert. The normal replay path must acquire that recorded input
 through the oplog dependency before lowering and invoking the guest.
 
 The test-utils payload-read adapter is keyed by the full owner and actual payload UUID. Its entry
@@ -633,8 +634,11 @@ Empty before commit release and exactly one afterward, including on the returned
 ordinary status drops the sender, require Closed rather than an artificially retained channel. A raw
 signal channel likewise need not remain open after the status and native wait drop its last sender.
 Do not accept an additional signal or acknowledgement. The append
-owns the instance mutex: do not query it or submit another stop while held. Started can precede Running
-and promise no public receipt. Keep exact marker, key, result, cleanup and reconstruction assertions.
+owns the instance mutex: do not query it or submit another stop while held. The start of an
+invocation marks the agent Running before it releases the instance lock, so a stop sees either an
+unstarted pending invocation or a Running one with a public receipt; to stop a started invocation,
+let it wait for a promise (`Counter.increment_after_promise`) instead of holding its `Started`
+append. Keep exact marker, key, result, cleanup and reconstruction assertions.
 Monthly native tests use test-side `published_interrupt_receipt` while provider or oplog work is held;
 it observes ordinary status rather than invent a Worker receipt. Read-only status is not a pause
 point or a separate lifecycle protocol.
@@ -724,7 +728,7 @@ Use actual `OplogService::delete` entry for storage-removal backpressure, keyed 
 `OwnedAgentId` and `AgentMode`. The test-owned service adapter waits before delegating storage
 mutation. Its receipt is not native filesystem Pending or completed deletion, and sender Drop
 releases it. `OwnedWorkJoined` has closed the resident oplog at this point. Read the authoritative
-service in the actual mode, retain the complete committed prefix without Jump and require storage
+service in the actual mode, retain the complete committed prefix and require storage
 absence after deletion. A durable-only helper or a read from the closed actor is not equivalent.
 
 Apply the existing service decoration once at bootstrap construction, before worker metadata,
@@ -772,8 +776,10 @@ permit through selected packed reads, consumer-journal commit and nested mapping
 adding polls or wakes. It distinguishes entered Pending from never-polled Drop and keeps ordinal
 zero through interruption. Other body tests distinguish source errors, real End and missing-terminal
 failure. `external_inline_demand_interrupt_preserves_ordinal_and_journal` exercises the full
-ExternalInlineInput branch that cannot suspend, including an ignored suspension wait and mandatory
-journal completion after source selection. These tests do not change native read cancellation or replay.
+ExternalInlineInput branch, including mandatory journal completion after source selection.
+`tests/rpc.rs::consumed_input_boundary` shows the agent suspending while external input is
+outstanding and the next item reloading it; `a_stream_input_wait_on_a_serial_agent_keeps_a_second_call_pending`
+shows that the suspended wait keeps a serial agent busy. These tests do not change native read cancellation or replay.
 
 The native `durable_native_stdin_memory_quota_preserves_accepted_session` has a different scope.
 Accepted can precede remaining ingress startup calls. Before applying exhaustion, the test subscribes

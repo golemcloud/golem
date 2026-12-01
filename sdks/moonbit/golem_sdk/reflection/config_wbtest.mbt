@@ -9,6 +9,7 @@ fn configured_reflected_type() -> AgentType {
     description: "",
     source_language: "moonbit",
     mode: Durable,
+    serial: true,
     constructor_input: string_schema,
     methods: [],
     config: [
