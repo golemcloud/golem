@@ -83,6 +83,171 @@ async fn a_cancel_request_waits_while_the_guest_is_inside_a_synchronous_import(
     Ok(())
 }
 
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn the_cancel_future_resolves_when_the_request_reaches_the_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("RpcBlockingCounter", "cancel-future");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent_id,
+            &key,
+            "await_cancel_request",
+            data_value!(),
+        )
+        .await?;
+    let invocation_id = executor
+        .external_invocation_key(&worker_id.agent_id, &key, "await_cancel_request")
+        .await?;
+    wait_until_started(&executor, &worker_id, &invocation_id).await?;
+    assert!(
+        executor
+            .cancel_invocation(&worker_id, &invocation_id)
+            .await?
+    );
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        executor.invoke_and_await_agent_with_key(
+            &component,
+            &agent_id,
+            &key,
+            "await_cancel_request",
+            data_value!(),
+        ),
+    )
+    .await
+    .map_err(|_| anyhow!("the cancel future did not resolve"))??
+    .into_typed::<String>()?;
+    assert_eq!(result, "cancel request received");
+    let (requests, deliveries) = cancel_entries(&executor, &worker_id, &invocation_id).await?;
+    assert_eq!((requests.len(), deliveries.len()), (1, 1));
+
+    // Replay resolves the future at the recorded delivery and records no second one.
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let value = executor
+        .invoke_and_await_agent(&component, &agent_id, "get_value", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(value, 0);
+    assert_eq!(
+        cancel_entries(&executor, &worker_id, &invocation_id).await?,
+        (requests, deliveries)
+    );
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn is_cancel_requested_answers_are_replayed_across_a_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    const POLL_INTERVAL_MS: u64 = 100;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("RpcBlockingCounter", "cancel-poll");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent_id,
+            &key,
+            "poll_cancel_request",
+            data_value!(POLL_INTERVAL_MS),
+        )
+        .await?;
+    let invocation_id = executor
+        .external_invocation_key(&worker_id.agent_id, &key, "poll_cancel_request")
+        .await?;
+    wait_until_started(&executor, &worker_id, &invocation_id).await?;
+    tokio::time::sleep(Duration::from_millis(5 * POLL_INTERVAL_MS)).await;
+    assert!(
+        executor
+            .cancel_invocation(&worker_id, &invocation_id)
+            .await?
+    );
+    let polls = tokio::time::timeout(
+        Duration::from_secs(60),
+        executor.invoke_and_await_agent_with_key(
+            &component,
+            &agent_id,
+            &key,
+            "poll_cancel_request",
+            data_value!(POLL_INTERVAL_MS),
+        ),
+    )
+    .await
+    .map_err(|_| anyhow!("the polling invocation did not see the request"))??
+    .into_typed::<u32>()?;
+    assert!(polls >= 1, "the first poll saw a request, got {polls}");
+    let answers = is_cancel_requested_calls(&executor, &worker_id).await?;
+    assert_eq!(answers, u64::from(polls) + 1);
+
+    // Replay returns the recorded `false` answers, so the loop adds the same count again
+    // instead of stopping at the first poll.
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let value = executor
+        .invoke_and_await_agent(&component, &agent_id, "get_value", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(value, u64::from(polls));
+    assert_eq!(
+        is_cancel_requested_calls(&executor, &worker_id).await?,
+        answers
+    );
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
+/// Counts the recorded `is-cancel-requested` calls of the agent.
+async fn is_cancel_requested_calls(
+    executor: &TestWorkerExecutor,
+    worker_id: &OwnedAgentId,
+) -> anyhow::Result<u64> {
+    let oplog = executor.get_oplog(worker_id, OplogIndex::INITIAL).await?;
+    Ok(oplog
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::Start(parameters)
+                    if parameters.function_name
+                        == "golem::agent::invocation-context::is-cancel-requested"
+            )
+        })
+        .count() as u64)
+}
+
 /// Waits until the oplog holds the `AgentInvocationStarted` of `invocation_id`.
 async fn wait_until_started(
     executor: &TestWorkerExecutor,

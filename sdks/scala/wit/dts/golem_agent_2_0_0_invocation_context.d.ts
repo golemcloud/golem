@@ -1,6 +1,6 @@
 /**
- * Describes the invocation that runs the calling code. Every function reads values recorded
- * with the start of the invocation, so no function is a durable call.
+ * Describes the invocation that runs the calling code. `invocation-id` and `caller` read
+ * values recorded with the start of the invocation, so neither is a durable call.
  */
 declare module 'golem:agent/invocation-context@2.0.0' {
   import * as golemAgent200Common from 'golem:agent/common@2.0.0';
@@ -16,6 +16,28 @@ declare module 'golem:agent/invocation-context@2.0.0' {
    * gets the agent itself in both roles.
    */
   export function caller(): InvocationCaller;
+  /**
+   * Returns whether a cancel request of the running invocation is recorded. A request is
+   * recorded when it arrives, so a loop that never waits sees it too. Each call is a durable
+   * read: replay returns the recorded answer. Returns false outside an invocation and in the
+   * body of a tool.
+   * Cancellation is cooperative: the invocation decides how to react. A request never stops
+   * running code by itself.
+   */
+  export function isCancelRequested(): boolean;
+  /**
+   * Returns a future that resolves when the cancel request of the running invocation reaches
+   * the guest code: at the first point after the request where all of the agent's guest code
+   * waits and no import holds it. Other guest tasks of the agent that keep running delay it.
+   * It can still be pending while `is-cancel-requested` already returns true. A future taken
+   * after the request reached the guest code resolves at once.
+   * The future never resolves outside an invocation, in the body of a tool, when it is taken
+   * after the invocation settled, or when the invocation settles before the request reaches
+   * it.
+   * A guest blocked inside a synchronous import receives the request only after the import
+   * returns.
+   */
+  export function cancelRequested(): Promise<void>;
   export type CurrentInvocationId = golemCore200Types.InvocationId;
   export type InvocationCaller = golemAgent200Common.Caller;
 }

@@ -41,7 +41,6 @@ use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
 
 /// The authority of one invocation: its scope card and the effective surface derived from
 /// the agent's wallet and that card, with the cache state that says whether the surface is
@@ -495,7 +494,7 @@ pub struct InvocationExecutionState {
     in_flight: bool,
     /// The task that delivers the invocation's cancel request to the Store. Closing the entry
     /// drops it.
-    pub(super) cancel_delivery: Option<Arc<AbortOnDropJoinHandle<()>>>,
+    pub(super) cancel_delivery: Option<Arc<super::cancel_delivery::CancelDeliveryHandle>>,
 }
 
 impl InvocationExecutionState {

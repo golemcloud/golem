@@ -12,14 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::durable_host::{DurabilityHost, DurableWorkerCtx};
+use crate::durable_host::attribution::Attributed;
+use crate::durable_host::concurrent::{DurableCallSession, NotCancellable};
+use crate::durable_host::{DurabilityHost, DurableFunctionType, DurableWorkerCtx};
 use crate::preview2::golem::agent::invocation_context::{
-    CurrentInvocationId, Host, InvocationCaller,
+    CurrentInvocationId, Host, HostWithStore, InvocationCaller,
 };
+use crate::services::HasWorker;
 use crate::workerctx::WorkerCtx;
+use golem_common::model::oplog::host_functions::GolemAgentIsCancelRequested;
+use golem_common::model::oplog::{HostRequestNoInput, HostResponseGolemAgentCancelRequested};
 use golem_schema::schema::wit::wire;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use wasmtime::StoreContextMut;
+use wasmtime::component::{Access, FutureProducer, FutureReader, HasSelf};
 
-/// Both functions read values that the invocation start recorded, so neither is a durable call.
+/// `invocation-id` and `caller` read values that the invocation start recorded, so neither is a
+/// durable call. `is-cancel-requested` is a durable read of the worker's cancel requests.
 impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     async fn invocation_id(&mut self) -> anyhow::Result<Option<CurrentInvocationId>> {
         DurabilityHost::observe_function_call(self, "golem_agent", "invocation_id");
@@ -41,5 +52,82 @@ impl<Ctx: WorkerCtx> Host for DurableWorkerCtx<Ctx> {
     async fn caller(&mut self) -> anyhow::Result<InvocationCaller> {
         DurabilityHost::observe_function_call(self, "golem_agent", "caller");
         Ok(self.invocation_caller().into())
+    }
+
+    async fn is_cancel_requested(&mut self) -> anyhow::Result<bool> {
+        DurabilityHost::observe_function_call(self, "golem_agent", "is_cancel_requested");
+        let Some(invocation_id) = self.own_invocation_id() else {
+            return Ok(false);
+        };
+        let handle = DurableCallSession::<GolemAgentIsCancelRequested, NotCancellable>::start(
+            self,
+            HostRequestNoInput {},
+            DurableFunctionType::ReadLocal,
+        )
+        .await?;
+        let result = handle
+            .run(self, async |ctx| -> wasmtime::Result<_> {
+                Ok(HostResponseGolemAgentCancelRequested {
+                    requested: ctx
+                        .public_state
+                        .worker()
+                        .cancel_requests()
+                        .is_requested(&invocation_id),
+                })
+            })
+            .await?;
+        Ok(result.requested)
+    }
+}
+
+impl<U: Send + 'static, Ctx: WorkerCtx> HostWithStore<U> for HasSelf<DurableWorkerCtx<Ctx>> {
+    fn cancel_requested(mut host: Access<U, Self>) -> anyhow::Result<FutureReader<()>> {
+        let ctx = host.get();
+        DurabilityHost::observe_function_call(ctx, "golem_agent", "cancel_requested");
+        let delivered = ctx
+            .own_invocation_id()
+            .and(ctx.state.invocation_state().cancel_delivery.as_ref())
+            .map(|delivery| delivery.delivered());
+        let producer = Attributed::new(
+            ctx.attribution.clone(),
+            CancelRequestedProducer(delivered.map(|delivered| Box::pin(delivered) as _)),
+        );
+        Ok(FutureReader::new(&mut host, producer)?)
+    }
+}
+
+impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
+    /// The invocation whose cancel request the guest code of this Store observes. An entity
+    /// Store observes none: its body does not receive the enclosing invocation's request.
+    fn own_invocation_id(&self) -> Option<golem_common::model::InvocationId> {
+        if self.entity_invocation_scope.is_some() {
+            return None;
+        }
+        self.current_invocation_id().map(|id| id.id())
+    }
+}
+
+/// Resolves when the invocation's cancel request reached it. Without a delivery, outside an
+/// invocation, it never resolves. A dropped or cancelled read records nothing.
+struct CancelRequestedProducer(Option<Pin<Box<dyn Future<Output = ()> + Send>>>);
+
+impl<D: Send + 'static> FutureProducer<D> for CancelRequestedProducer {
+    type Item = ();
+
+    fn poll_produce(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _store: StoreContextMut<D>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<Option<Self::Item>>> {
+        if finish {
+            return Poll::Ready(Ok(None));
+        }
+        let Some(delivered) = self.0.as_mut() else {
+            return Poll::Pending;
+        };
+        std::task::ready!(delivered.as_mut().poll(cx));
+        self.0 = None;
+        Poll::Ready(Ok(Some(())))
     }
 }

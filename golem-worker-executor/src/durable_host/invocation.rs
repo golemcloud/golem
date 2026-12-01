@@ -355,9 +355,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .take()
         {
             match Arc::try_unwrap(delivery) {
-                Ok(delivery) => {
-                    delivery.cancel().await;
-                }
+                Ok(delivery) => delivery.stop().await,
                 Err(_) => debug_assert!(false, "only the open entry holds its cancel delivery"),
             }
         }

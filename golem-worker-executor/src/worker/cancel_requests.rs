@@ -50,6 +50,11 @@ impl CancelRequests {
             .send_if_modified(|requested| requested.insert(key));
     }
 
+    /// Whether a cancel request of `key` is committed.
+    pub fn is_requested(&self, key: &InvocationId) -> bool {
+        self.requested.borrow().contains(key)
+    }
+
     /// Completes once a cancel request of `key` is committed, at once when it was committed
     /// before the call.
     pub async fn requested(&self, key: InvocationId) {
@@ -76,12 +81,6 @@ mod tests {
     use golem_common::model::InvocationId;
     use std::time::Duration;
     use test_r::test;
-
-    impl CancelRequests {
-        fn is_requested(&self, key: &InvocationId) -> bool {
-            self.requested.borrow().contains(key)
-        }
-    }
 
     #[test]
     async fn a_waiter_sees_a_request_made_before_and_after_it_waits() {

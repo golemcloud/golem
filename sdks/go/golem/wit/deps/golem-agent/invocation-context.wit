@@ -1,7 +1,7 @@
 package golem:agent@2.0.0;
 
-/// Describes the invocation that runs the calling code. Every function reads values recorded
-/// with the start of the invocation, so no function is a durable call.
+/// Describes the invocation that runs the calling code. `invocation-id` and `caller` read
+/// values recorded with the start of the invocation, so neither is a durable call.
 interface invocation-context {
   use golem:core/types@2.0.0.{invocation-id as current-invocation-id};
   use common.{caller as invocation-caller};
@@ -14,4 +14,27 @@ interface invocation-context {
   /// Returns the caller of the running invocation. Code that runs without a recorded caller
   /// gets the agent itself in both roles.
   caller: func() -> invocation-caller;
+
+  /// Returns whether a cancel request of the running invocation is recorded. A request is
+  /// recorded when it arrives, so a loop that never waits sees it too. Each call is a durable
+  /// read: replay returns the recorded answer. Returns false outside an invocation and in the
+  /// body of a tool.
+  ///
+  /// Cancellation is cooperative: the invocation decides how to react. A request never stops
+  /// running code by itself.
+  is-cancel-requested: func() -> bool;
+
+  /// Returns a future that resolves when the cancel request of the running invocation reaches
+  /// the guest code: at the first point after the request where all of the agent's guest code
+  /// waits and no import holds it. Other guest tasks of the agent that keep running delay it.
+  /// It can still be pending while `is-cancel-requested` already returns true. A future taken
+  /// after the request reached the guest code resolves at once.
+  ///
+  /// The future never resolves outside an invocation, in the body of a tool, when it is taken
+  /// after the invocation settled, or when the invocation settles before the request reaches
+  /// it.
+  ///
+  /// A guest blocked inside a synchronous import receives the request only after the import
+  /// returns.
+  cancel-requested: func() -> future;
 }
