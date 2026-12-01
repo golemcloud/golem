@@ -3225,7 +3225,7 @@ pub(crate) fn public_start_error(error: PublicAgentSessionStartError) -> (Public
                     PublicErrorCode::ValidationError
                 }
                 WorkerServiceError::AuthError(AuthServiceError::Unauthorized(_))
-                | WorkerServiceError::AgentAccessDenied(_)
+                | WorkerServiceError::AgentAccessDenied { .. }
                 | WorkerServiceError::RegistryServiceError(
                     RegistryServiceError::Unauthorized(_)
                     | RegistryServiceError::CouldNotAuthenticate(_),

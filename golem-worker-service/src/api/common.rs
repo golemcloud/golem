@@ -283,11 +283,12 @@ impl From<WorkerServiceError> for ApiEndpointError {
             WorkerServiceError::AccountIdNotFound(_) => {
                 Self::not_found(api::error_code::ACCOUNT_NOT_FOUND, error)
             }
-            // A denied agent answers as an unknown one (5.3 Rule 21).
-            WorkerServiceError::AgentNotFound(agent_id)
-            | WorkerServiceError::AgentAccessDenied(agent_id) => {
+            WorkerServiceError::AgentNotFound(agent_id) => {
                 RestDenials.unknown(&UnknownId::new(DesignatedKind::Agent, agent_id))
             }
+            // A denial answers as an unknown ID of the target that the request names: the agent,
+            // or its invocation or promise (5.3 Rule 21, D27).
+            WorkerServiceError::AgentAccessDenied { target, .. } => RestDenials.unknown(&target),
             WorkerServiceError::InvocationNotFound(invocation_id) => {
                 RestDenials.unknown(&UnknownId::new(DesignatedKind::Invocation, invocation_id))
             }
@@ -965,7 +966,14 @@ mod tests {
             })
         );
 
-        let denied = wire(WorkerServiceError::AgentAccessDenied(agent_id).into()).await;
+        let denied = wire(
+            WorkerServiceError::AgentAccessDenied {
+                agent_id,
+                target: UnknownId::new(DesignatedKind::Agent, agent_id),
+            }
+            .into(),
+        )
+        .await;
         assert_eq!(
             denied, unknown,
             "a denial must not differ from an unknown ID"
@@ -976,6 +984,53 @@ mod tests {
         )
         .await;
         assert_eq!(unknown_in_the_executor, unknown);
+    }
+
+    /// A denial on an invocation or a promise of an agent gives the bytes of an unknown ID of
+    /// that kind, not of an unknown agent (5.3 D27).
+    #[test]
+    async fn a_denied_invocation_or_promise_is_byte_identical_to_an_unknown_one() {
+        use golem_common::model::{
+            AgentFingerprint, AgentId, InvocationId, OplogIndex, OwnedInvocationId, PromiseId,
+        };
+
+        let agent_id = AgentId::from_parts(7, 3);
+        let invocation_id = OwnedInvocationId::new(agent_id, InvocationId(uuid::Uuid::new_v4()));
+        let denied_invocation = wire(
+            WorkerServiceError::AgentAccessDenied {
+                agent_id,
+                target: UnknownId::new(DesignatedKind::Invocation, &invocation_id),
+            }
+            .into(),
+        )
+        .await;
+        let unknown_invocation =
+            wire(WorkerServiceError::InvocationNotFound(invocation_id.to_string()).into()).await;
+        assert_eq!(unknown_invocation.0, poem::http::StatusCode::NOT_FOUND);
+        assert_eq!(denied_invocation, unknown_invocation);
+
+        let promise_id = PromiseId {
+            agent_id,
+            fingerprint: AgentFingerprint::new(),
+            oplog_idx: OplogIndex::from_u64(5),
+        };
+        let denied_promise = wire(
+            WorkerServiceError::AgentAccessDenied {
+                agent_id,
+                target: UnknownId::new(DesignatedKind::Promise, &promise_id),
+            }
+            .into(),
+        )
+        .await;
+        let unknown_promise = wire(
+            WorkerServiceError::GolemError(WorkerExecutorError::PromiseNotFound {
+                promise_id: promise_id.clone(),
+            })
+            .into(),
+        )
+        .await;
+        assert_eq!(unknown_promise.0, poem::http::StatusCode::NOT_FOUND);
+        assert_eq!(denied_promise, unknown_promise);
     }
 
     #[test]

@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A denial for an agent that a request names by its ID is byte-identical to an unknown ID
-//! (5.3 Rule 21).
+//! A denial for an agent, an invocation or a promise that a request names by its ID is
+//! byte-identical to an unknown ID of its kind (5.3 Rule 21).
 
-use golem_common::agent_key;
-use golem_common::model::AgentId;
+use golem_client::api::InvocationClient;
+use golem_client::model::CompleteParameters;
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::oplog::OplogIndex;
+use golem_common::model::{AgentId, IdempotencyKey, PromiseId};
+use golem_common::{agent_key, data_value};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
@@ -51,6 +54,72 @@ async fn get_agent(user: &User, environment: Uuid, agent_id: &AgentId) -> anyhow
         .bearer_auth(user.token.secret())
         .send()
         .await?;
+    received(response).await
+}
+
+/// Sends `method` to the worker service's path `segments`, each percent-encoded, with `body` as
+/// JSON when there is one.
+async fn send(
+    user: &User,
+    method: reqwest::Method,
+    segments: &[&str],
+    body: Option<serde_json::Value>,
+) -> anyhow::Result<Received> {
+    let worker_service = user.deps.worker_service();
+    let mut url = reqwest::Url::parse(&format!(
+        "http://{}:{}",
+        worker_service.http_host(),
+        worker_service.http_port(),
+    ))?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("the worker service URL has no path"))?
+        .extend(segments);
+    let mut request = reqwest::Client::new()
+        .request(method, url)
+        .bearer_auth(user.token.secret());
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    received(request.send().await?).await
+}
+
+/// A read of the invocation `id`, or its cancel.
+async fn invocation(
+    user: &User,
+    environment: &str,
+    id: &str,
+    cancel: bool,
+) -> anyhow::Result<Received> {
+    let mut path = vec!["v1", "runtime", "envs", environment, "invocations", id];
+    if cancel {
+        path.push("cancel");
+        send(user, reqwest::Method::POST, &path, None).await
+    } else {
+        send(user, reqwest::Method::GET, &path, None).await
+    }
+}
+
+/// A completion of `promise` with no data.
+async fn complete(user: &User, environment: &str, promise: &PromiseId) -> anyhow::Result<Received> {
+    let agent_id = promise.agent_id.to_string();
+    let body = serde_json::to_value(CompleteParameters {
+        oplog_idx: promise.oplog_idx.as_u64(),
+        fingerprint: promise.fingerprint.0,
+        data: Vec::new(),
+    })?;
+    let path = [
+        "v1",
+        "runtime",
+        "envs",
+        environment,
+        "agents",
+        &agent_id,
+        "complete",
+    ];
+    send(user, reqwest::Method::POST, &path, Some(body)).await
+}
+
+async fn received(response: reqwest::Response) -> anyhow::Result<Received> {
     let status = response.status();
     let mut headers = response
         .headers()
@@ -96,6 +165,131 @@ async fn a_denied_agent_id_gets_the_answer_of_an_unknown_agent_id(
 
     // The denied answer differs from the unknown one only in the ID that the request named.
     let denied = get_agent(&stranger, environment, &existing).await?;
+    let denied_with_the_unknown_id = Received {
+        body: denied
+            .body
+            .replace(&existing.to_string(), &unknown.to_string()),
+        ..denied
+    };
+    assert_eq!(denied_with_the_unknown_id, unknown_to_owner);
+    Ok(())
+}
+
+/// A read or a cancel of a denied invocation ID answers as an unknown invocation ID, not as an
+/// unknown agent: the request addresses the invocation (5.3 D27).
+#[test]
+#[timeout("4m")]
+async fn a_denied_invocation_id_gets_the_answer_of_an_unknown_invocation_id(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let (_, env) = owner.app_and_env().await?;
+    let component = owner
+        .component(&env.id, "golem_it_agent_rpc_rust_release")
+        .store()
+        .await?;
+    let stranger = deps.user().await?;
+    let environment = env.id.0.to_string();
+    let agent = agent_key!("RpcBlockingCounter", "denied-invocation");
+    let agent_id = owner.start_agent(&component.id, agent.clone()).await?;
+    let key = IdempotencyKey::fresh();
+    owner
+        .invoke_and_await_agent_with_key(&component, &agent, &key, "get_value", data_value!())
+        .await?;
+    let existing = owner
+        .deps
+        .worker_service()
+        .invocation_http_client(&owner.token)
+        .await
+        .lookup_invocations(
+            &env.id.0,
+            Some(&agent_id.agent_id.0),
+            None,
+            None,
+            None,
+            &key.value,
+        )
+        .await?
+        .invocations
+        .remove(0)
+        .invocation_id;
+    let unknown = format!("{}.{}", agent_id.agent_id, Uuid::new_v4());
+
+    for cancel in [false, true] {
+        let unknown_to_owner = invocation(&owner, &environment, &unknown, cancel).await?;
+        assert_eq!(
+            unknown_to_owner.status,
+            StatusCode::NOT_FOUND,
+            "cancel={cancel}"
+        );
+        assert!(
+            unknown_to_owner.body.contains("INVOCATION_NOT_FOUND"),
+            "cancel={cancel}: {}",
+            unknown_to_owner.body
+        );
+        let unknown_to_stranger = invocation(&stranger, &environment, &unknown, cancel).await?;
+        assert_eq!(unknown_to_stranger, unknown_to_owner, "cancel={cancel}");
+
+        // The denied answer differs from the unknown one only in the ID that the request named.
+        let denied = invocation(&stranger, &environment, &existing, cancel).await?;
+        let denied_with_the_unknown_id = Received {
+            body: denied.body.replace(&existing, &unknown),
+            ..denied
+        };
+        assert_eq!(
+            denied_with_the_unknown_id, unknown_to_owner,
+            "cancel={cancel}"
+        );
+    }
+    Ok(())
+}
+
+/// A completion of a denied promise ID answers as an unknown promise ID, not as an unknown
+/// agent: the request addresses the promise (5.3 D27).
+#[test]
+#[timeout("4m")]
+async fn a_denied_promise_id_gets_the_answer_of_an_unknown_promise_id(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    let owner = deps.user().await?;
+    let (_, env) = owner.app_and_env().await?;
+    let component = owner
+        .component(&env.id, "golem_it_agent_rpc_rust_release")
+        .store()
+        .await?;
+    let stranger = deps.user().await?;
+    let environment = env.id.0.to_string();
+    let agent = agent_key!("RpcBlockingCounter", "denied-promise");
+    owner.start_agent(&component.id, agent.clone()).await?;
+    let existing = owner
+        .invoke_and_await_agent(&component, &agent, "create_promise", data_value!())
+        .await?
+        .into_typed::<PromiseId>()?;
+    // An unknown index with as many digits as the real one, so that the two answers also have the
+    // same content length.
+    let index = existing.oplog_idx.as_u64();
+    let unknown_index = if (index + 1).to_string().len() == index.to_string().len() {
+        index + 1
+    } else {
+        index - 1
+    };
+    let unknown = PromiseId {
+        oplog_idx: OplogIndex::from_u64(unknown_index),
+        ..existing.clone()
+    };
+
+    let unknown_to_owner = complete(&owner, &environment, &unknown).await?;
+    assert_eq!(unknown_to_owner.status, StatusCode::NOT_FOUND);
+    assert!(
+        unknown_to_owner.body.contains("PROMISE_NOT_FOUND"),
+        "{}",
+        unknown_to_owner.body
+    );
+    let unknown_to_stranger = complete(&stranger, &environment, &unknown).await?;
+    assert_eq!(unknown_to_stranger, unknown_to_owner);
+
+    // The denied answer differs from the unknown one only in the ID that the request named.
+    let denied = complete(&stranger, &environment, &existing).await?;
     let denied_with_the_unknown_id = Received {
         body: denied
             .body
