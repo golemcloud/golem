@@ -2832,7 +2832,11 @@ impl WorkerClient for WorkerExecutorWorkerClient {
             |outcome| match outcome {
                 OneShotInvocationSessionResult::Success(output) => Ok(*output),
                 OneShotInvocationSessionResult::Rejected(rejected) => {
-                    Err(decode_invocation_rejection(rejected).into())
+                    // A routing miss is retried on the shard's owner, as in `invoke_agent`.
+                    match routing_miss_error(&rejected) {
+                        Some(error) => Err(error.into()),
+                        None => Err(decode_invocation_rejection(rejected).into()),
+                    }
                 }
                 OneShotInvocationSessionResult::Failure(failure) => {
                     Err(decode_invocation_failure(failure).into())
@@ -5501,6 +5505,38 @@ mod rejection_mapping_tests {
             ),
             other => panic!("expected only the retried call's rejection, got {other:?}"),
         }
+    }
+
+    #[test]
+    async fn a_routing_miss_rejection_on_a_one_shot_session_is_retried_on_the_shard_owner() {
+        // Standalone tool invocations use the one-shot session. Right after a shard moves, the
+        // first executor turns it away, and the caller must get the shard owner's answer.
+        let executor = RejectingExecutor {
+            routing_misses: Arc::new(AtomicUsize::new(1)),
+            ..Default::default()
+        };
+        let calls = executor.calls.clone();
+        let (client, agent_id) = client_against(executor, 32 * 1024 * 1024).await;
+        let Some(invocation_request::Request::Start(start)) = session_start(&agent_id).request
+        else {
+            unreachable!()
+        };
+
+        let error = client
+            .invoke_agent_session_one_shot(&agent_id, start)
+            .await
+            .expect_err("the fake executor never accepts");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the routing miss must be retried, exactly once"
+        );
+        let public_error: AgentError = error.into();
+        assert!(
+            matches!(public_error.error, Some(agent_error::Error::NotFound(_))),
+            "the retried call's answer must be the one surfaced, got {public_error:?}"
+        );
     }
 
     #[test]
