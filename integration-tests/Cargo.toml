@@ -17,6 +17,7 @@ golem-client = { workspace = true }
 golem-common = { workspace = true }
 golem-schema = { workspace = true, features = ["protobuf"] }
 golem-service-base = { workspace = true }
+golem-size-analysis = { workspace = true }
 golem-test-framework = { workspace = true }
 
 anyhow = { workspace = true }

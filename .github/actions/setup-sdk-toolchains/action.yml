@@ -1,0 +1,19 @@
+name: Setup SDK toolchains
+description: Install the pinned Scala, MoonBit and Go toolchains used by fixtures
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '21'
+    - uses: sbt/setup-sbt@v1
+    - uses: hustcer/setup-moonbit@v1
+      with:
+        version: '0.10.18+6c83a7f62'
+        core-version: '0.10.18+6c83a7f62'
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: sdks/go/golem/go.mod
+        cache: 'false'
+    # The Golem CLI installs the pinned, checksummed component compiler fork.

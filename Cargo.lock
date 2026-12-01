@@ -6186,6 +6186,7 @@ dependencies = [
  "golem-schema",
  "golem-service-base",
  "golem-shard-manager",
+ "golem-size-analysis",
  "golem-test-framework",
  "h2",
  "headers",

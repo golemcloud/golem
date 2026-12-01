@@ -32,7 +32,7 @@ use golem_common::model::http_api_deployment::{
 use golem_common::model::{AgentId, Pod, RoutingTable};
 use golem_common::schema::TypedSchemaValue;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::benchmark::languages::{BENCHMARK_LANGUAGES, BenchmarkLanguage};
+use golem_test_framework::benchmark::languages::{BenchmarkLanguage, LANGUAGE_GROUPS};
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkError, BenchmarkRecorder, BenchmarkResultValue, ResultKey, RunConfig,
 };
@@ -48,25 +48,42 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::{Instrument, Level, info};
 
-pub struct ThroughputEcho<const AGGREGATE: bool> {
+pub struct ThroughputEcho<const AGGREGATE: bool, const SDK: usize = 0> {
     config: RunConfig,
     iteration: AtomicUsize,
 }
-pub struct ThroughputLargeInput<const AGGREGATE: bool> {
+pub struct ThroughputLargeInput<const AGGREGATE: bool, const SDK: usize = 0> {
     config: RunConfig,
     iteration: AtomicUsize,
 }
-pub struct ThroughputCpuIntensive<const AGGREGATE: bool> {
+pub struct ThroughputCpuIntensive<const AGGREGATE: bool, const SDK: usize = 0> {
     config: RunConfig,
     iteration: AtomicUsize,
 }
 
 #[async_trait]
-impl<const AGGREGATE: bool> Benchmark for ThroughputEcho<AGGREGATE> {
+impl<const AGGREGATE: bool, const SDK: usize> Benchmark for ThroughputEcho<AGGREGATE, SDK> {
     type BenchmarkContext = ThroughputBenchmark;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
+        if SDK > 0 {
+            return if AGGREGATE {
+                [
+                    "throughput-echo-aggregate-effect",
+                    "throughput-echo-aggregate-scala",
+                    "throughput-echo-aggregate-moonbit",
+                    "throughput-echo-aggregate-go",
+                ][SDK - 1]
+            } else {
+                [
+                    "throughput-echo-effect",
+                    "throughput-echo-scala",
+                    "throughput-echo-moonbit",
+                    "throughput-echo-go",
+                ][SDK - 1]
+            };
+        }
         if AGGREGATE {
             "throughput-echo-aggregate"
         } else {
@@ -94,7 +111,7 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputEcho<AGGREGATE> {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ThroughputBenchmark::new(
-            BENCHMARK_LANGUAGES,
+            LANGUAGE_GROUPS[SDK],
             "echo",
             Box::new(|_| data_value!("benchmark")),
             Box::new(|base_url, idx, _length| {
@@ -167,11 +184,28 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputEcho<AGGREGATE> {
 }
 
 #[async_trait]
-impl<const AGGREGATE: bool> Benchmark for ThroughputLargeInput<AGGREGATE> {
+impl<const AGGREGATE: bool, const SDK: usize> Benchmark for ThroughputLargeInput<AGGREGATE, SDK> {
     type BenchmarkContext = ThroughputBenchmark;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
+        if SDK > 0 {
+            return if AGGREGATE {
+                [
+                    "throughput-large-input-aggregate-effect",
+                    "throughput-large-input-aggregate-scala",
+                    "throughput-large-input-aggregate-moonbit",
+                    "throughput-large-input-aggregate-go",
+                ][SDK - 1]
+            } else {
+                [
+                    "throughput-large-input-effect",
+                    "throughput-large-input-scala",
+                    "throughput-large-input-moonbit",
+                    "throughput-large-input-go",
+                ][SDK - 1]
+            };
+        }
         if AGGREGATE {
             "throughput-large-input-aggregate"
         } else {
@@ -199,7 +233,7 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputLargeInput<AGGREGATE> {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ThroughputBenchmark::new(
-            BENCHMARK_LANGUAGES,
+            LANGUAGE_GROUPS[SDK],
             "large_input",
             Box::new(|length| {
                 let bytes = vec![0u8; length];
@@ -277,11 +311,28 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputLargeInput<AGGREGATE> {
 }
 
 #[async_trait]
-impl<const AGGREGATE: bool> Benchmark for ThroughputCpuIntensive<AGGREGATE> {
+impl<const AGGREGATE: bool, const SDK: usize> Benchmark for ThroughputCpuIntensive<AGGREGATE, SDK> {
     type BenchmarkContext = ThroughputBenchmark;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
+        if SDK > 0 {
+            return if AGGREGATE {
+                [
+                    "throughput-cpu-intensive-aggregate-effect",
+                    "throughput-cpu-intensive-aggregate-scala",
+                    "throughput-cpu-intensive-aggregate-moonbit",
+                    "throughput-cpu-intensive-aggregate-go",
+                ][SDK - 1]
+            } else {
+                [
+                    "throughput-cpu-intensive-effect",
+                    "throughput-cpu-intensive-scala",
+                    "throughput-cpu-intensive-moonbit",
+                    "throughput-cpu-intensive-go",
+                ][SDK - 1]
+            };
+        }
         if AGGREGATE {
             "throughput-cpu-intensive-aggregate"
         } else {
@@ -309,7 +360,7 @@ impl<const AGGREGATE: bool> Benchmark for ThroughputCpuIntensive<AGGREGATE> {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ThroughputBenchmark::new(
-            BENCHMARK_LANGUAGES,
+            LANGUAGE_GROUPS[SDK],
             "cpu_intensive",
             Box::new(|length| data_value!(length as f64)),
             Box::new(|base_url, idx, length| {
@@ -822,6 +873,34 @@ impl ThroughputBenchmark {
         if let Err(error) = pairs {
             cleanup_user_state(&user, &env.id, &recorder).await;
             return Err(error);
+        }
+
+        for context in &languages {
+            if context.language.fixture != "benchmark_agent_rust_release"
+                && context.language.fixture != "benchmark_agent_ts"
+            {
+                for agent_type in [context.language.agent_type, context.language.rpc_agent_type] {
+                    let agent = agent_key!(agent_type, "fixture-validation");
+                    if let Err(error) = crate::benchmarks::validate_sdk_fixture(
+                        &user,
+                        &context.component,
+                        &agent,
+                        context.language,
+                        &recorder,
+                        &["", "http-", "rpc-"].map(|path| {
+                            ResultKey::primary(format!(
+                                "{}{path}throughput-ops-per-sec",
+                                context.language.series_prefix
+                            ))
+                        }),
+                    )
+                    .await
+                    {
+                        cleanup_user_state(&user, &env.id, &recorder).await;
+                        return Err(error);
+                    }
+                }
+            }
         }
 
         Ok(IterationContext {

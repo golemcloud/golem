@@ -22,7 +22,9 @@ use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::{agent_key, data_value};
-use golem_test_framework::benchmark::languages::{BenchmarkLanguage, RUST, TYPESCRIPT};
+use golem_test_framework::benchmark::languages::{
+    BenchmarkLanguage, LANGUAGE_GROUPS, RUST, TYPESCRIPT,
+};
 use golem_test_framework::benchmark::{
     Benchmark, BenchmarkRecorder, BenchmarkResultValue, RunConfig,
 };
@@ -37,7 +39,7 @@ use tracing::{Instrument, Level};
 pub struct ColdStartUnknownSmall {
     config: RunConfig,
 }
-pub struct ColdStartUnknownMedium {
+pub struct ColdStartUnknownMedium<const SDK: usize = 0> {
     config: RunConfig,
 }
 
@@ -126,12 +128,18 @@ impl Benchmark for ColdStartUnknownSmall {
 }
 
 #[async_trait]
-impl Benchmark for ColdStartUnknownMedium {
+impl<const SDK: usize> Benchmark for ColdStartUnknownMedium<SDK> {
     type BenchmarkContext = ColdStartUnknownBenchmark;
     type IterationContext = IterationContext;
 
     fn name() -> &'static str {
-        "cold-start-unknown-medium"
+        [
+            "cold-start-unknown-medium",
+            "cold-start-unknown-effect",
+            "cold-start-unknown-scala",
+            "cold-start-unknown-moonbit",
+            "cold-start-unknown-go",
+        ][SDK]
     }
 
     fn description() -> &'static str {
@@ -152,7 +160,11 @@ impl Benchmark for ColdStartUnknownMedium {
         otlp: bool,
     ) -> BenchmarkResultValue<Self::BenchmarkContext> {
         Ok(ColdStartUnknownBenchmark::new(
-            &TYPESCRIPT,
+            if SDK == 0 {
+                &TYPESCRIPT
+            } else {
+                &LANGUAGE_GROUPS[SDK][0]
+            },
             mode,
             verbosity,
             cluster_size,
@@ -174,8 +186,17 @@ impl Benchmark for ColdStartUnknownMedium {
     async fn setup_iteration(
         &self,
         benchmark_context: &Self::BenchmarkContext,
-        _recorder: BenchmarkRecorder,
+        recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<Self::IterationContext> {
+        if SDK != 0 {
+            crate::benchmarks::validate_sdk_component(
+                &benchmark_context.deps,
+                benchmark_context.language,
+                &recorder,
+                &["invocation".into()],
+            )
+            .await?;
+        }
         Ok(benchmark_context.setup_iteration(&self.config).await)
     }
 

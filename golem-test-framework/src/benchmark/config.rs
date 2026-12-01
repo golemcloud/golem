@@ -62,6 +62,14 @@ pub enum BenchmarkConfig {
         /// Path to the benchmark suite specification
         path: PathBuf,
 
+        /// Freeze SDK rotation to this UTC date (all partitions and merge must agree).
+        #[arg(long)]
+        sdk_date: Option<jiff::civil::Date>,
+
+        /// Select every SDK instead of the nightly rotation.
+        #[arg(long, requires = "sdk_date")]
+        full_matrix: bool,
+
         /// Check that every component artifact required by the suite exists, then exit
         #[arg(long, default_value = "false")]
         check_artifacts: bool,
@@ -474,6 +482,18 @@ pub enum BenchmarkPartition {
 }
 
 impl BenchmarkSuite {
+    pub fn select_sdks(&self, selection: &super::languages::SdkSelection) -> Self {
+        Self {
+            name: self.name.clone(),
+            benchmarks: self
+                .benchmarks
+                .iter()
+                .filter(|item| selection.includes_entry(&item.name))
+                .cloned()
+                .collect(),
+        }
+    }
+
     pub fn validate_entry_names(&self) -> anyhow::Result<()> {
         let mut names = std::collections::BTreeSet::new();
         for item in &self.benchmarks {
@@ -490,6 +510,13 @@ impl BenchmarkSuite {
     pub fn fixture_names(&self) -> std::collections::BTreeSet<&'static str> {
         let mut fixtures = std::collections::BTreeSet::new();
         for benchmark in &self.benchmarks {
+            if let Some(sdk) = super::languages::Sdk::for_entry(&benchmark.name) {
+                fixtures.insert(sdk.language().fixture);
+                if benchmark.name.starts_with("streaming-tool-") {
+                    fixtures.insert("golem_it_tool_streaming_rust_provider_release");
+                }
+                continue;
+            }
             let names: &[&str] = match benchmark.name.as_str() {
                 "cold-start-unknown-medium" | "latency-medium" => &[TYPESCRIPT.fixture],
                 "throughput-large-input-effect" => &["benchmark_agent_effect"],
@@ -673,6 +700,55 @@ mod cloud_mode_smoke {
     use test_r::test;
     use url::Url;
     use uuid::Uuid;
+
+    #[test]
+    fn sdk_selection_filters_before_fixture_and_partition_expansion() {
+        use crate::benchmark::languages::{Sdk, SdkSelection};
+        let suite: BenchmarkSuite = serde_yaml::from_str(include_str!(
+            "../../../integration-tests/benchmark_suites/ci.yaml"
+        ))
+        .unwrap();
+        for offset in 0..4 {
+            let date = jiff::civil::date(1970, 1, 1)
+                .checked_add(jiff::Span::new().days(offset))
+                .unwrap();
+            let selection = SdkSelection::new(date, false);
+            let selected = suite.select_sdks(&selection);
+            let fixtures = selected.fixture_names();
+            for sdk in Sdk::ALL {
+                assert_eq!(
+                    fixtures.contains(sdk.language().fixture),
+                    selection.selected.contains(&sdk),
+                    "fixture selection for {sdk:?} on {date}"
+                );
+            }
+            for partition in BenchmarkPartition::value_variants() {
+                let partition = selected.select_partition(*partition).unwrap();
+                assert!(partition.benchmarks.iter().all(|item| {
+                    Sdk::for_entry(&item.name).is_none_or(|sdk| selection.selected.contains(&sdk))
+                }));
+            }
+            assert!(
+                selected
+                    .benchmarks
+                    .iter()
+                    .any(|item| item.name == "throughput-echo")
+            );
+            assert!(
+                selected
+                    .benchmarks
+                    .iter()
+                    .any(|item| item.name == "streaming-rpc-ts")
+            );
+        }
+        assert_eq!(
+            suite
+                .select_sdks(&SdkSelection::new(jiff::civil::date(2026, 1, 1), true))
+                .benchmarks
+                .len(),
+            suite.benchmarks.len()
+        );
+    }
 
     #[test]
     fn ci_partitions_cover_every_expanded_entry_exactly_once() {

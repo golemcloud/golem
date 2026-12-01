@@ -19,10 +19,11 @@ use golem_common::model::component::ComponentDto;
 use golem_common::model::domain_registration::Domain;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::schema::{SchemaValue, TypedSchemaValue};
+use golem_common::{agent_key, data_value};
 use golem_test_framework::benchmark::{BenchmarkRecorder, ResultKey};
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{BenchmarkTestDependencies, TestDependencies};
-use golem_test_framework::dsl::TestDsl;
+use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use opentelemetry::propagation::TextMapPropagator;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Client, Request};
@@ -33,6 +34,7 @@ use tracing::{Instrument, info, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub mod cleanup;
+pub mod cold_start_fixture;
 pub mod cold_start_unknown;
 pub mod density;
 pub mod durability_overhead;
@@ -141,6 +143,85 @@ pub struct InvokeResult {
     pub accumulated_time: Duration,
     /// One message per failed attempt (retry or timeout), in order.
     pub failures: Vec<String>,
+}
+
+/// Checks workload results before a new SDK fixture can contribute measurements.
+pub async fn validate_sdk_component(
+    deps: &BenchmarkTestDependencies,
+    language: &golem_test_framework::benchmark::languages::BenchmarkLanguage,
+    recorder: &BenchmarkRecorder,
+    keys: &[ResultKey],
+) -> golem_test_framework::benchmark::BenchmarkResultValue {
+    let user = deps.user().await.unwrap();
+    let (_, env) = user.app_and_env().await.unwrap();
+    let component = user
+        .component(&env.id, language.fixture)
+        .unique()
+        .store()
+        .await
+        .unwrap();
+    let agent = agent_key!(language.agent_type, "fixture-validation");
+    let result = validate_sdk_fixture(&user, &component, &agent, language, recorder, keys).await;
+    cleanup_user_state(&user, &env.id, recorder).await;
+    result
+}
+
+/// Checks a deployed fixture without timing or retrying its calls.
+pub async fn validate_sdk_fixture(
+    user: &TestUserContext<BenchmarkTestDependencies>,
+    component: &ComponentDto,
+    agent: &ParsedAgentKey,
+    language: &golem_test_framework::benchmark::languages::BenchmarkLanguage,
+    recorder: &BenchmarkRecorder,
+    keys: &[ResultKey],
+) -> golem_test_framework::benchmark::BenchmarkResultValue {
+    let mut checks = vec![(
+        "echo",
+        data_value!("héllö 世界 🦀"),
+        SchemaValue::String("héllö 世界 🦀".into()),
+    )];
+    for (n, expected) in [(0, 0), (2, 0), (3, 6), (5, 10)] {
+        checks.push((
+            "cpu_intensive",
+            data_value!(n as f64),
+            SchemaValue::U32(expected),
+        ));
+    }
+    for n in [0, 100_000] {
+        checks.push((
+            "large_input",
+            data_value!(vec![0u8; n]),
+            SchemaValue::U32(n as u32),
+        ));
+    }
+    for (method, input, expected) in checks {
+        let result = user
+            .invoke_and_await_agent(component, agent, language.method_name(method), input)
+            .await;
+        let error = match result {
+            Ok(result) => {
+                let actual = result.into_return_value();
+                (actual != Some(expected.clone()))
+                    .then(|| format!("{method}: expected {expected:?}, got {actual:?}"))
+            }
+            Err(error) => Some(format!("{method}: {error:?}")),
+        };
+        if let Some(reason) = error {
+            for key in keys {
+                recorder.non_measurement(
+                    key,
+                    golem_test_framework::benchmark::NonMeasurement::Invalid {
+                        reason: reason.clone(),
+                    },
+                );
+            }
+            return Err(golem_test_framework::benchmark::BenchmarkError::new(
+                "fixture-validation",
+                reason,
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl InvokeResult {
