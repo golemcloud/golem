@@ -19,8 +19,9 @@ use crate::services::oplog::{
     refuse_if_fenced, retry_scan_storage_op,
 };
 use crate::storage::indexed::{
-    IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageMetaNamespace,
-    IndexedStorageNamespace,
+    AgentObservationSink, EpochClaimToken, IndexedStorage, IndexedStorageError,
+    IndexedStorageLabelledApi, IndexedStorageMetaNamespace, IndexedStorageNamespace,
+    ReconciledEpochClaim,
 };
 use desert_rust::{BinaryDeserializer, BinarySerializer};
 use golem_common::model::agent::AgentMode;
@@ -110,6 +111,16 @@ pub(crate) struct FencedIndexedStream {
 }
 
 impl FencedIndexedStream {
+    pub fn with_claim(mut self, claim: &ReconciledEpochClaim) -> Result<Self, IndexedStorageError> {
+        if claim.namespace() != &self.namespace || claim.key() != self.key {
+            return Err(IndexedStorageError::Other(
+                "Oplog claim belongs to another stream".into(),
+            ));
+        }
+        self.shard_epoch = Some(claim.epoch());
+        Ok(self)
+    }
+
     /// A stream that asserts no epoch, for reads, deletion and executors without a shard
     /// assignment.
     pub fn new(
@@ -144,6 +155,26 @@ impl FencedIndexedStream {
         retry_config: RetryConfig,
         shard_epoch: Option<ShardEpoch>,
     ) -> Result<Self, IndexedStorageError> {
+        Self::opened_with_claim(
+            owned_agent_id,
+            namespace,
+            labels,
+            indexed_storage,
+            retry_config,
+            shard_epoch,
+        )
+        .await
+        .map(|(stream, _)| stream)
+    }
+
+    pub async fn opened_with_claim(
+        owned_agent_id: OwnedAgentId,
+        namespace: IndexedStorageNamespace,
+        labels: StreamLabels,
+        indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
+        retry_config: RetryConfig,
+        shard_epoch: Option<ShardEpoch>,
+    ) -> Result<(Self, Option<EpochClaimToken>), IndexedStorageError> {
         let mut stream = Self::new(
             owned_agent_id,
             namespace,
@@ -152,7 +183,7 @@ impl FencedIndexedStream {
             retry_config,
         );
         let Some(shard_epoch) = shard_epoch else {
-            return Ok(stream);
+            return Ok((stream, None));
         };
         stream.shard_epoch = Some(shard_epoch);
         let svc_name = epoch_record_service(&stream.namespace);
@@ -162,24 +193,42 @@ impl FencedIndexedStream {
             let key = stream.key.clone();
             async move {
                 storage
-                    .set_key_epoch(
-                        svc_name,
-                        "set_key_epoch",
-                        namespace,
-                        &key,
-                        shard_epoch,
-                        crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
-                        false,
-                    )
+                    .claim_key_epoch(svc_name, "set_key_epoch", namespace, &key, shard_epoch)
                     .await
-                    .map(|_| ())
             }
         })
         .await;
-        if let Some(fence) = epoch_record_verdict(&stream.namespace, &stream.agent_id, outcome)? {
-            let _ = stream.fence.set(fence);
+        match outcome {
+            Ok(claim) => {
+                epoch_record_verdict(&stream.namespace, &stream.agent_id, Ok(()))?;
+                Ok((stream, Some(claim)))
+            }
+            Err(error) => {
+                if let Some(fence) =
+                    epoch_record_verdict(&stream.namespace, &stream.agent_id, Err(error))?
+                {
+                    let _ = stream.fence.set(fence);
+                }
+                Ok((stream, None))
+            }
         }
-        Ok(stream)
+    }
+
+    pub async fn reconcile_claim(
+        &self,
+        claim: EpochClaimToken,
+        observation: &AgentObservationSink,
+    ) -> Result<(OplogIndex, ReconciledEpochClaim), OplogArchiveError> {
+        assert_eq!(claim.namespace(), &self.namespace);
+        assert_eq!(claim.key(), self.key);
+        let api = self
+            .indexed_storage
+            .with_entity(self.labels.svc, "last_id", self.labels.entity);
+        claim
+            .last_id_observed(&api, observation)
+            .await
+            .map(|(index, claim)| (OplogIndex::from_u64(index.unwrap_or_default()), claim))
+            .map_err(|error| self.read_error("read the last index of", error))
     }
 
     pub fn fence(&self) -> Option<OplogFence> {
@@ -257,6 +306,14 @@ impl FencedIndexedStream {
         &self,
         id: OplogIndex,
     ) -> Result<Option<(OplogIndex, V)>, OplogArchiveError> {
+        self.closest_with_observation(id, None).await
+    }
+
+    pub async fn closest_with_observation<V: BinaryDeserializer>(
+        &self,
+        id: OplogIndex,
+        observation: Option<&AgentObservationSink>,
+    ) -> Result<Option<(OplogIndex, V)>, OplogArchiveError> {
         let labels = self.labels;
         let found = retry_storage_op(
             &self.retry_config,
@@ -267,9 +324,14 @@ impl FencedIndexedStream {
                 let ns = self.namespace.clone();
                 let key = self.key.clone();
                 async move {
-                    is.with_entity(labels.svc, "read", labels.entity)
-                        .closest_try_decode(ns, &key, id.into())
-                        .await
+                    let api = is.with_entity(labels.svc, "read", labels.entity);
+                    match observation {
+                        Some(observation) => {
+                            api.closest_try_decode_observed(ns, &key, id.into(), observation)
+                                .await
+                        }
+                        None => api.closest_try_decode(ns, &key, id.into()).await,
+                    }
                 }
             },
         )
@@ -340,6 +402,26 @@ impl FencedIndexedStream {
         .map_err(|error| self.read_error("read the length of", error))
     }
 
+    pub async fn length_observed(
+        &self,
+        observation: &AgentObservationSink,
+    ) -> Result<u64, OplogArchiveError> {
+        let labels = self.labels;
+        retry_storage_op(
+            &self.retry_config,
+            &format!("{}_length", labels.op),
+            &self.key,
+            || async {
+                self.indexed_storage
+                    .with(labels.svc, "length")
+                    .length_observed(self.namespace.clone(), &self.key, observation)
+                    .await
+            },
+        )
+        .await
+        .map_err(|error| self.read_error("read the length of", error))
+    }
+
     /// The id of the last entry, or `OplogIndex::NONE` when there is none.
     pub async fn last_id(&self) -> Result<OplogIndex, OplogArchiveError> {
         let labels = self.labels;
@@ -378,6 +460,47 @@ impl FencedIndexedStream {
         )
         .await
         .map_err(|error| self.read_error("check the existence of", error))
+    }
+
+    pub async fn exists_observed(
+        &self,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, OplogArchiveError> {
+        let labels = self.labels;
+        retry_storage_op(
+            &self.retry_config,
+            &format!("{}_exists", labels.op),
+            &self.key,
+            || async {
+                self.indexed_storage
+                    .with(labels.svc, "exists")
+                    .exists_observed(self.namespace.clone(), &self.key, observation)
+                    .await
+            },
+        )
+        .await
+        .map_err(|error| self.read_error("check the existence of", error))
+    }
+
+    pub async fn last_id_observed(
+        &self,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, OplogArchiveError> {
+        let labels = self.labels;
+        retry_storage_op(
+            &self.retry_config,
+            &format!("{}_last_id", labels.op),
+            &self.key,
+            || async {
+                self.indexed_storage
+                    .with_entity(labels.svc, "last_id", labels.entity)
+                    .last_id_observed(self.namespace.clone(), &self.key, observation)
+                    .await
+            },
+        )
+        .await
+        .map(|id| OplogIndex::from_u64(id.unwrap_or_default()))
+        .map_err(|error| self.read_error("read the last index of", error))
     }
 
     /// Trims every entry up to `last_dropped_id`, asserting the stream's epoch, and deletes the

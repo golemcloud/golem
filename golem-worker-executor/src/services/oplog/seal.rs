@@ -14,6 +14,7 @@
 
 use super::OplogArchiveError;
 use super::blob::BlobChunkRef;
+use crate::storage::indexed::{AgentObservationSink, EpochClaimToken, ReconciledEpochClaim};
 use desert_rust::BinaryCodec;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::oplog::OplogIndex;
@@ -24,6 +25,7 @@ use golem_service_base::storage::blob::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -31,17 +33,86 @@ mod service;
 pub(crate) use service::AgentSealState;
 pub use service::SealService;
 
+pub enum AcquisitionReadOwnership {
+    Claimed(EpochClaimToken),
+    Reusable(super::PinnedReusableOplog),
+}
+
+enum ReadOwnership {
+    ReadOnly,
+    Claimed(tokio::sync::Mutex<Option<EpochClaimToken>>),
+    Reusable(super::PinnedReusableOplog),
+}
+
 /// A selected authority for one cold construction attempt. Never retained by a live oplog.
 pub struct OplogReadAttempt {
     pub(super) id: OwnedAgentId,
     pub(super) mode: Option<AgentMode>,
-    pub(super) observation: Option<crate::storage::indexed::AgentDataObservation>,
-    pub(super) source: AgentSealState,
-    pub(super) moved: Option<Box<SealRecord>>,
+    pub observation: Arc<AgentObservationSink>,
+    source: tokio::sync::OnceCell<AgentSealState>,
+    moved: tokio::sync::OnceCell<Option<Box<SealRecord>>>,
+    identity: OnceLock<Option<AgentFingerprint>>,
     pub(super) frozen_read_failed: std::sync::atomic::AtomicBool,
+    creation: bool,
+    ownership: ReadOwnership,
+    claim: tokio::sync::Mutex<Option<ReconciledEpochClaim>>,
 }
 
 impl OplogReadAttempt {
+    async fn take_pending_claim(&self) -> Option<EpochClaimToken> {
+        match &self.ownership {
+            ReadOwnership::Claimed(claim) => claim.lock().await.take(),
+            _ => None,
+        }
+    }
+
+    pub fn reusable(&self) -> Option<&super::PinnedReusableOplog> {
+        match &self.ownership {
+            ReadOwnership::Reusable(pin) => Some(pin),
+            _ => None,
+        }
+    }
+
+    pub fn reusable_is_live(&self) -> bool {
+        self.reusable().is_none_or(|pin| {
+            pin.is_live()
+                && self
+                    .observation
+                    .first()
+                    .is_none_or(|observation| observation.has_data)
+        })
+    }
+
+    pub async fn validate_reusable(&self, lifecycle: &super::OplogLifecycleGuard) -> bool {
+        self.reusable_is_live()
+            && match self.reusable() {
+                Some(pin) => pin.validate(lifecycle).await,
+                None => true,
+            }
+    }
+
+    pub async fn take_claim(&self) -> Option<ReconciledEpochClaim> {
+        self.claim.lock().await.take()
+    }
+
+    pub async fn open_claimed_archive(
+        &self,
+        layer: &dyn super::OplogArchiveService,
+        mode: AgentMode,
+        fingerprint: AgentFingerprint,
+    ) -> Result<Option<Arc<dyn super::OplogArchive + Send + Sync>>, OplogArchiveError> {
+        self.claim
+            .lock()
+            .await
+            .as_ref()
+            .map(|claim| layer.open_after_claim(&self.id, mode, claim, fingerprint))
+            .transpose()
+    }
+
+    pub fn is_creation(&self) -> bool {
+        self.creation
+    }
+
     pub(crate) fn frozen_read_failed(&self) -> bool {
         self.frozen_read_failed
             .load(std::sync::atomic::Ordering::Acquire)
@@ -69,14 +140,29 @@ impl OplogReadAttempt {
         mode: AgentMode,
     ) -> Result<OplogIndex, super::UnreadableOplog> {
         self.assert_id(id);
-        if self.is_present() {
-            service.get_last_index_present(id, mode).await
-        } else {
-            Ok(self
-                .record()
-                .filter(|record| record.agent_mode == mode)
-                .map_or(OplogIndex::NONE, |record| record.last_index))
+        if self.source.get().is_none() || self.is_present() {
+            let read = service.get_last_index_present(id, mode, &self.observation);
+            let result = if let Some(claim) = self.take_pending_claim().await {
+                let (result, claim) = claim
+                    .reconcile_observed_read(id, &self.observation, read)
+                    .await;
+                *self.claim.lock().await = claim;
+                result
+            } else {
+                read.await
+            };
+            if result.is_err() && self.observation.first().is_none() {
+                return result;
+            }
+            self.select(service).await?;
+            if self.is_present() {
+                return result;
+            }
         }
+        Ok(self
+            .record()
+            .filter(|record| record.agent_mode == mode)
+            .map_or(OplogIndex::NONE, |record| record.last_index))
     }
 
     pub async fn read_source(
@@ -89,8 +175,27 @@ impl OplogReadAttempt {
     ) -> Result<BTreeMap<OplogIndex, golem_common::model::oplog::OplogEntry>, super::UnreadableOplog>
     {
         self.assert_id(id);
-        if self.is_present() {
-            return service.read_source_present(id, mode, idx, n).await;
+        if n == 0 {
+            return Ok(BTreeMap::new());
+        }
+        if self.source.get().is_none() || self.is_present() {
+            let read = service.read_source_present(id, mode, idx, n, &self.observation);
+            let result = if let Some(claim) = self.take_pending_claim().await {
+                let (result, claim) = claim
+                    .reconcile_observed_read(id, &self.observation, read)
+                    .await;
+                *self.claim.lock().await = claim;
+                result
+            } else {
+                read.await
+            };
+            if result.is_err() && self.observation.first().is_none() {
+                return result;
+            }
+            self.select(service).await?;
+            if self.is_present() {
+                return result;
+            }
         }
         let Some(record) = self.record().filter(|record| record.agent_mode == mode) else {
             return Ok(BTreeMap::new());
@@ -118,9 +223,28 @@ impl OplogReadAttempt {
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, golem_common::model::oplog::OplogEntry>, super::UnreadableOplog>
     {
-        if self.is_present() {
+        if self.source.get().is_none() || self.is_present() {
             self.assert_id(id);
-            return service.read_exact_present(id, mode, idx, n).await;
+            if n == 0 {
+                return Ok(BTreeMap::new());
+            }
+            let read = service.read_exact_present(id, mode, idx, n, &self.observation);
+            let result = if let Some(claim) = self.take_pending_claim().await {
+                let (result, claim) = claim
+                    .reconcile_observed_read(id, &self.observation, read)
+                    .await;
+                *self.claim.lock().await = claim;
+                result
+            } else {
+                read.await
+            };
+            if result.is_err() && self.observation.first().is_none() {
+                return result;
+            }
+            self.select(service).await?;
+            if self.is_present() {
+                return result;
+            }
         }
         let entries = self.read_source(service, id, mode, idx, n).await?;
         let result = super::reader::exact_from_source(
@@ -138,18 +262,89 @@ impl OplogReadAttempt {
     }
 
     pub fn record(&self) -> Option<&SealRecord> {
-        match &self.source {
-            AgentSealState::Sealed(record) => Some(record),
+        match self.source.get() {
+            Some(AgentSealState::Sealed(record)) => Some(record),
             _ => None,
         }
     }
 
     pub fn is_absent(&self) -> bool {
-        matches!(self.source, AgentSealState::Absent)
+        matches!(self.source.get(), Some(AgentSealState::Absent))
     }
 
     pub fn is_present(&self) -> bool {
-        matches!(self.source, AgentSealState::Present)
+        matches!(self.source.get(), Some(AgentSealState::Present))
+    }
+
+    pub fn is_selected(&self) -> bool {
+        self.source.get().is_some()
+    }
+
+    pub fn pin_identity(&self, fingerprint: Option<AgentFingerprint>) {
+        let _ = self.identity.set(fingerprint);
+    }
+
+    async fn select(
+        &self,
+        service: &dyn super::OplogService,
+    ) -> Result<(), super::UnreadableOplog> {
+        if self.source.get().is_some() {
+            return Ok(());
+        }
+        let result = async {
+            let observation = self.observation.first().ok_or_else(|| {
+                OplogArchiveError::Unavailable(
+                    "Oplog read supplied no authority observation".into(),
+                )
+            })?;
+            if !self.observation.is_stable() {
+                return Err(OplogArchiveError::Unavailable(
+                    "Oplog authority changed during read".into(),
+                ));
+            }
+            self.source
+                .get_or_try_init(|| async {
+                    if observation.has_data {
+                        return Ok(AgentSealState::Present);
+                    }
+                    if self.reusable().is_some() {
+                        return Err(OplogArchiveError::Unavailable(
+                            "Pinned oplog lost indexed presence".into(),
+                        ));
+                    }
+                    let seal = service.seal_service().ok_or_else(|| {
+                        OplogArchiveError::Unavailable(
+                            "Oplog authority selection is unavailable".into(),
+                        )
+                    })?;
+                    let record = match self.mode.filter(|_| !self.creation) {
+                        Some(mode) => seal.record_in_mode(&self.id, mode).await,
+                        None => tokio::try_join!(
+                            seal.record_in_mode(&self.id, AgentMode::Durable),
+                            seal.record_in_mode(&self.id, AgentMode::Ephemeral),
+                        )
+                        .map(|(durable, ephemeral)| durable.or(ephemeral)),
+                    };
+                    if !self.creation && seal.observe(&self.id).await? != observation {
+                        return Err(OplogArchiveError::Unavailable(
+                            "Oplog authority changed during selection".into(),
+                        ));
+                    }
+                    Ok(record?.map_or(AgentSealState::Absent, AgentSealState::Sealed))
+                })
+                .await
+                .map(|_| ())
+        }
+        .await;
+        result.map_err(|error| {
+            super::UnreadableOplog::new(
+                &self.id.agent_id,
+                super::reader::OplogReadError::of_archive(
+                    super::reader::OplogReadSource::Other("authority selection"),
+                    error,
+                ),
+            )
+        })
     }
 
     pub fn mode(&self) -> Option<AgentMode> {

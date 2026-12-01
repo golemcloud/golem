@@ -138,6 +138,7 @@ async fn pending_managed_xfs_storage(
             &key,
             "tcp_collect_p3",
         ),
+        Some(mode),
     )
     .await?;
     let (flushed, mut flushes) = tokio::sync::mpsc::unbounded_channel();

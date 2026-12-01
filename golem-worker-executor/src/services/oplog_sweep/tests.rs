@@ -26,8 +26,8 @@ use crate::services::oplog::{
 use crate::services::shard::ShardServiceDefault;
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::indexed::{
-    AgentIndexedState, IndexedStorageError, IndexedStorageNamespace, ReleaseAgentResult,
-    UnsealAgentResult,
+    AgentIndexedState, AgentObservationSink, EpochClaimToken, IndexedStorageError,
+    IndexedStorageNamespace, ReconciledEpochClaim, ReleaseAgentResult, UnsealAgentResult,
 };
 use async_trait::async_trait;
 use golem_common::model::account::{AccountEmail, AccountId};
@@ -531,6 +531,122 @@ impl IndexedStorage for FixedPages {
         self.inner.supports_release()
     }
 
+    async fn claim_key_epoch(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        epoch: ShardEpoch,
+    ) -> Result<crate::storage::indexed::EpochClaimToken, IndexedStorageError> {
+        self.inner
+            .claim_key_epoch(svc_name, api_name, namespace, key, epoch)
+            .await
+    }
+
+    async fn exists_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, IndexedStorageError> {
+        self.inner
+            .exists_observed(svc_name, api_name, namespace, key, observation)
+            .await
+    }
+
+    async fn read_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start_id: u64,
+        end_id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.inner
+            .read_observed(
+                svc_name,
+                api_name,
+                entity_name,
+                namespace,
+                key,
+                start_id,
+                end_id,
+                observation,
+            )
+            .await
+    }
+
+    async fn first_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.inner
+            .first_observed(svc_name, api_name, entity_name, namespace, key, observation)
+            .await
+    }
+
+    async fn last_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.inner
+            .last_observed(svc_name, api_name, entity_name, namespace, key, observation)
+            .await
+    }
+
+    async fn last_id_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        self.inner
+            .last_id_observed(svc_name, api_name, entity_name, namespace, key, observation)
+            .await
+    }
+
+    async fn closest_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.inner
+            .closest_observed(
+                svc_name,
+                api_name,
+                entity_name,
+                namespace,
+                key,
+                id,
+                observation,
+            )
+            .await
+    }
+
     async fn observe_agent(
         &self,
         svc_name: &'static str,
@@ -809,6 +925,19 @@ impl IndexedStorage for FixedPages {
                 expected_epoch,
                 retain_epoch,
             )
+            .await
+    }
+
+    async fn length_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<u64, IndexedStorageError> {
+        self.inner
+            .length_observed(svc_name, api_name, namespace, key, observation)
             .await
     }
 
@@ -2191,6 +2320,86 @@ struct Miscounting {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl OplogArchiveService for Miscounting {
+    fn open_after_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: &ReconciledEpochClaim,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
+        Ok(Arc::new(MiscountingArchive {
+            inner: self.inner.open_after_claim(id, mode, claim, fingerprint)?,
+            keeps_entries: self.keeps_entries,
+            appends: self.appends.clone(),
+        }))
+    }
+
+    async fn open_with_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        epoch: ShardEpoch,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<(Arc<dyn OplogArchive + Send + Sync>, Option<EpochClaimToken>)> {
+        let (inner, claim) = self
+            .inner
+            .open_with_claim(id, mode, epoch, fingerprint)
+            .await?;
+        Ok((
+            Arc::new(MiscountingArchive {
+                inner,
+                keeps_entries: self.keeps_entries,
+                appends: self.appends.clone(),
+            }),
+            claim,
+        ))
+    }
+
+    async fn get_last_index_claimed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: EpochClaimToken,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<(OplogIndex, ReconciledEpochClaim)> {
+        self.inner
+            .get_last_index_claimed(id, mode, claim, observation)
+            .await
+    }
+
+    async fn read_source_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        self.inner
+            .read_source_observed(id, mode, idx, n, observation)
+            .await
+    }
+
+    async fn exists_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<bool> {
+        self.inner.exists_observed(id, mode, observation).await
+    }
+
+    async fn get_last_index_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<OplogIndex> {
+        self.inner
+            .get_last_index_observed(id, mode, observation)
+            .await
+    }
+
     async fn open(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -2346,6 +2555,10 @@ impl OplogArchive for MiscountingArchive {
 
     async fn length(&self) -> OplogArchiveResult<u64> {
         self.inner.length().await
+    }
+
+    async fn length_observed(&self, observation: &AgentObservationSink) -> OplogArchiveResult<u64> {
+        self.inner.length_observed(observation).await
     }
 
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {

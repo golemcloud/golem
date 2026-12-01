@@ -131,6 +131,7 @@ async fn open_idle_multilayer(
         Box::new(|| {}),
         None,
         AgentFingerprint::new(),
+        None,
     )
     .await
     .unwrap();
@@ -332,6 +333,7 @@ async fn observer_open_after_primary_growth(archived: u64) {
         Box::new(|| {}),
         None,
         AgentFingerprint::new(),
+        None,
     )
     .await
     .unwrap();

@@ -1346,6 +1346,12 @@ async fn sets(
     let value2 = "value2".as_bytes();
     let value3 = "value3".as_bytes();
 
+    assert!(
+        !kvs.set_contains("test", "api", "entity", ns.clone(), set1, value1)
+            .await
+            .unwrap()
+    );
+
     let s11 = kvs
         .members_of_set("test", "api", "entity", ns.clone(), set1)
         .await
@@ -1374,6 +1380,41 @@ async fn sets(
     kvs.add_to_set("test", "api", "entity", ns.clone(), set2, value2)
         .await
         .unwrap();
+
+    kvs.add_to_set("test", "api", "entity", nss.ns2.clone(), set1, value3)
+        .await
+        .unwrap();
+
+    assert!(
+        kvs.set_contains("test", "api", "entity", ns.clone(), set1, value1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !kvs.set_contains("test", "api", "entity", ns.clone(), set1, b"value1\0")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !kvs.set_contains("test", "api", "entity", ns.clone(), set1, value3)
+            .await
+            .unwrap()
+    );
+    assert!(
+        kvs.set_contains("test", "api", "entity", ns.clone(), set2, value3)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !kvs.set_contains("test", "api", "entity", nss.ns2.clone(), set1, value1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        kvs.set_contains("test", "api", "entity", nss.ns2.clone(), set1, value3)
+            .await
+            .unwrap()
+    );
 
     let s12 = kvs
         .members_of_set("test", "api", "entity", ns.clone(), set1)
@@ -1415,6 +1456,25 @@ async fn sets(
         .members_of_set("test", "api", "entity", ns.clone(), set2)
         .await
         .unwrap();
+
+    assert!(
+        !kvs.set_contains("test", "api", "entity", ns.clone(), set1, value2)
+            .await
+            .unwrap()
+    );
+    assert!(
+        kvs.set_contains("test", "api", "entity", ns.clone(), set1, value1)
+            .await
+            .unwrap()
+    );
+    kvs.remove_from_set("test", "api", "entity", ns.clone(), set1, value1)
+        .await
+        .unwrap();
+    assert!(
+        !kvs.set_contains("test", "api", "entity", ns.clone(), set1, value1)
+            .await
+            .unwrap()
+    );
 
     assert_eq!(s11, Vec::<Vec<u8>>::new());
     assert_eq!(s21, Vec::<Vec<u8>>::new());

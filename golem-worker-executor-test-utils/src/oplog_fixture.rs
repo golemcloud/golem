@@ -30,6 +30,7 @@ use golem_worker_executor::services::oplog::{
     StagePublication, UnreadableOplog,
 };
 use golem_worker_executor::services::stream_session_index::StreamSessionIndexService;
+use golem_worker_executor::storage::indexed::AgentObservationSink;
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
@@ -72,6 +73,65 @@ impl Debug for OplogFixtureService {
 
 #[async_trait]
 impl OplogService for OplogFixtureService {
+    async fn get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.inner
+            .get_last_index_present(id, mode, observation)
+            .await
+    }
+
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, String> {
+        self.inner
+            .try_get_last_index_present(id, mode, observation)
+            .await
+    }
+
+    async fn read_source_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        index: OplogIndex,
+        count: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.inner
+            .read_source_present(id, mode, index, count, observation)
+            .await
+    }
+
+    async fn read_exact_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        index: OplogIndex,
+        count: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.deps.record_oplog_call(id, "service_read_exact");
+        self.inner
+            .read_exact_present(id, mode, index, count, observation)
+            .await
+    }
+
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, String> {
+        self.deps.record_oplog_call(id, "exists");
+        self.inner.try_exists_present(id, mode, observation).await
+    }
+
     async fn lock_lifecycle(&self, id: &AgentId) -> OplogLifecycleGuard {
         let gate = {
             let mut gates = self.deps.oplog_lifecycle_after_open_gates.lock().unwrap();
@@ -86,6 +146,15 @@ impl OplogService for OplogFixtureService {
             let _ = gate.release_rx.await;
         }
         self.inner.lock_lifecycle(id).await
+    }
+
+    async fn pin_reusable(
+        &self,
+        lifecycle: &OplogLifecycleGuard,
+        agent_id: &AgentId,
+        epoch: ShardEpoch,
+    ) -> Option<golem_worker_executor::services::oplog::PinnedReusableOplog> {
+        self.inner.pin_reusable(lifecycle, agent_id, epoch).await
     }
 
     fn set_seal_service(&self, service: Arc<golem_worker_executor::services::oplog::SealService>) {

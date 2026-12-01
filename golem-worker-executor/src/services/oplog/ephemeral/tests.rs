@@ -22,6 +22,7 @@ use crate::services::oplog::multilayer::{
 };
 use crate::services::oplog::primary::PrimaryOplogService;
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
+use crate::storage::indexed::{AgentObservationSink, EpochClaimToken, ReconciledEpochClaim};
 use async_trait::async_trait;
 use golem_common::model::AgentFingerprint;
 use golem_common::model::RetryConfig;
@@ -153,6 +154,13 @@ impl OplogArchive for GatedArchive {
         Ok(self.entries.lock().unwrap().len() as u64)
     }
 
+    async fn length_observed(
+        &self,
+        _observations: &AgentObservationSink,
+    ) -> OplogArchiveResult<u64> {
+        panic!("writer fixtures do not support authority reads")
+    }
+
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {
         self.current_oplog_index().await
     }
@@ -168,6 +176,71 @@ impl Debug for SingletonArchiveService {
 
 #[async_trait]
 impl OplogArchiveService for SingletonArchiveService {
+    fn open_after_claim(
+        &self,
+        _: &OwnedAgentId,
+        _: AgentMode,
+        _: &ReconciledEpochClaim,
+        _: AgentFingerprint,
+    ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
+        Err(super::super::OplogArchiveError::Failed(
+            "The gated archive has no indexed epoch claim".into(),
+        ))
+    }
+
+    async fn open_with_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        epoch: ShardEpoch,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<(Arc<dyn OplogArchive + Send + Sync>, Option<EpochClaimToken>)> {
+        self.open(id, mode, Some(epoch), fingerprint)
+            .await
+            .map(|archive| (archive, None))
+    }
+
+    async fn get_last_index_claimed(
+        &self,
+        _: &OwnedAgentId,
+        _: AgentMode,
+        _: EpochClaimToken,
+        _: &AgentObservationSink,
+    ) -> OplogArchiveResult<(OplogIndex, ReconciledEpochClaim)> {
+        Err(super::super::OplogArchiveError::Failed(
+            "The gated archive has no indexed epoch claim".into(),
+        ))
+    }
+
+    async fn read_source_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        _: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        self.read_source(id, mode, idx, n).await
+    }
+
+    async fn exists_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _: &AgentObservationSink,
+    ) -> OplogArchiveResult<bool> {
+        self.exists(id, mode).await
+    }
+
+    async fn get_last_index_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _: &AgentObservationSink,
+    ) -> OplogArchiveResult<OplogIndex> {
+        self.get_last_index(id, mode).await
+    }
+
     async fn open(
         &self,
         _: &OwnedAgentId,

@@ -54,8 +54,55 @@ struct OpenOplogEntry {
 
 type OplogSlot = Arc<Mutex<Option<OpenOplogEntry>>>;
 
+/// A writable cached handle selected while its logical lifecycle is locked.
+pub struct PinnedReusableOplog {
+    oplog: Arc<dyn Oplog>,
+    slot: OplogSlot,
+    lifecycle_slot: OplogSlot,
+    guard_token: Weak<()>,
+    epoch: ShardEpoch,
+}
+
+impl PinnedReusableOplog {
+    pub fn retire(&self) {
+        self.oplog.retire();
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.guard_token.strong_count() != 0
+            && !self.oplog.is_retired()
+            && self.oplog.shard_epoch() == Some(self.epoch)
+            && can_reuse(&*self.oplog, Some(self.epoch), Some(self.epoch))
+    }
+
+    pub async fn validate(&self, lifecycle: &OplogLifecycleGuard) -> bool {
+        let lifecycle_slot = OwnedMutexGuard::mutex(lifecycle.slot.as_ref().unwrap());
+        if !Weak::ptr_eq(&self.guard_token, &Arc::downgrade(&lifecycle.guard_token))
+            || !Arc::ptr_eq(&self.lifecycle_slot, lifecycle_slot)
+            || !self.is_live()
+        {
+            return false;
+        }
+        let matches = |entry: &Option<OpenOplogEntry>| {
+            entry.as_ref().is_some_and(|entry| {
+                entry.requested_epoch == Some(self.epoch)
+                    && entry
+                        .oplog
+                        .upgrade()
+                        .is_some_and(|oplog| Arc::ptr_eq(&oplog, &self.oplog))
+            })
+        };
+        let same_entry = if Arc::ptr_eq(&self.slot, lifecycle_slot) {
+            matches(lifecycle.slot.as_ref().unwrap())
+        } else {
+            matches(&*self.slot.lock().await)
+        };
+        same_entry && self.is_live()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OplogOpenPurpose {
+pub enum OplogOpenPurpose {
     Activation,
     Archive,
     Delete,
@@ -66,18 +113,38 @@ pub(crate) enum OplogOpenPurpose {
 pub struct OplogLifecycleGuard {
     agent_id: AgentId,
     slot: Option<OwnedMutexGuard<Option<OpenOplogEntry>>>,
+    guard_token: Arc<()>,
     owner: OpenOplogs,
     open_purpose: OplogOpenPurpose,
     read_attempt: Option<Arc<super::OplogReadAttempt>>,
+    construction_observation: Option<Arc<crate::storage::indexed::AgentObservationSink>>,
 }
 
 impl OplogLifecycleGuard {
     pub fn set_read_attempt(&mut self, attempt: Option<Arc<super::OplogReadAttempt>>) {
         self.read_attempt = attempt;
+        self.construction_observation = None;
     }
 
     pub fn read_attempt(&self) -> Option<&Arc<super::OplogReadAttempt>> {
         self.read_attempt.as_ref()
+    }
+
+    pub fn set_construction_observation(
+        &mut self,
+        observation: Arc<crate::storage::indexed::AgentObservationSink>,
+    ) {
+        self.construction_observation = Some(observation);
+    }
+
+    pub fn construction_observation(
+        &self,
+    ) -> Option<&Arc<crate::storage::indexed::AgentObservationSink>> {
+        self.construction_observation.as_ref().or_else(|| {
+            self.read_attempt
+                .as_ref()
+                .map(|attempt| &attempt.observation)
+        })
     }
 
     pub fn assert_agent(&self, agent_id: &AgentId) {
@@ -131,9 +198,11 @@ impl OpenOplogs {
         OplogLifecycleGuard {
             agent_id: *agent_id,
             slot: Some(slot),
+            guard_token: Arc::new(()),
             owner: self.clone(),
             open_purpose: OplogOpenPurpose::Activation,
             read_attempt: None,
+            construction_observation: None,
         }
     }
 
@@ -151,6 +220,39 @@ impl OpenOplogs {
         });
     }
 
+    pub async fn pin_reusable(
+        &self,
+        lifecycle: &OplogLifecycleGuard,
+        agent_id: &AgentId,
+        epoch: ShardEpoch,
+    ) -> Option<PinnedReusableOplog> {
+        lifecycle.assert_agent(agent_id);
+        let slot = self.slot(agent_id).await;
+        let lifecycle_slot = OwnedMutexGuard::mutex(lifecycle.slot.as_ref().unwrap()).clone();
+        let select = |entry: &Option<OpenOplogEntry>| {
+            let entry = entry.as_ref()?;
+            let oplog = entry.oplog.upgrade()?;
+            (entry.requested_epoch == Some(epoch)
+                && oplog.shard_epoch() == Some(epoch)
+                && !oplog.is_retired()
+                && can_reuse(&*oplog, entry.requested_epoch, Some(epoch)))
+            .then_some(oplog)
+        };
+        let oplog = if Arc::ptr_eq(&slot, &lifecycle_slot) {
+            select(lifecycle.slot.as_ref().unwrap())
+        } else {
+            select(&*slot.lock().await)
+        }?;
+        let pin = PinnedReusableOplog {
+            oplog,
+            slot,
+            lifecycle_slot,
+            guard_token: Arc::downgrade(&lifecycle.guard_token),
+            epoch,
+        };
+        pin.validate(lifecycle).await.then_some(pin)
+    }
+
     pub async fn get_or_open(
         &self,
         lifecycle: &mut OplogLifecycleGuard,
@@ -160,6 +262,20 @@ impl OpenOplogs {
         lifecycle.assert_agent(agent_id);
         let requested_epoch = constructor.shard_epoch();
         let slot = self.slot(agent_id).await;
+        if let Some(pin) = lifecycle
+            .read_attempt()
+            .and_then(|attempt| attempt.reusable())
+        {
+            return if Arc::ptr_eq(&slot, &pin.slot)
+                && requested_epoch == Some(pin.epoch)
+                && lifecycle.read_attempt().unwrap().reusable_is_live()
+                && pin.validate(lifecycle).await
+            {
+                Ok(pin.oplog.clone())
+            } else {
+                Err(super::OplogReadAttempt::invalidated())
+            };
+        }
         let is_primary = Arc::ptr_eq(
             &slot,
             OwnedMutexGuard::mutex(lifecycle.slot.as_ref().unwrap()),

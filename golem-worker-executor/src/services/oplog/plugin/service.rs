@@ -14,6 +14,7 @@
 
 use super::*;
 use crate::services::oplog::retention::OplogRetention;
+use crate::storage::indexed::AgentObservationSink;
 
 #[derive(Clone)]
 struct CreateOplogConstructor {
@@ -197,6 +198,15 @@ impl Debug for ForwardingOplogService {
 impl OplogService for ForwardingOplogService {
     async fn lock_lifecycle(&self, agent_id: &AgentId) -> OplogLifecycleGuard {
         self.inner.lock_lifecycle(agent_id).await
+    }
+
+    async fn pin_reusable(
+        &self,
+        lifecycle: &OplogLifecycleGuard,
+        agent_id: &AgentId,
+        epoch: ShardEpoch,
+    ) -> Option<super::super::PinnedReusableOplog> {
+        self.oplogs.pin_reusable(lifecycle, agent_id, epoch).await
     }
 
     fn set_seal_service(&self, service: Arc<super::super::SealService>) {
@@ -383,8 +393,31 @@ impl OplogService for ForwardingOplogService {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
+        observation: &AgentObservationSink,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.inner.get_last_index_present(id, mode).await
+        self.inner
+            .get_last_index_present(id, mode, observation)
+            .await
+    }
+
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, String> {
+        self.inner
+            .try_get_last_index_present(id, mode, observation)
+            .await
+    }
+
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, String> {
+        self.inner.try_exists_present(id, mode, observation).await
     }
 
     async fn read_source_present(
@@ -393,8 +426,11 @@ impl OplogService for ForwardingOplogService {
         mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: &AgentObservationSink,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner.read_source_present(id, mode, idx, n).await
+        self.inner
+            .read_source_present(id, mode, idx, n, observation)
+            .await
     }
 
     async fn read_exact_present(
@@ -403,8 +439,11 @@ impl OplogService for ForwardingOplogService {
         mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: &AgentObservationSink,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.inner.read_exact_present(id, mode, idx, n).await
+        self.inner
+            .read_exact_present(id, mode, idx, n, observation)
+            .await
     }
 
     async fn try_get_last_index(

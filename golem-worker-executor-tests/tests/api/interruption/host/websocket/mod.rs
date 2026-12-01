@@ -247,6 +247,7 @@ async fn pending_receive(
             &key,
             "connect_and_receive_first",
         ),
+        Some(mode),
     )
     .await?;
     let stored_key = executor

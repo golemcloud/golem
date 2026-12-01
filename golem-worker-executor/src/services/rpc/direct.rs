@@ -369,6 +369,7 @@ impl<Ctx: WorkerCtx> DirectWorkerInvocationRpc<Ctx> {
                         false,
                     )?),
                 ),
+                target.agent_mode,
             )
             .await?),
         }
@@ -552,6 +553,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                 exclusive,
                 idempotency_key: Some(idempotency_key),
             },
+            target.agent_mode,
         )
         .await?;
         let fingerprint = worker.get_initial_worker_metadata().fingerprint;
@@ -635,6 +637,7 @@ impl<Ctx: WorkerCtx> Rpc for DirectWorkerInvocationRpc<Ctx> {
                     }),
                     invocation,
                 ),
+                target.agent_mode,
             )
             .await?;
 

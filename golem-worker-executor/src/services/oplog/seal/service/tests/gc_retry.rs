@@ -33,10 +33,7 @@ async fn higher_epoch_gc_fences_a_published_delete_without_erasing_present_data(
                         f.service().claim(&f.id(), ShardEpoch(7)).await.unwrap();
                     }
                     AgentMode::Ephemeral => {
-                        f.service()
-                            .claim_ephemeral(&f.id(), ShardEpoch(7))
-                            .await
-                            .unwrap();
+                        f.claim_ephemeral_epoch(ShardEpoch(7)).await;
                     }
                 }
             }
@@ -457,7 +454,7 @@ async fn ordinary_ephemeral_delete_without_a_handle_claims_ownership_even_withou
                             IndexedStorageNamespace::CompressedOpLog {
                                 owned_agent_id: f.id(),
                                 agent_mode: AgentMode::Durable,
-                                level: 73,
+                                level: 1,
                             },
                             &key,
                             ShardEpoch(7),
@@ -714,8 +711,10 @@ async fn gc_trimmed_marker_pin_preserves_moved_data_in_both_modes() {
             seal.remove_moved_copies(&pending).await.unwrap();
             f.register(7, true);
             match mode {
-                AgentMode::Durable => seal.claim(&f.id(), ShardEpoch(7)).await.unwrap().has_data,
-                AgentMode::Ephemeral => seal.claim_ephemeral(&f.id(), ShardEpoch(7)).await.unwrap(),
+                AgentMode::Durable => {
+                    seal.claim(&f.id(), ShardEpoch(7)).await.unwrap();
+                }
+                AgentMode::Ephemeral => f.claim_ephemeral_epoch(ShardEpoch(7)).await,
             };
             assert_eq!(f.service().indexed_identity(&f.id()).await.unwrap(), None);
             let before = f

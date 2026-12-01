@@ -192,6 +192,8 @@ struct DatabaseRoot {
     root_dir: PathBuf,
     max_connections: u32,
     foreign_keys: bool,
+    indexed_storage_layers: usize,
+    blob_storage_layers: usize,
     #[cfg(test)]
     snapshot_failure: AtomicUsize,
 }
@@ -351,12 +353,35 @@ impl Access {
 }
 
 impl MultiSqliteIndexedStorage {
-    pub fn new(root_dir: &Path, max_connections: u32, foreign_keys: bool) -> Self {
-        std::fs::create_dir_all(root_dir)
-            .expect("Failed to create root directory for sqlite storage");
-        let root_dir = std::fs::canonicalize(root_dir)
-            .expect("Failed to resolve root directory for sqlite storage");
+    pub fn new(
+        root_dir: &Path,
+        max_connections: u32,
+        foreign_keys: bool,
+        indexed_storage_layers: usize,
+        blob_storage_layers: usize,
+    ) -> Result<Self, IndexedStorageError> {
+        std::fs::create_dir_all(root_dir).map_err(|error| {
+            IndexedStorageError::initialization_failed(
+                "Failed to create root directory for sqlite storage",
+                error.into(),
+            )
+        })?;
+        let root_dir = std::fs::canonicalize(root_dir).map_err(|error| {
+            IndexedStorageError::initialization_failed(
+                "Failed to resolve root directory for sqlite storage",
+                error.into(),
+            )
+        })?;
         let mut roots = ROOTS.get_or_init(Default::default).lock().unwrap();
+        if let Some(root) = roots.get(&root_dir).and_then(Weak::upgrade)
+            && (root.indexed_storage_layers != indexed_storage_layers
+                || root.blob_storage_layers != blob_storage_layers)
+        {
+            return Err(IndexedStorageError::Other(format!(
+                "MultiSQLite root {} is already open with a different namespace configuration",
+                root_dir.display()
+            )));
+        }
         let root = roots
             .get(&root_dir)
             .and_then(Weak::upgrade)
@@ -376,13 +401,15 @@ impl MultiSqliteIndexedStorage {
                     root_dir: root_dir.clone(),
                     max_connections,
                     foreign_keys,
+                    indexed_storage_layers,
+                    blob_storage_layers,
                     #[cfg(test)]
                     snapshot_failure: AtomicUsize::new(0),
                 });
                 roots.insert(root_dir, Arc::downgrade(&root));
                 root
             });
-        Self { root }
+        Ok(Self { root })
     }
 
     fn namespace_to_db(namespace: &IndexedStorageNamespace) -> String {
@@ -653,7 +680,14 @@ impl MultiSqliteIndexedStorage {
                             foreign_keys: root.foreign_keys,
                         };
                         let storage = Arc::new(ManagedStorage {
-                            storage: Some(SqliteIndexedStorage::configured_managed(&config).await?),
+                            storage: Some(
+                                SqliteIndexedStorage::configured_managed(
+                                    &config,
+                                    root.indexed_storage_layers,
+                                    root.blob_storage_layers,
+                                )
+                                .await?,
+                            ),
                             registration: Some(registration),
                             runtime: tokio::runtime::Handle::current(),
                         });
@@ -745,15 +779,19 @@ impl DatabaseRoot {
     async fn epoch_storage(&self) -> Result<&SqliteIndexedStorage, IndexedStorageError> {
         self.epochs
             .get_or_try_init(|| async {
-                SqliteIndexedStorage::configured(&DbSqliteConfig {
-                    database: self
-                        .root_dir
-                        .join("epochs.db")
-                        .to_string_lossy()
-                        .into_owned(),
-                    max_connections: 1,
-                    foreign_keys: self.foreign_keys,
-                })
+                SqliteIndexedStorage::configured(
+                    &DbSqliteConfig {
+                        database: self
+                            .root_dir
+                            .join("epochs.db")
+                            .to_string_lossy()
+                            .into_owned(),
+                        max_connections: 1,
+                        foreign_keys: self.foreign_keys,
+                    },
+                    self.indexed_storage_layers,
+                    self.blob_storage_layers,
+                )
                 .await
             })
             .await
@@ -808,6 +846,108 @@ impl Debug for MultiSqliteIndexedStorage {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl IndexedStorage for MultiSqliteIndexedStorage {
+    async fn claim_key_epoch(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        epoch: ShardEpoch,
+    ) -> Result<super::EpochClaimToken, IndexedStorageError> {
+        let claim = self
+            .set_key_epoch(
+                svc,
+                api,
+                namespace.clone(),
+                key,
+                epoch,
+                super::KeyEpochScope::Namespaces(&[]),
+                false,
+            )
+            .await?;
+        Ok(super::EpochClaimToken::new(
+            namespace,
+            key,
+            epoch,
+            claim.change == KeyEpochChange::Inserted,
+        ))
+    }
+
+    async fn exists_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        _sink: &super::AgentObservationSink,
+    ) -> Result<bool, IndexedStorageError> {
+        self.exists(svc, api, namespace, key).await
+    }
+
+    async fn read_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start: u64,
+        end: u64,
+        _sink: &super::AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.read(svc, api, entity, namespace, key, start, end)
+            .await
+    }
+
+    async fn first_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        _sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.first(svc, api, entity, namespace, key).await
+    }
+
+    async fn last_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        _sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.last(svc, api, entity, namespace, key).await
+    }
+
+    async fn last_id_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        _sink: &super::AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        self.last_id(svc, api, entity, namespace, key).await
+    }
+
+    async fn closest_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        _sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.closest(svc, api, entity, namespace, key, id).await
+    }
+
     fn supports_release(&self) -> bool {
         // File admission and epoch snapshots coordinate one database, not an atomic
         // whole-agent transition across the primary, compressed, and manifest files.
@@ -1170,6 +1310,17 @@ impl IndexedStorage for MultiSqliteIndexedStorage {
         })
         .await
         .map(Option::unwrap)
+    }
+
+    async fn length_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        _sink: &super::AgentObservationSink,
+    ) -> Result<u64, IndexedStorageError> {
+        self.length(svc, api, namespace, key).await
     }
 
     async fn length(

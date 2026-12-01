@@ -602,48 +602,32 @@ impl SchedulerServiceDefault {
             } => {
                 debug!("Running scheduled archive oplog for {account_id}/{owned_agent_id}");
 
-                let exists = match self
-                    .oplog_service
-                    .try_exists(&owned_agent_id, agent_mode)
-                    .await
-                {
-                    Ok(exists) => exists,
-                    Err(error) => {
-                        crate::metrics::oplog::record_archive_maintenance_failure(
-                            "scheduled_exists",
-                        );
-                        error!(agent_id = %owned_agent_id, error = %error, "Failed to check oplog before archival");
-                        return false;
+                let start = Instant::now();
+                let archive_result = self
+                    .worker_access
+                    .archive_oplog(&owned_agent_id, last_oplog_index, ArchiveWait::Queued)
+                    .await;
+                match archive_result {
+                    Ok(Some(more)) => {
+                        record_scheduled_archive(start.elapsed(), more);
+                        if more {
+                            self.schedule(
+                                now.add(next_after),
+                                ScheduledAction::ArchiveOplog {
+                                    account_id,
+                                    owned_agent_id,
+                                    agent_mode,
+                                    last_oplog_index,
+                                    next_after,
+                                },
+                            )
+                            .await;
+                        }
                     }
-                };
-                if exists {
-                    let start = Instant::now();
-                    let archive_result = self
-                        .worker_access
-                        .archive_oplog(&owned_agent_id, last_oplog_index, ArchiveWait::Queued)
-                        .await;
-                    match archive_result {
-                        Ok(Some(more)) => {
-                            record_scheduled_archive(start.elapsed(), more);
-                            if more {
-                                self.schedule(
-                                    now.add(next_after),
-                                    ScheduledAction::ArchiveOplog {
-                                        account_id,
-                                        owned_agent_id,
-                                        agent_mode,
-                                        last_oplog_index,
-                                        next_after,
-                                    },
-                                )
-                                .await;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            error!(agent_id = %owned_agent_id, error = %error, "Failed to archive worker oplog");
-                            return false;
-                        }
+                    Ok(None) => {}
+                    Err(error) => {
+                        error!(agent_id = %owned_agent_id, error = %error, "Failed to archive worker oplog");
+                        return false;
                     }
                 }
                 true

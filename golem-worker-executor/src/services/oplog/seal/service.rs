@@ -224,12 +224,28 @@ impl SealService {
         self.read_with_authority(
             id,
             mode,
-            || async {
-                let identity = self.indexed_identity(id).await?;
-                let observation = self
-                    .observe(id)
+            |observations| async move {
+                self.indexed
+                    .last_id_observed(
+                        "oplog_seal",
+                        "moved_data",
+                        "marker",
+                        IndexedStorageNamespace::SealedPresent {
+                            owned_agent_id: id.clone(),
+                            agent_mode: mode.unwrap_or(AgentMode::Durable),
+                        },
+                        &id.storage_key(),
+                        &observations,
+                    )
                     .await
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                let observation = observations
+                    .first()
+                    .ok_or_else(OplogReadAttempt::invalidated)?;
+                if observation.durable_marker.is_none() && observation.ephemeral_marker.is_none() {
+                    return Ok(None);
+                }
+                let identity = self.indexed_identity_observed(id, &observations).await?;
                 let Some(fingerprint) =
                     Self::pinned_fingerprint(identity, &observation).map_err(|error| {
                         WorkerExecutorError::oplog_failed(id.agent_id, error.to_string())
@@ -267,43 +283,68 @@ impl SealService {
         id: &OwnedAgentId,
         mode: Option<AgentMode>,
     ) -> Result<OplogReadAttempt, OplogArchiveError> {
-        if !self.enabled() {
-            return Ok(OplogReadAttempt {
-                id: id.clone(),
-                mode,
-                observation: None,
-                source: AgentSealState::Present,
-                moved: None,
-                frozen_read_failed: Default::default(),
-            });
-        }
-        for _ in 0..self.indexed_retry.max_attempts.max(1) {
-            let before = self.observe(id).await?;
-            let record = self.select_attempt_record(id, mode, &before).await;
-            if self.observe(id).await? != before {
-                continue;
+        Ok(self.read_attempt(id, mode, false, ReadOwnership::ReadOnly))
+    }
+
+    pub async fn begin_creation_read_attempt(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        ownership: AcquisitionReadOwnership,
+    ) -> Result<OplogReadAttempt, OplogArchiveError> {
+        let ownership = match ownership {
+            AcquisitionReadOwnership::Claimed(claim) => {
+                ReadOwnership::Claimed(tokio::sync::Mutex::new(Some(claim)))
             }
-            let record = record?;
-            let (source, moved) = if before.has_data {
-                (AgentSealState::Present, record)
+            AcquisitionReadOwnership::Reusable(pin) => ReadOwnership::Reusable(pin),
+        };
+        Ok(self.read_attempt(id, Some(mode), true, ownership))
+    }
+
+    fn read_attempt(
+        &self,
+        id: &OwnedAgentId,
+        mode: Option<AgentMode>,
+        creation: bool,
+        ownership: ReadOwnership,
+    ) -> OplogReadAttempt {
+        OplogReadAttempt {
+            id: id.clone(),
+            mode,
+            observation: Arc::new(AgentObservationSink::new()),
+            source: if self.enabled() {
+                tokio::sync::OnceCell::new()
             } else {
-                (
-                    record.map_or(AgentSealState::Absent, AgentSealState::Sealed),
-                    None,
-                )
-            };
-            return Ok(OplogReadAttempt {
-                id: id.clone(),
-                mode,
-                observation: Some(before),
-                source,
-                moved,
-                frozen_read_failed: Default::default(),
-            });
+                tokio::sync::OnceCell::new_with(Some(AgentSealState::Present))
+            },
+            moved: tokio::sync::OnceCell::new(),
+            identity: Default::default(),
+            frozen_read_failed: Default::default(),
+            creation,
+            ownership,
+            claim: Default::default(),
         }
-        Err(OplogArchiveError::Unavailable(format!(
-            "Oplog authority changed repeatedly while selecting {id}"
-        )))
+    }
+
+    pub async fn claim_for_acquisition(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        epoch: ShardEpoch,
+    ) -> Result<crate::storage::indexed::EpochClaimToken, WorkerExecutorError> {
+        let state = self.indexed_state(id, mode, &SealManifest::new())?;
+        let key = id.storage_key();
+        retry_storage_op_fenceable(&self.indexed_retry, "set_key_epoch", &key, || {
+            self.indexed.claim_key_epoch(
+                "oplog_seal",
+                "set_key_epoch",
+                state.fence_namespace(),
+                &key,
+                epoch,
+            )
+        })
+        .await
+        .map_err(|error| Self::indexed_error(id, error))
     }
 
     pub async fn validate_read_attempt(
@@ -312,43 +353,19 @@ impl SealService {
         attempt: &OplogReadAttempt,
     ) -> Result<bool, OplogArchiveError> {
         assert_eq!(id, &attempt.id);
-        match &attempt.observation {
-            Some(before) => Ok(self.observe(id).await? == *before),
-            None => Ok(true),
+        if !attempt.reusable_is_live() {
+            return Ok(false);
         }
-    }
-
-    async fn select_attempt_record(
-        &self,
-        id: &OwnedAgentId,
-        mode: Option<AgentMode>,
-        observation: &AgentDataObservation,
-    ) -> Result<Option<Box<SealRecord>>, OplogArchiveError> {
-        if !observation.has_data {
-            return match mode {
-                Some(mode) => self.record_in_mode(id, mode).await,
-                None => self.record(id).await,
-            };
+        if !self.enabled() {
+            return Ok(true);
         }
-        let identity = self
-            .indexed_identity(id)
-            .await
-            .map_err(|error| OplogArchiveError::Failed(error.to_string()))?;
-        let fingerprint = Self::pinned_fingerprint(identity, observation)?;
-        for candidate in [AgentMode::Durable, AgentMode::Ephemeral]
-            .into_iter()
-            .filter(|candidate| mode.is_none_or(|mode| mode == *candidate))
-        {
-            let records = list_records(self.blobs.as_ref(), id, candidate, "read_attempt").await?;
-            if let Some(fingerprint) = fingerprint
-                && let Some(record) = self
-                    .record_for_fingerprint(id, candidate, fingerprint, &records)
-                    .await?
-            {
-                return Ok(Some(record));
-            }
+        if !attempt.observation.is_stable() || attempt.source.get().is_none() {
+            return Ok(false);
         }
-        Ok(None)
+        if attempt.frozen_read_failed() {
+            return Ok(attempt.observation.first().as_ref() == Some(&self.observe(id).await?));
+        }
+        Ok(attempt.observation.first().is_some())
     }
 
     pub async fn moved_rejections_for_attempt(
@@ -358,9 +375,52 @@ impl SealService {
         attempt: &OplogReadAttempt,
     ) -> Result<BTreeSet<OplogIndex>, WorkerExecutorError> {
         assert_eq!(id, &attempt.id);
+        let moved = attempt
+            .moved
+            .get_or_try_init(|| async {
+                if !attempt.is_present() {
+                    return Ok(None);
+                }
+                let observation = attempt
+                    .observation
+                    .first()
+                    .ok_or_else(OplogReadAttempt::invalidated)?;
+                if observation.durable_marker.is_none() && observation.ephemeral_marker.is_none() {
+                    return Ok(None);
+                }
+                let identity = match attempt.identity.get() {
+                    Some(identity) => *identity,
+                    None => {
+                        self.indexed_identity_observed(id, &attempt.observation)
+                            .await?
+                    }
+                };
+                let pinned = Self::pinned_fingerprint(identity, &observation)
+                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                let Some(pinned) = pinned else {
+                    return Ok(None);
+                };
+                for mode in [AgentMode::Durable, AgentMode::Ephemeral]
+                    .into_iter()
+                    .filter(|mode| attempt.mode.is_none_or(|known| known == *mode))
+                {
+                    let records = list_records(self.blobs.as_ref(), id, mode, "read_attempt")
+                        .await
+                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                    if let Some(record) = self
+                        .record_for_fingerprint(id, mode, pinned, &records)
+                        .await
+                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                    {
+                        return Ok(Some(record));
+                    }
+                }
+                Ok::<_, WorkerExecutorError>(None)
+            })
+            .await?;
         Ok(attempt
             .record()
-            .or(attempt.moved.as_deref())
+            .or(moved.as_deref())
             .filter(|record| record.fingerprint == fingerprint)
             .map_or_else(BTreeSet::new, |record| {
                 record.rejected_periodic_snapshots.clone()
@@ -374,7 +434,10 @@ impl SealService {
         self.read_with_authority(
             id,
             None,
-            || async { Ok(AgentSealState::Present) },
+            |observation| async move {
+                observation.observe(self.observe(id).await?);
+                Ok(AgentSealState::Present)
+            },
             |record| async move { Ok(AgentSealState::Sealed(record)) },
             || Ok(AgentSealState::Absent),
             std::convert::identity,
@@ -382,7 +445,10 @@ impl SealService {
         .await
     }
 
-    async fn observe(&self, id: &OwnedAgentId) -> Result<AgentDataObservation, OplogArchiveError> {
+    pub async fn observe(
+        &self,
+        id: &OwnedAgentId,
+    ) -> Result<AgentDataObservation, OplogArchiveError> {
         self.indexed
             .observe_agent("oplog_seal", "observe", id)
             .await
@@ -403,23 +469,26 @@ impl SealService {
     where
         T: Send,
         E: Send,
-        R: FnMut() -> RF + Send,
+        R: FnMut(Arc<AgentObservationSink>) -> RF + Send,
         RF: std::future::Future<Output = Result<T, E>> + Send,
         S: FnMut(Box<SealRecord>) -> SF + Send,
         SF: std::future::Future<Output = Result<T, E>> + Send,
         A: FnMut() -> Result<T, E> + Send,
     {
         if !self.enabled() {
-            return present().await;
+            return present(Arc::new(AgentObservationSink::new())).await;
         }
         for _ in 0..self.indexed_retry.max_attempts.max(1) {
-            let before = self.observe(id).await.map_err(&map_error)?;
-            if before.has_data {
-                let result = present().await;
-                if self.observe(id).await.map_err(&map_error)? == before {
-                    return result;
-                }
+            let observation = Arc::new(AgentObservationSink::new());
+            let result = present(observation.clone()).await;
+            let Some(before) = observation.first() else {
+                return result;
+            };
+            if !observation.is_stable() {
                 continue;
+            }
+            if before.has_data {
+                return result;
             }
             let record = match mode {
                 Some(mode) => self.record_in_mode(id, mode).await,
@@ -595,32 +664,6 @@ impl SealService {
         }
     }
 
-    /// Claims the first archive layer and removes an absent agent's claim in the same transaction.
-    /// The caller holds the agent's lifecycle guard across the operation and its record lookup.
-    pub(crate) async fn claim_ephemeral(
-        &self,
-        id: &OwnedAgentId,
-        epoch: ShardEpoch,
-    ) -> Result<bool, WorkerExecutorError> {
-        let namespaces = self.presence_namespaces(id);
-        let state = self.indexed_state(id, AgentMode::Ephemeral, &SealManifest::new())?;
-        let key = id.storage_key();
-        retry_storage_op_fenceable(&self.indexed_retry, "ephemeral_claim", &key, || {
-            self.indexed.set_key_epoch(
-                "oplog_seal",
-                "claim_ephemeral",
-                state.fence_namespace(),
-                &key,
-                epoch,
-                crate::storage::indexed::KeyEpochScope::Namespaces(&namespaces),
-                true,
-            )
-        })
-        .await
-        .map(|claim| claim.has_data)
-        .map_err(|error| Self::indexed_error(id, error))
-    }
-
     /// The claim and presence answer share the backend transaction. A release that wins first
     /// therefore sends this open to unseal instead of letting it recreate an empty primary.
     pub(crate) async fn claim(
@@ -646,6 +689,33 @@ impl SealService {
         })
         .await
         .map_err(|error| Self::indexed_error(id, error))
+    }
+
+    pub async fn remove_inserted_claim(
+        &self,
+        id: &OwnedAgentId,
+        claim: crate::storage::indexed::ReconciledEpochClaim,
+    ) -> Result<(), WorkerExecutorError> {
+        if !claim.inserted() {
+            return Ok(());
+        }
+        retry_storage_op_fenceable(
+            &self.indexed_retry,
+            "seal_remove_claim",
+            claim.key(),
+            || {
+                self.indexed.remove_key_epoch_if_empty(
+                    "oplog_seal",
+                    "remove_claim",
+                    claim.namespace().clone(),
+                    claim.key(),
+                    claim.epoch(),
+                )
+            },
+        )
+        .await
+        .map_err(|error| Self::indexed_error(id, error))?;
+        Ok(())
     }
 
     pub(crate) async fn remove_claim(
@@ -688,7 +758,44 @@ impl SealService {
             .await
     }
 
-    pub(crate) async fn unseal_record(
+    pub async fn unseal_record(
+        &self,
+        id: &OwnedAgentId,
+        epoch: ShardEpoch,
+        record: &SealRecord,
+        purpose: OplogOpenPurpose,
+    ) -> Result<(), WorkerExecutorError> {
+        if record.agent_mode != AgentMode::Durable && purpose != OplogOpenPurpose::Delete {
+            return Err(WorkerExecutorError::invalid_request(
+                "An ephemeral agent cannot unseal",
+            ));
+        }
+        let claim = self
+            .claim_for_acquisition(id, record.agent_mode, epoch)
+            .await?;
+        let observation = AgentObservationSink::new();
+        let (_, claim) = claim
+            .exists_observed(&self.indexed.with("oplog_seal", "unseal"), &observation)
+            .await
+            .map_err(|error| Self::indexed_error(id, error))?;
+        let result = async {
+            let current = self
+                .record_in_mode(id, record.agent_mode)
+                .await
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+            if current.as_deref() != Some(record) {
+                return Err(OplogReadAttempt::invalidated());
+            }
+            self.restore_record(id, epoch, record, purpose).await
+        }
+        .await;
+        if result.is_err() {
+            self.remove_inserted_claim(id, claim).await?;
+        }
+        result
+    }
+
+    pub async fn restore_record(
         &self,
         id: &OwnedAgentId,
         epoch: ShardEpoch,

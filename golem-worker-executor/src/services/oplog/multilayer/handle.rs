@@ -24,7 +24,8 @@ impl MultiLayerOplog {
         close: Box<dyn FnOnce() + Send + Sync>,
         shard_epoch: Option<ShardEpoch>,
         fingerprint: AgentFingerprint,
-    ) -> Result<Arc<dyn Oplog>, UnreadableOplog> {
+        observation: Option<&AgentObservationSink>,
+    ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
         // Every layer is opened, recording `shard_epoch` on it, before the archive watermark is
@@ -45,22 +46,28 @@ impl MultiLayerOplog {
                 Ok(raw) => raw,
                 Err(error) => {
                     close();
-                    return Err(unreadable_archive(&owned_agent_id, i, error));
+                    return Err(unreadable_archive(&owned_agent_id, i, error).into());
                 }
             };
             if i != (multi_layer_oplog_service.lower.len().get() - 1) {
                 let instrumented = Arc::new(InstrumentedOplogArchive::new(raw));
-                lower.push(Arc::new(
-                    WrappedOplogArchive::new(
-                        i,
-                        instrumented,
-                        tx.clone(),
-                        owned_agent_id.clone(),
-                        multi_layer_oplog_service.clone(),
-                        multi_layer_oplog_service.entry_count_limit,
-                    )
-                    .await,
-                ));
+                let wrapped = WrappedOplogArchive::new(
+                    i,
+                    instrumented,
+                    tx.clone(),
+                    owned_agent_id.clone(),
+                    multi_layer_oplog_service.clone(),
+                    multi_layer_oplog_service.entry_count_limit,
+                    observation,
+                )
+                .await;
+                match wrapped {
+                    Ok(wrapped) => lower.push(Arc::new(wrapped)),
+                    Err(error) => {
+                        close();
+                        return Err(unreadable_archive(&owned_agent_id, i, error).into());
+                    }
+                }
             } else {
                 lower.push(Arc::new(InstrumentedOplogArchive::new(raw)));
             }
@@ -70,9 +77,21 @@ impl MultiLayerOplog {
         let last_reported_commit_index =
             AtomicOplogIndex::from_oplog_index(primary.current_oplog_index().await);
         let mut archived_through = OplogIndex::NONE;
-        for layer in &lower {
-            match layer.get_last_index().await {
+        for (level, layer) in lower.iter().enumerate() {
+            let index = match observation {
+                Some(observation) => {
+                    multi_layer_oplog_service.lower[level]
+                        .get_last_index_observed(&owned_agent_id, agent_mode, observation)
+                        .await
+                }
+                None => layer.get_last_index().await,
+            };
+            match index {
                 Ok(index) => archived_through = archived_through.max(index),
+                Err(error) if observation.is_some() => {
+                    close();
+                    return Err(unreadable_archive(&owned_agent_id, level, error).into());
+                }
                 Err(error) => {
                     warn!(
                         agent_id = %owned_agent_id.agent_id,
@@ -83,6 +102,10 @@ impl MultiLayerOplog {
                     break;
                 }
             }
+        }
+        if observation.is_some_and(|observation| !observation.is_stable()) {
+            close();
+            return Err(super::super::OplogReadAttempt::invalidated());
         }
         let last_transfer_point = AtomicOplogIndex::from_oplog_index(archived_through);
         let result = Arc::new(Self {

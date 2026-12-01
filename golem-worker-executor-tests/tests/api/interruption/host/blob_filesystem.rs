@@ -121,6 +121,7 @@ async fn pending_stop(
             &key,
             "container_exists",
         ),
+        Some(mode),
     )
     .await?;
     let method = "container_exists";

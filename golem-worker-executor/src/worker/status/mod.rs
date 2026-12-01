@@ -124,11 +124,10 @@ impl From<StatusError> for WorkerExecutorError {
 /// One immutable projection boundary, shared by region discovery and every baseline attempt.
 pub(super) struct StatusOplogReader<'a> {
     service: Arc<dyn OplogService>,
-    opened: Option<&'a dyn Oplog>,
+    read_context: Option<crate::services::oplog::OplogReadContext<'a>>,
     owned_agent_id: &'a OwnedAgentId,
     agent_mode: AgentMode,
     horizon: OplogIndex,
-    attempt: Option<&'a crate::services::oplog::OplogReadAttempt>,
 }
 
 // update a worker status with new entries. Returns None if the status cannot be calculated from the new entries alone and needs to be recalculated from the beginning.

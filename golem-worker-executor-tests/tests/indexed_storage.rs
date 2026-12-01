@@ -18,6 +18,7 @@ use futures::future::BoxFuture;
 use golem_common::config::DbPostgresConfig;
 use golem_common::model::agent::AgentMode;
 use golem_common::model::{OwnedAgentId, ShardEpoch};
+use golem_service_base::db::postgres::PostgresPool;
 use golem_test_framework::components::rdb::docker_postgres::DockerPostgresRdb;
 use golem_worker_executor::services::golem_config::IndexedStoragePostgresConfig;
 use golem_worker_executor::storage::indexed::memory::InMemoryIndexedStorage;
@@ -25,14 +26,17 @@ use golem_worker_executor::storage::indexed::multi_sqlite::MultiSqliteIndexedSto
 use golem_worker_executor::storage::indexed::postgres::PostgresIndexedStorage;
 use golem_worker_executor::storage::indexed::sqlite::SqliteIndexedStorage;
 use golem_worker_executor::storage::indexed::{
-    AgentIndexedState, IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi,
-    IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochChange, KeyEpochClaim,
-    KeyEpochScope, MAX_INDEXED_ID, ScanResume,
+    AgentDataObservation, AgentIndexedState, AgentObservationSink, IndexedStorage,
+    IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageMetaNamespace,
+    IndexedStorageNamespace, KeyEpochChange, KeyEpochClaim, KeyEpochScope, MAX_INDEXED_ID,
+    ScanResume,
 };
 use golem_worker_executor_test_utils::WorkerExecutorTestDependencies;
 use pretty_assertions::assert_eq;
+use std::collections::BTreeSet;
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tempfile::TempDir;
 use test_r::{define_matrix_dimension, inherit_test_dep, test, test_dep};
 use url::Url;
@@ -40,6 +44,1000 @@ use uuid::Uuid;
 
 type OpenIndexedStorage =
     Box<dyn Fn() -> BoxFuture<'static, Arc<dyn IndexedStorage + Send + Sync>> + Send + Sync>;
+
+#[test]
+#[test_r::timeout("120s")]
+async fn namespace_epoch_claim_preserves_insertion_provenance(
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    let state = sealed_index_state(AgentMode::Durable);
+    let key = state.owned_agent_id.storage_key();
+    let namespace = state.primary_namespace();
+    for (epoch, inserted) in [(4, true), (4, false), (5, false), (5, false)] {
+        let token = storage
+            .with("test", "claim")
+            .claim_key_epoch(namespace.clone(), &key, ShardEpoch(epoch))
+            .await
+            .unwrap();
+        assert_eq!(token.namespace(), &namespace);
+        assert_eq!(token.key(), key);
+        assert_eq!(token.epoch(), ShardEpoch(epoch));
+        assert_eq!(token.inserted(), inserted);
+        let sink = AgentObservationSink::new();
+        let (last_id, reconciled) = token
+            .last_id_observed(&storage.with_entity("test", "reconcile", "entry"), &sink)
+            .await
+            .unwrap();
+        assert_eq!(last_id, None);
+        assert_eq!(reconciled.namespace(), &namespace);
+        assert_eq!(reconciled.key(), key);
+        assert_eq!(reconciled.epoch(), ShardEpoch(epoch));
+        assert_eq!(reconciled.inserted(), inserted);
+        if storage.supports_release() {
+            assert!(!sink.first().unwrap().has_data);
+            assert!(sink.is_stable());
+        } else {
+            assert_eq!(sink.first(), None);
+        }
+        assert!(
+            !storage
+                .exists("test", "no_fabricated_presence", namespace.clone(), &key)
+                .await
+                .unwrap()
+        );
+    }
+    assert_fenced(
+        storage
+            .claim_key_epoch("test", "lower", namespace.clone(), &key, ShardEpoch(4))
+            .await
+            .map(|_| ()),
+        4,
+        Some(5),
+    );
+    // Another namespace's higher epoch does not turn a local claim into an agent-wide claim.
+    let other = state.manifest_namespace(9);
+    assert!(
+        storage
+            .claim_key_epoch("test", "other", other, &key, ShardEpoch(100))
+            .await
+            .unwrap()
+            .inserted()
+    );
+    assert!(
+        !storage
+            .claim_key_epoch("test", "local", namespace.clone(), &key, ShardEpoch(6))
+            .await
+            .unwrap()
+            .inserted()
+    );
+    storage
+        .append(
+            "test",
+            "claim_committed",
+            "entry",
+            namespace.clone(),
+            &key,
+            1,
+            vec![7],
+            Some(ShardEpoch(6)),
+        )
+        .await
+        .unwrap();
+    assert_fenced(
+        storage
+            .append(
+                "test",
+                "old_writer",
+                "entry",
+                namespace,
+                &key,
+                2,
+                vec![8],
+                Some(ShardEpoch(5)),
+            )
+            .await,
+        5,
+        Some(6),
+    );
+    if storage.supports_release() {
+        let state = sealed_index_state(AgentMode::Durable);
+        seed_sealed_index(&storage, &state, 7).await;
+        let before = storage
+            .observe_agent("test", "before_claim", &state.owned_agent_id)
+            .await
+            .unwrap();
+        let token = storage
+            .claim_key_epoch(
+                "test",
+                "raise",
+                state.primary_namespace(),
+                &state.owned_agent_id.storage_key(),
+                ShardEpoch(8),
+            )
+            .await
+            .unwrap();
+        assert!(!token.inserted());
+        assert_fenced(
+            storage
+                .release_agent("test", "lower_release", &state, ShardEpoch(7))
+                .await
+                .map(|_| ()),
+            7,
+            Some(8),
+        );
+        assert_eq!(
+            storage
+                .observe_agent("test", "after_refusal", &state.owned_agent_id)
+                .await
+                .unwrap(),
+            before
+        );
+    }
+}
+
+async fn postgres_target_statement_calls(observer: &sqlx::PgPool, database: &str) -> i64 {
+    let (calls,): (i64,) = sqlx::query_as(
+        "SELECT COALESCE(sum(calls), 0)::bigint FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = $1)",
+    ).bind(database).fetch_one(observer).await.unwrap();
+    calls
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct PostgresStatementTotals {
+    calls: i64,
+    rows: i64,
+    execution_ms: f64,
+}
+
+async fn postgres_target_statement_totals(
+    observer: &sqlx::PgPool,
+    database: &str,
+) -> PostgresStatementTotals {
+    sqlx::query_as(
+        "SELECT COALESCE(sum(calls), 0)::bigint AS calls, COALESCE(sum(rows), 0)::bigint AS rows, COALESCE(sum(total_exec_time), 0)::double precision AS execution_ms FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = $1)",
+    ).bind(database).fetch_one(observer).await.unwrap()
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn postgres_observed_query_plans_and_append_agent_index_cost() {
+    let wrapper = PostgresIndexedStorageWrapper {
+        postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), true).await,
+    };
+    let config = wrapper.fresh_database().await;
+    let observer = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&wrapper.postgres.public_connection_string())
+        .await
+        .unwrap();
+    let (track_utility,): (String,) = sqlx::query_as("SHOW pg_stat_statements.track_utility")
+        .fetch_one(&observer)
+        .await
+        .unwrap();
+    assert_eq!(track_utility, "on");
+    // One physical connection retains the exact SQL prepared by the production storage API.
+    let target = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(config.postgres.connect_options())
+        .await
+        .unwrap();
+    let mut calibration = target.acquire().await.unwrap();
+    let before = postgres_target_statement_calls(&observer, &config.postgres.database).await;
+    for query in ["BEGIN", "SELECT 1", "COMMIT"] {
+        sqlx::query(query).execute(&mut *calibration).await.unwrap();
+    }
+    let calibration_calls =
+        postgres_target_statement_calls(&observer, &config.postgres.database).await - before;
+    assert_eq!(calibration_calls, 3);
+    println!(
+        "append_index_cost calibration_all_statement_calls={calibration_calls} track_utility={track_utility}"
+    );
+    drop(calibration);
+
+    let schemas = ["append_without_agent_index", "append_with_agent_index"];
+    for schema in schemas {
+        sqlx::raw_sql(&format!(
+            "CREATE SCHEMA {schema}; CREATE TABLE {schema}.index_storage (namespace TEXT NOT NULL, env UUID NOT NULL, agent UUID NOT NULL, id BIGINT NOT NULL, value BYTEA NOT NULL, PRIMARY KEY (namespace, env, agent, id)) WITH (autovacuum_enabled = false);"
+        )).execute(&target).await.unwrap();
+    }
+    sqlx::query("CREATE INDEX idx_index_storage_agent ON append_with_agent_index.index_storage (env, agent)")
+        .execute(&target).await.unwrap();
+    let state = sealed_index_state(AgentMode::Durable);
+    let env = state.owned_agent_id.environment_id.0;
+    let agent = state.owned_agent_id.agent_id.as_uuid();
+    sqlx::query(
+        "INSERT INTO append_without_agent_index.index_storage (namespace, env, agent, id, value) SELECT 'durable-worker-oplog', $1, md5('agent-' || ((n - 1) / 4))::uuid, ((n - 1) % 4) + 1, decode(repeat('01', 256), 'hex') FROM generate_series(1, 2048) n",
+    ).bind(env).execute(&target).await.unwrap();
+    sqlx::query(
+        "INSERT INTO append_without_agent_index.index_storage (namespace, env, agent, id, value) VALUES ('durable-worker-oplog', $1, $2, 1, decode('01', 'hex')), ('durable-worker-oplog', $1, $2, 4, decode('04', 'hex'))",
+    ).bind(env).bind(agent).execute(&target).await.unwrap();
+    sqlx::query("INSERT INTO append_with_agent_index.index_storage SELECT * FROM append_without_agent_index.index_storage")
+        .execute(&target).await.unwrap();
+    for schema in schemas {
+        sqlx::query(&format!("VACUUM (ANALYZE) {schema}.index_storage"))
+            .execute(&target)
+            .await
+            .unwrap();
+    }
+    sqlx::query("SET search_path TO append_without_agent_index")
+        .execute(&target)
+        .await
+        .unwrap();
+    let storage =
+        PostgresIndexedStorage::new(PostgresPool::new(target.clone()).await.unwrap(), 2, 1)
+            .await
+            .unwrap();
+    let absent = sealed_index_state(AgentMode::Durable);
+    for (observed, present) in [(&state, true), (&absent, false)] {
+        let key = observed.owned_agent_id.storage_key();
+        let namespace = observed.primary_namespace();
+        for operation in 0..7 {
+            let sink = AgentObservationSink::new();
+            let before =
+                postgres_target_statement_calls(&observer, &config.postgres.database).await;
+            match operation {
+                0 => storage
+                    .exists_observed("test", "plan", namespace.clone(), &key, &sink)
+                    .await
+                    .map(|_| ()),
+                1 => storage
+                    .read_observed(
+                        "test",
+                        "plan",
+                        "entry",
+                        namespace.clone(),
+                        &key,
+                        0,
+                        MAX_INDEXED_ID,
+                        &sink,
+                    )
+                    .await
+                    .map(|_| ()),
+                2 => storage
+                    .first_observed("test", "plan", "entry", namespace.clone(), &key, &sink)
+                    .await
+                    .map(|_| ()),
+                3 => storage
+                    .last_observed("test", "plan", "entry", namespace.clone(), &key, &sink)
+                    .await
+                    .map(|_| ()),
+                4 => storage
+                    .last_id_observed("test", "plan", "entry", namespace.clone(), &key, &sink)
+                    .await
+                    .map(|_| ()),
+                5 => storage
+                    .closest_observed("test", "plan", "entry", namespace.clone(), &key, 0, &sink)
+                    .await
+                    .map(|_| ()),
+                6 => storage
+                    .length_observed("test", "plan", namespace.clone(), &key, &sink)
+                    .await
+                    .map(|_| ()),
+                _ => unreachable!(),
+            }
+            .unwrap();
+            let calls = postgres_target_statement_calls(&observer, &config.postgres.database).await
+                - before;
+            assert_eq!(
+                calls, 1,
+                "observed operation {operation}, present={present}"
+            );
+            assert_eq!(sink.first().unwrap().has_data, present);
+            println!(
+                "observed operation={operation} present={present} all_statement_calls={calls}"
+            );
+        }
+    }
+    let prepared: Vec<(String,)> = sqlx::query_as("SELECT statement FROM pg_prepared_statements")
+        .fetch_all(&target)
+        .await
+        .unwrap();
+    // This identifies the statements to EXPLAIN; the counters above and below never filter SQL.
+    let observed_queries: BTreeSet<_> = prepared
+        .into_iter()
+        .map(|(query,)| query)
+        .filter(|query| query.starts_with("WITH observation AS ("))
+        .collect();
+    // First and closest share one prepared SQL shape, with different range arguments.
+    assert_eq!(
+        observed_queries.len(),
+        6,
+        "not all production observed statements were captured"
+    );
+    for query in observed_queries {
+        for (observed, present) in [(&state, true), (&absent, false)] {
+            let explain = format!("EXPLAIN (ANALYZE, BUFFERS) {query}");
+            let query_as = sqlx::query_as::<_, (String,)>(&explain)
+                .bind(observed.owned_agent_id.environment_id.0)
+                .bind(observed.owned_agent_id.agent_id.as_uuid())
+                .bind("durable-worker-oplog")
+                .bind(0i64)
+                .bind(MAX_INDEXED_ID as i64)
+                .bind(golem_worker_executor::storage::indexed::agent_namespace_names(2, 1));
+            let query_as = if query.contains("$7") {
+                query_as.bind("durable-worker-oplog-present")
+            } else {
+                query_as
+            };
+            let before =
+                postgres_target_statement_calls(&observer, &config.postgres.database).await;
+            let plan = query_as.fetch_all(&target).await.unwrap();
+            let calls = postgres_target_statement_calls(&observer, &config.postgres.database).await
+                - before;
+            let details = plan
+                .into_iter()
+                .map(|(line,)| line)
+                .collect::<Vec<_>>()
+                .join("\n");
+            println!(
+                "observed EXPLAIN present={present} all_statement_calls={calls}\n{query}\n{details}"
+            );
+            assert!(
+                details.contains("Index Only Scan using index_storage_pkey"),
+                "{details}"
+            );
+            assert!(!details.contains("Seq Scan on index_storage"), "{details}");
+        }
+    }
+
+    // Both raw tables have identical rows and primary keys. Only the agent index differs.
+    // Alternate execution order to avoid assigning every first-run effect to the same table.
+    let mut next_id = 10i64;
+    for batch_size in [1i64, 256] {
+        let mut server_ms = [0.0f64; 2];
+        let mut wall_ms = [0.0f64; 2];
+        for round in 0..9 {
+            let order = if round % 2 == 0 { [0, 1] } else { [1, 0] };
+            for index in order {
+                let schema = schemas[index];
+                let sql = format!(
+                    "INSERT INTO {schema}.index_storage (namespace, env, agent, id, value) SELECT 'durable-worker-c1-oplog', $1, $2, $3::bigint + n, $4 FROM generate_series(0::bigint, $5::bigint - 1) n"
+                );
+                let payload = vec![1u8; 256];
+                let before =
+                    postgres_target_statement_totals(&observer, &config.postgres.database).await;
+                let started = Instant::now();
+                let result = sqlx::query(&sql)
+                    .bind(env)
+                    .bind(agent)
+                    .bind(next_id)
+                    .bind(&payload)
+                    .bind(batch_size)
+                    .execute(&target)
+                    .await
+                    .unwrap();
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let after =
+                    postgres_target_statement_totals(&observer, &config.postgres.database).await;
+                let calls = after.calls - before.calls;
+                let rows = after.rows - before.rows;
+                let execution_ms = after.execution_ms - before.execution_ms;
+                assert_eq!(result.rows_affected(), batch_size as u64);
+                assert_eq!(calls, 1);
+                assert_eq!(rows, batch_size);
+                println!(
+                    "append_index_cost schema={schema} round={round} warmup={} batch_entries={batch_size} payload_bytes=256 all_statement_calls={calls} rows={rows} server_ms={execution_ms:.6} wall_ms={elapsed_ms:.6}",
+                    round == 0
+                );
+                if round > 0 {
+                    server_ms[index] += execution_ms;
+                    wall_ms[index] += elapsed_ms;
+                }
+            }
+            next_id += batch_size;
+        }
+        println!(
+            "append_index_cost_summary batch_entries={batch_size} measured_rounds=8 without_index_server_ms={:.6} with_index_server_ms={:.6} server_ratio={:.6} without_index_wall_ms={:.6} with_index_wall_ms={:.6} wall_ratio={:.6}",
+            server_ms[0] / 8.0,
+            server_ms[1] / 8.0,
+            server_ms[1] / server_ms[0],
+            wall_ms[0] / 8.0,
+            wall_ms[1] / 8.0,
+            wall_ms[1] / wall_ms[0]
+        );
+    }
+    for schema in schemas {
+        let sql = format!(
+            "EXPLAIN (ANALYZE, BUFFERS, WAL) INSERT INTO {schema}.index_storage (namespace, env, agent, id, value) SELECT 'durable-worker-c1-oplog', $1, $2, $3::bigint + n, $4 FROM generate_series(0, 255) n"
+        );
+        let before = postgres_target_statement_calls(&observer, &config.postgres.database).await;
+        let plan: Vec<(String,)> = sqlx::query_as(&sql)
+            .bind(env)
+            .bind(agent)
+            .bind(next_id)
+            .bind(vec![1u8; 256])
+            .fetch_all(&target)
+            .await
+            .unwrap();
+        let calls =
+            postgres_target_statement_calls(&observer, &config.postgres.database).await - before;
+        let details = plan
+            .into_iter()
+            .map(|(line,)| line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        println!(
+            "append_index_cost EXPLAIN schema={schema} batch_entries=256 all_statement_calls={calls}\n{details}"
+        );
+    }
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn postgres_claim_diagnoses_rows_committed_after_its_snapshot() {
+    let wrapper = PostgresIndexedStorageWrapper {
+        postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await,
+    };
+    let config = wrapper.fresh_database().await;
+    let storage = Arc::new(
+        PostgresIndexedStorage::configured(&config, 100, 100)
+            .await
+            .unwrap(),
+    );
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(config.postgres.connect_options())
+        .await
+        .unwrap();
+    for stored_epoch in [6i64, 7, 8] {
+        let state = sealed_index_state(AgentMode::Durable);
+        let key = state.owned_agent_id.storage_key();
+        let namespace = state.primary_namespace();
+        let mut insert = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO indexed_key_epoch (namespace, env, agent, epoch) VALUES ('durable-worker-oplog', $1, $2, $3)")
+            .bind(state.owned_agent_id.environment_id.0).bind(state.owned_agent_id.agent_id.as_uuid()).bind(stored_epoch).execute(&mut *insert).await.unwrap();
+        let claimant = storage.clone();
+        let claim_ns = namespace.clone();
+        let claim_key = key.clone();
+        let claim = tokio::spawn(async move {
+            claimant
+                .claim_key_epoch("test", "snapshot_race", claim_ns, &claim_key, ShardEpoch(7))
+                .await
+        });
+        wait_for_indexed_sql_wait(&pool, "WITH agent_lock AS MATERIALIZED").await;
+        insert.commit().await.unwrap();
+        let result = claim.await.unwrap();
+        if stored_epoch > 7 {
+            assert_fenced(result.map(|_| ()), 7, Some(8));
+        } else {
+            assert!(
+                matches!(result, Err(IndexedStorageError::Transient(_))),
+                "a claim must not infer success from a fresh diagnosis: {result:?}"
+            );
+            let token = storage
+                .claim_key_epoch("test", "retry", namespace.clone(), &key, ShardEpoch(7))
+                .await
+                .unwrap();
+            assert!(
+                !token.inserted(),
+                "retrying an unresolved claim must lose insertion provenance"
+            );
+            storage
+                .append(
+                    "test",
+                    "committed_claim",
+                    "entry",
+                    namespace,
+                    &key,
+                    1,
+                    vec![1],
+                    Some(ShardEpoch(7)),
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn postgres_local_claim_and_observed_reads_use_one_statement() {
+    let wrapper = PostgresIndexedStorageWrapper {
+        postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), true).await,
+    };
+    let mut config = wrapper.fresh_database().await;
+    config.postgres.max_connections = 1;
+    let observer = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&wrapper.postgres.public_connection_string())
+        .await
+        .unwrap();
+    let (track_utility,): (String,) = sqlx::query_as("SHOW pg_stat_statements.track_utility")
+        .fetch_one(&observer)
+        .await
+        .unwrap();
+    assert_eq!(track_utility, "on");
+    let target = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(config.postgres.connect_options())
+        .await
+        .unwrap();
+    let mut calibration = target.acquire().await.unwrap();
+    let before = postgres_target_statement_calls(&observer, &config.postgres.database).await;
+    for query in ["BEGIN", "SELECT 1", "COMMIT"] {
+        sqlx::query(query).execute(&mut *calibration).await.unwrap();
+    }
+    assert_eq!(
+        postgres_target_statement_calls(&observer, &config.postgres.database).await - before,
+        3,
+        "the counter must include transaction utilities"
+    );
+    drop(calibration);
+    let storage = PostgresIndexedStorage::configured(&config, 100, 100)
+        .await
+        .unwrap();
+    let state = sealed_index_state(AgentMode::Durable);
+    let key = state.owned_agent_id.storage_key();
+    let namespace = state.primary_namespace();
+    for (epoch, inserted) in [(4, true), (4, false), (5, false)] {
+        let before = postgres_target_statement_calls(&observer, &config.postgres.database).await;
+        let token = storage
+            .claim_key_epoch(
+                "test",
+                "measured_claim",
+                namespace.clone(),
+                &key,
+                ShardEpoch(epoch),
+            )
+            .await
+            .unwrap();
+        assert_eq!(token.inserted(), inserted);
+        assert_eq!(
+            postgres_target_statement_calls(&observer, &config.postgres.database).await - before,
+            1
+        );
+        let sink = AgentObservationSink::new();
+        let (last_id, reconciled) = token
+            .last_id_observed(&storage.with_entity("test", "reconcile", "entry"), &sink)
+            .await
+            .unwrap();
+        assert_eq!(last_id, None);
+        assert_eq!(reconciled.inserted(), inserted);
+        assert!(!sink.first().unwrap().has_data);
+        assert_eq!(
+            postgres_target_statement_calls(&observer, &config.postgres.database).await - before,
+            2,
+            "claim plus its consuming reconcile read"
+        );
+    }
+    for present in [false, true] {
+        if present {
+            storage
+                .append(
+                    "test",
+                    "seed",
+                    "entry",
+                    namespace.clone(),
+                    &key,
+                    1,
+                    vec![1],
+                    Some(ShardEpoch(5)),
+                )
+                .await
+                .unwrap();
+        }
+        for operation in 0..6 {
+            let sink = AgentObservationSink::new();
+            let before =
+                postgres_target_statement_calls(&observer, &config.postgres.database).await;
+            match operation {
+                0 => {
+                    assert_eq!(
+                        storage
+                            .exists_observed("test", "measured", namespace.clone(), &key, &sink)
+                            .await
+                            .unwrap(),
+                        present
+                    );
+                }
+                1 => {
+                    assert_eq!(
+                        storage
+                            .read_observed(
+                                "test",
+                                "measured",
+                                "entry",
+                                namespace.clone(),
+                                &key,
+                                0,
+                                2,
+                                &sink
+                            )
+                            .await
+                            .unwrap()
+                            .len(),
+                        usize::from(present)
+                    );
+                }
+                2 => {
+                    assert_eq!(
+                        storage
+                            .first_observed(
+                                "test",
+                                "measured",
+                                "entry",
+                                namespace.clone(),
+                                &key,
+                                &sink
+                            )
+                            .await
+                            .unwrap()
+                            .is_some(),
+                        present
+                    );
+                }
+                3 => {
+                    assert_eq!(
+                        storage
+                            .last_observed(
+                                "test",
+                                "measured",
+                                "entry",
+                                namespace.clone(),
+                                &key,
+                                &sink
+                            )
+                            .await
+                            .unwrap()
+                            .is_some(),
+                        present
+                    );
+                }
+                4 => {
+                    assert_eq!(
+                        storage
+                            .last_id_observed(
+                                "test",
+                                "measured",
+                                "entry",
+                                namespace.clone(),
+                                &key,
+                                &sink
+                            )
+                            .await
+                            .unwrap()
+                            .is_some(),
+                        present
+                    );
+                }
+                5 => {
+                    assert_eq!(
+                        storage
+                            .closest_observed(
+                                "test",
+                                "measured",
+                                "entry",
+                                namespace.clone(),
+                                &key,
+                                0,
+                                &sink
+                            )
+                            .await
+                            .unwrap()
+                            .is_some(),
+                        present
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                postgres_target_statement_calls(&observer, &config.postgres.database).await
+                    - before,
+                1,
+                "operation {operation}, present={present}"
+            );
+            assert_eq!(sink.first().unwrap().has_data, present);
+            assert!(sink.is_stable());
+        }
+    }
+    // A token is not returned before the implicit transaction's deferred checks complete.
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_claim_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'deferred claim failure'; END $$; CREATE CONSTRAINT TRIGGER reject_claim AFTER INSERT ON indexed_key_epoch DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_claim_at_commit();"
+    ).execute(&target).await.unwrap();
+    let absent = sealed_index_state(AgentMode::Durable);
+    assert!(
+        storage
+            .claim_key_epoch(
+                "test",
+                "commit_failure",
+                absent.primary_namespace(),
+                &absent.owned_agent_id.storage_key(),
+                ShardEpoch(7)
+            )
+            .await
+            .is_err()
+    );
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM indexed_key_epoch WHERE env = $1 AND agent = $2")
+            .bind(absent.owned_agent_id.environment_id.0)
+            .bind(absent.owned_agent_id.agent_id.as_uuid())
+            .fetch_one(&target)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn indexed_observed_reads_include_empty_results_and_whole_agent_presence(
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    let state = sealed_index_state(AgentMode::Durable);
+    let key = state.owned_agent_id.storage_key();
+    let primary = state.primary_namespace();
+    let alternate = IndexedStorageNamespace::OpLog {
+        owned_agent_id: state.owned_agent_id.clone(),
+        agent_mode: AgentMode::Ephemeral,
+    };
+    for present in [false, true] {
+        if present {
+            storage
+                .append(
+                    "test",
+                    "seed",
+                    "entry",
+                    primary.clone(),
+                    &key,
+                    2,
+                    vec![2],
+                    None,
+                )
+                .await
+                .unwrap();
+            storage
+                .append(
+                    "test",
+                    "seed",
+                    "entry",
+                    primary.clone(),
+                    &key,
+                    4,
+                    vec![4],
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        for namespace in [primary.clone(), alternate.clone()] {
+            let expected = present && namespace == primary;
+            let sink = AgentObservationSink::new();
+            assert!(!sink.is_stable());
+            assert_eq!(
+                storage
+                    .with("test", "exists")
+                    .exists_observed(namespace.clone(), &key, &sink)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            let entity = storage.with_entity("test", "observed", "entry");
+            assert_eq!(
+                storage
+                    .with("test", "observed")
+                    .length_observed(namespace.clone(), &key, &sink)
+                    .await
+                    .unwrap(),
+                if expected { 2 } else { 0 }
+            );
+            assert_eq!(
+                entity
+                    .read_raw_observed(namespace.clone(), &key, 1, 5, &sink)
+                    .await
+                    .unwrap(),
+                if expected {
+                    vec![(2, vec![2]), (4, vec![4])]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(
+                entity
+                    .first_raw_observed(namespace.clone(), &key, &sink)
+                    .await
+                    .unwrap(),
+                expected.then(|| (2, vec![2]))
+            );
+            assert_eq!(
+                entity
+                    .last_raw_observed(namespace.clone(), &key, &sink)
+                    .await
+                    .unwrap(),
+                expected.then(|| (4, vec![4]))
+            );
+            assert_eq!(
+                entity
+                    .last_id_observed(namespace.clone(), &key, &sink)
+                    .await
+                    .unwrap(),
+                expected.then_some(4)
+            );
+            assert_eq!(
+                entity
+                    .closest_raw_observed(namespace.clone(), &key, 3, &sink)
+                    .await
+                    .unwrap(),
+                expected.then(|| (4, vec![4]))
+            );
+            assert_eq!(
+                entity
+                    .closest_raw_observed(namespace.clone(), &key, 5, &sink)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert!(
+                entity
+                    .read_raw_observed(namespace, &key, 7, 6, &sink)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            if storage.supports_release() {
+                assert_eq!(
+                    sink.first(),
+                    Some(AgentDataObservation {
+                        has_data: present,
+                        durable_marker: None,
+                        ephemeral_marker: None
+                    })
+                );
+                assert!(sink.is_stable());
+            } else {
+                assert_eq!(sink.first(), None);
+                assert!(!sink.is_stable());
+            }
+        }
+    }
+    // A retained primary key is data even when no entry remains.
+    storage
+        .drop_prefix("test", "trim", primary.clone(), &key, 4, None)
+        .await
+        .unwrap();
+    let sink = AgentObservationSink::new();
+    assert!(
+        storage
+            .exists_observed("test", "retained", primary.clone(), &key, &sink)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .last_id_observed("test", "retained", "entry", primary, &key, &sink)
+            .await
+            .unwrap(),
+        None
+    );
+    if storage.supports_release() {
+        assert!(sink.first().unwrap().has_data);
+    }
+}
+
+#[test]
+#[test_r::timeout("120s")]
+async fn indexed_observed_reads_decode_both_markers_and_latch_intermediate_changes(
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    if !storage.supports_release() {
+        return;
+    }
+    let durable = sealed_index_state(AgentMode::Durable);
+    let mut ephemeral = sealed_index_state(AgentMode::Ephemeral);
+    ephemeral.owned_agent_id = durable.owned_agent_id.clone();
+    seed_sealed_index(&storage, &durable, 7).await;
+    seed_sealed_index(&storage, &ephemeral, 7).await;
+    let key = durable.owned_agent_id.storage_key();
+    let expected = storage
+        .observe_agent("test", "expected", &durable.owned_agent_id)
+        .await
+        .unwrap();
+    assert!(expected.durable_marker.is_some() && expected.ephemeral_marker.is_some());
+    let sink = AgentObservationSink::new();
+    assert_eq!(
+        storage
+            .first_observed(
+                "test",
+                "empty",
+                "entry",
+                durable.primary_namespace(),
+                &key,
+                &sink
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(sink.first(), Some(expected));
+    assert!(sink.is_stable());
+    let marker_ns = IndexedStorageNamespace::SealedPresent {
+        owned_agent_id: durable.owned_agent_id.clone(),
+        agent_mode: AgentMode::Ephemeral,
+    };
+    let marker = storage
+        .first("test", "save_marker", "marker", marker_ns.clone(), &key)
+        .await
+        .unwrap()
+        .unwrap()
+        .1;
+    storage
+        .delete("test", "remove_marker", marker_ns.clone(), &key)
+        .await
+        .unwrap();
+    storage
+        .last_id_observed(
+            "test",
+            "changed",
+            "entry",
+            durable.primary_namespace(),
+            &key,
+            &sink,
+        )
+        .await
+        .unwrap();
+    assert!(!sink.is_stable());
+    storage
+        .append(
+            "test",
+            "restore_marker",
+            "marker",
+            marker_ns.clone(),
+            &key,
+            0,
+            marker,
+            None,
+        )
+        .await
+        .unwrap();
+    storage
+        .exists_observed("test", "restored", durable.primary_namespace(), &key, &sink)
+        .await
+        .unwrap();
+    assert_eq!(
+        storage
+            .observe_agent("test", "restored", &durable.owned_agent_id)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert!(
+        !sink.is_stable(),
+        "an ABA must not clear an observed difference"
+    );
+    storage
+        .delete("test", "remove_marker", marker_ns.clone(), &key)
+        .await
+        .unwrap();
+    storage
+        .append(
+            "test",
+            "corrupt_marker",
+            "marker",
+            marker_ns,
+            &key,
+            0,
+            vec![0],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        storage
+            .last_id_observed(
+                "test",
+                "malformed",
+                "entry",
+                durable.primary_namespace(),
+                &key,
+                &AgentObservationSink::new()
+            )
+            .await,
+        Err(IndexedStorageError::Other(_))
+    ));
+}
 
 #[test]
 #[test_r::timeout("120s")]
@@ -457,8 +1455,11 @@ impl GetIndexedStorage for SqliteIndexedStorageWrapper {
         Box::new(move || {
             let config = config.clone();
             Box::pin(async move {
-                Arc::new(SqliteIndexedStorage::configured(&config).await.unwrap())
-                    as Arc<dyn IndexedStorage + Send + Sync>
+                Arc::new(
+                    SqliteIndexedStorage::configured(&config, 100, 100)
+                        .await
+                        .unwrap(),
+                ) as Arc<dyn IndexedStorage + Send + Sync>
             })
         })
     }
@@ -498,7 +1499,7 @@ impl GetIndexedStorage for MultiSqliteIndexedStorageWrapper {
         Box::new(move || {
             let path = path.clone();
             Box::pin(async move {
-                Arc::new(MultiSqliteIndexedStorage::new(&path, 10, true))
+                Arc::new(MultiSqliteIndexedStorage::new(&path, 10, true, 100, 100).unwrap())
                     as Arc<dyn IndexedStorage + Send + Sync>
             })
         })
@@ -569,7 +1570,7 @@ impl GetIndexedStorage for PostgresIndexedStorageWrapper {
             let config = config.clone();
             Box::pin(async move {
                 Arc::new(
-                    PostgresIndexedStorage::configured(&config)
+                    PostgresIndexedStorage::configured(&config, 100, 100)
                         .await
                         .expect("Cannot create postgres indexed storage"),
                 ) as Arc<dyn IndexedStorage + Send + Sync>
@@ -1903,7 +2904,11 @@ async fn postgres_fenced_append_observes_locked_epoch_and_commit_errors(
         postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await,
     };
     let config = wrapper.fresh_database().await;
-    let storage = Arc::new(PostgresIndexedStorage::configured(&config).await.unwrap());
+    let storage = Arc::new(
+        PostgresIndexedStorage::configured(&config, 100, 100)
+            .await
+            .unwrap(),
+    );
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(3)
         .connect_with(config.postgres.connect_options())
@@ -2713,7 +3718,7 @@ async fn multi_sqlite_scan_stable_does_not_reopen_drained_files() {
     }
 
     let tempdir = TempDir::new().unwrap();
-    let is = MultiSqliteIndexedStorage::new(tempdir.path(), 10, true);
+    let is = MultiSqliteIndexedStorage::new(tempdir.path(), 10, true, 100, 100).unwrap();
     let meta = IndexedStorageMetaNamespace::Oplog {
         agent_mode: AgentMode::Durable,
     };
@@ -2822,7 +3827,7 @@ async fn multi_sqlite_scan_stable_sees_files_created_after_a_walk() {
     }
 
     let tempdir = TempDir::new().unwrap();
-    let is = MultiSqliteIndexedStorage::new(tempdir.path(), 10, true);
+    let is = MultiSqliteIndexedStorage::new(tempdir.path(), 10, true, 100, 100).unwrap();
     let meta = IndexedStorageMetaNamespace::Oplog {
         agent_mode: AgentMode::Durable,
     };
@@ -3211,7 +4216,7 @@ async fn postgres_binary_key_migration_refuses_populated_storage() {
             }
             None => {}
         }
-        let result = PostgresIndexedStorage::configured(&config).await;
+        let result = PostgresIndexedStorage::configured(&config, 100, 100).await;
         if seed.is_some() {
             assert!(result.unwrap_err().contains("requires empty tables"));
             let (version,): (i64,) = sqlx::query_as("SELECT MAX(version) FROM _sqlx_migrations")
@@ -6220,6 +7225,21 @@ fn sealed_index_state(mode: AgentMode) -> AgentIndexedState {
     }
 }
 
+async fn claim_unseal_epoch(storage: &dyn IndexedStorage, state: &AgentIndexedState, epoch: u64) {
+    storage
+        .set_key_epoch(
+            "test",
+            "claim_unseal",
+            state.fence_namespace(),
+            &state.owned_agent_id.storage_key(),
+            ShardEpoch(epoch),
+            KeyEpochScope::Namespaces(&[]),
+            false,
+        )
+        .await
+        .unwrap();
+}
+
 async fn seed_sealed_index(
     storage: &Arc<dyn IndexedStorage + Send + Sync>,
     state: &golem_worker_executor::storage::indexed::AgentIndexedState,
@@ -6474,6 +7494,7 @@ async fn indexed_agent_observation_tracks_read_generations(
             ReleaseAgentResult::Released
         );
         assert_eq!(observation.observe_agent(id).await.unwrap(), absent);
+        claim_unseal_epoch(storage.as_ref(), &state, 7).await;
         assert_eq!(
             storage
                 .unseal_agent(
@@ -6517,24 +7538,39 @@ async fn indexed_agent_observation_tracks_read_generations(
         wrong
             .manifests
             .insert(2, Arc::from([(13, Bytes::from_static(b"wrong-manifest"))]));
-        for (retry_state, epoch) in [(&wrong, ShardEpoch(7)), (&state, ShardEpoch(8))] {
-            assert_eq!(
-                storage
-                    .unseal_agent(
-                        "test",
-                        "non_exact_retry",
-                        retry_state,
-                        epoch,
-                        ShardEpoch(6),
-                        SystemTime::UNIX_EPOCH,
-                        sealed_fingerprint(),
-                    )
-                    .await
-                    .unwrap(),
-                UnsealAgentResult::AlreadyPresent
-            );
-            assert_eq!(observation.observe_agent(id).await.unwrap(), restored);
-        }
+        assert_eq!(
+            storage
+                .unseal_agent(
+                    "test",
+                    "non_exact_retry",
+                    &wrong,
+                    ShardEpoch(7),
+                    ShardEpoch(6),
+                    SystemTime::UNIX_EPOCH,
+                    sealed_fingerprint(),
+                )
+                .await
+                .unwrap(),
+            UnsealAgentResult::AlreadyPresent
+        );
+        assert_eq!(observation.observe_agent(id).await.unwrap(), restored);
+        assert_fenced(
+            storage
+                .unseal_agent(
+                    "test",
+                    "lower_fence_retry",
+                    &state,
+                    ShardEpoch(8),
+                    ShardEpoch(6),
+                    SystemTime::UNIX_EPOCH,
+                    sealed_fingerprint(),
+                )
+                .await
+                .map(|_| ()),
+            8,
+            Some(7),
+        );
+        assert_eq!(observation.observe_agent(id).await.unwrap(), restored);
         assert_eq!(
             storage
                 .unseal_agent(
@@ -6787,6 +7823,23 @@ async fn indexed_agent_transitions_round_trip_and_lost_reply_retries(
             5,
             Some(6),
         );
+        assert_fenced(
+            storage
+                .unseal_agent(
+                    "test",
+                    "missing_claim",
+                    &state,
+                    ShardEpoch(7),
+                    ShardEpoch(6),
+                    SystemTime::UNIX_EPOCH,
+                    sealed_fingerprint(),
+                )
+                .await
+                .map(|_| ()),
+            7,
+            None,
+        );
+        claim_unseal_epoch(storage.as_ref(), &state, 7).await;
         assert_eq!(
             storage
                 .unseal_agent(
@@ -7109,6 +8162,119 @@ async fn indexed_agent_transitions_refuse_without_removing_history(
 
 #[test]
 #[test_r::timeout("120s")]
+async fn indexed_unseal_requires_exact_correct_mode_fence_before_presence_or_restore(
+    #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
+) {
+    let storage = is.get_indexed_storage().await;
+    if !storage.supports_release() {
+        return;
+    }
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        for actual in [None, Some(6), Some(8)] {
+            for present in [false, true] {
+                let state = sealed_index_state(mode);
+                let key = state.owned_agent_id.storage_key();
+                let mut opposite = state.clone();
+                opposite.agent_mode = match mode {
+                    AgentMode::Durable => AgentMode::Ephemeral,
+                    AgentMode::Ephemeral => AgentMode::Durable,
+                };
+                // A claim in the other mode cannot authorize this restore.
+                claim_unseal_epoch(storage.as_ref(), &opposite, 7).await;
+                if let Some(actual) = actual {
+                    claim_unseal_epoch(storage.as_ref(), &state, actual).await;
+                }
+                if present {
+                    storage
+                        .append(
+                            "test",
+                            "existing_history",
+                            "entry",
+                            state.primary_namespace(),
+                            &key,
+                            1,
+                            vec![91],
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+                let before = storage
+                    .observe_agent("test", "before_refusal", &state.owned_agent_id)
+                    .await
+                    .unwrap();
+                assert_fenced(
+                    storage
+                        .unseal_agent(
+                            "test",
+                            "incorrect_fence",
+                            &state,
+                            ShardEpoch(7),
+                            ShardEpoch(6),
+                            std::time::SystemTime::now() + std::time::Duration::from_secs(30),
+                            sealed_fingerprint(),
+                        )
+                        .await
+                        .map(|_| ()),
+                    7,
+                    actual,
+                );
+                assert_eq!(
+                    storage
+                        .observe_agent("test", "after_refusal", &state.owned_agent_id)
+                        .await
+                        .unwrap(),
+                    before
+                );
+                assert_eq!(
+                    storage
+                        .read(
+                            "test",
+                            "unchanged_history",
+                            "entry",
+                            state.primary_namespace(),
+                            &key,
+                            0,
+                            MAX_INDEXED_ID,
+                        )
+                        .await
+                        .unwrap(),
+                    if present { vec![(1, vec![91])] } else { vec![] }
+                );
+                for level in state.manifests.keys() {
+                    assert!(
+                        !storage
+                            .exists("test", "no_restore", state.manifest_namespace(*level), &key)
+                            .await
+                            .unwrap()
+                    );
+                }
+                // Probe the original epoch after checking data, so an accidental epoch raise
+                // or insertion cannot hide behind an unchanged presence observation.
+                let probe = storage
+                    .append(
+                        "test",
+                        "unchanged_fence",
+                        "entry",
+                        state.fence_namespace(),
+                        &key,
+                        99,
+                        vec![92],
+                        Some(ShardEpoch(6)),
+                    )
+                    .await;
+                if actual == Some(6) {
+                    probe.unwrap();
+                } else {
+                    assert_fenced(probe, 6, actual);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[test_r::timeout("120s")]
 async fn indexed_unseal_restores_over_retained_bare_epochs(
     #[dimension(is)] is: &Arc<dyn GetIndexedStorage + Send + Sync>,
 ) {
@@ -7161,6 +8327,9 @@ async fn indexed_unseal_restores_over_retained_bare_epochs(
                         .unwrap()
                         .has_data
                 );
+                if retained <= ShardEpoch(7) {
+                    claim_unseal_epoch(storage.as_ref(), &state, 7).await;
+                }
                 let result = storage
                     .unseal_agent(
                         "test",
@@ -7284,7 +8453,9 @@ async fn postgres_unseal_updates_locked_epochs_and_aborts_missing_row_conflicts(
         postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await,
     };
     let config = wrapper.fresh_database().await;
-    let storage = PostgresIndexedStorage::configured(&config).await.unwrap();
+    let storage = PostgresIndexedStorage::configured(&config, 100, 100)
+        .await
+        .unwrap();
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_with(config.postgres.connect_options())
         .await
@@ -7309,6 +8480,7 @@ async fn postgres_unseal_updates_locked_epochs_and_aborts_missing_row_conflicts(
          CREATE TRIGGER reject_retained_epoch_replacement BEFORE DELETE ON indexed_key_epoch FOR EACH ROW EXECUTE FUNCTION reject_retained_epoch_replacement();",
         state.owned_agent_id.agent_id.as_uuid()
     )).execute(&pool).await.unwrap();
+    claim_unseal_epoch(&storage, &state, 7).await;
     assert_eq!(
         storage
             .unseal_agent(
@@ -7340,6 +8512,7 @@ async fn postgres_unseal_updates_locked_epochs_and_aborts_missing_row_conflicts(
         )
         .await
         .unwrap();
+    claim_unseal_epoch(&storage, &state, 7).await;
     // Inject a configured namespace absent from the locked snapshot while raising a retained row.
     sqlx::raw_sql(&format!(
         "CREATE FUNCTION insert_missing_epoch_during_raise() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
@@ -7365,7 +8538,7 @@ async fn postgres_unseal_updates_locked_epochs_and_aborts_missing_row_conflicts(
     );
     let epochs: Vec<(String, i64)> = sqlx::query_as("SELECT namespace, epoch FROM indexed_key_epoch WHERE env = $1 AND agent = $2 ORDER BY namespace;")
         .bind(env).bind(agent).fetch_all(&pool).await.unwrap();
-    assert_eq!(epochs, vec![("durable-worker-oplog".to_string(), 6)]);
+    assert_eq!(epochs, vec![("durable-worker-oplog".to_string(), 7)]);
     assert!(
         !storage
             .observe_agent("test", "rolled_back", &state.owned_agent_id)
@@ -7523,12 +8696,14 @@ async fn indexed_agent_transitions_retained_deletion_and_conditional_collection(
 
 #[test]
 #[test_r::timeout("120s")]
-async fn postgres_agent_lookup_plans_use_agent_index_for_present_and_absent_rows() {
+async fn postgres_agent_lookup_plans_use_primary_key_for_present_and_absent_rows() {
     let wrapper = PostgresIndexedStorageWrapper {
         postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await,
     };
     let config = wrapper.fresh_database().await;
-    let storage = PostgresIndexedStorage::configured(&config).await.unwrap();
+    let storage = PostgresIndexedStorage::configured(&config, 100, 100)
+        .await
+        .unwrap();
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(2)
         .connect_with(config.postgres.connect_options())
@@ -7544,7 +8719,14 @@ async fn postgres_agent_lookup_plans_use_agent_index_for_present_and_absent_rows
     sqlx::query("INSERT INTO index_storage (namespace, env, agent, id, value) VALUES ('other-environment', $1, $2, 1, decode('01', 'hex'));")
         .bind(Uuid::new_v4()).bind(agent).execute(&pool).await.unwrap();
     let absent_agent = Uuid::new_v4();
-    for namespace in ["unconfigured-level", "durable-worker-staged-oplog"] {
+    let namespaces = golem_worker_executor::storage::indexed::agent_namespace_names(100, 100);
+    let (agent_indexes,): (i64,) = sqlx::query_as("SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_index_storage_agent'")
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(agent_indexes, 0);
+    for namespace in [
+        "ephemeral-worker-b2-oplog-present",
+        "durable-worker-staged-oplog",
+    ] {
         sqlx::query("INSERT INTO index_storage (namespace, env, agent, id, value) VALUES ($1, $2, $3, 1, decode('01', 'hex'));")
             .bind(namespace).bind(env).bind(agent).execute(&pool).await.unwrap();
         sqlx::query("ANALYZE index_storage;")
@@ -7556,6 +8738,7 @@ async fn postgres_agent_lookup_plans_use_agent_index_for_present_and_absent_rows
                 sqlx::query_as(PostgresIndexedStorage::OBSERVE_AGENT_QUERY)
                     .bind(env)
                     .bind(lookup)
+                    .bind(&namespaces)
                     .fetch_one(&pool)
                     .await
                     .unwrap();
@@ -7572,6 +8755,7 @@ async fn postgres_agent_lookup_plans_use_agent_index_for_present_and_absent_rows
                 let plan: Vec<(String,)> = sqlx::query_as(&explain)
                     .bind(env)
                     .bind(lookup)
+                    .bind(&namespaces)
                     .fetch_all(&mut *tx)
                     .await
                     .unwrap();
@@ -7580,16 +8764,14 @@ async fn postgres_agent_lookup_plans_use_agent_index_for_present_and_absent_rows
                     .map(|row| row.0.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                assert!(
-                    details.contains("idx_index_storage_agent"),
-                    "{query}: {details}"
-                );
+                assert!(details.contains("index_storage_pkey"), "{query}: {details}");
                 assert!(
                     !details.contains("Seq Scan on index_storage"),
                     "{query}: {details}"
                 );
                 assert!(
                     details.contains("Index Cond:")
+                        && details.contains("namespace = ANY")
                         && details.contains("env =")
                         && details.contains("agent ="),
                     "{query}: {details}"
@@ -7608,17 +8790,55 @@ async fn postgres_agent_lookup_plans_use_agent_index_for_present_and_absent_rows
             sqlx::query_as(PostgresIndexedStorage::AGENT_ROWS_QUERY)
                 .bind(env)
                 .bind(agent)
+                .bind(&namespaces)
                 .fetch_all(&pool)
                 .await
                 .unwrap();
         assert_eq!(rows, vec![(namespace.to_string(), 1, vec![1])]);
+        let key = state.owned_agent_id.storage_key();
+        assert!(
+            storage
+                .set_key_epoch(
+                    "test",
+                    "agent_presence",
+                    state.fence_namespace(),
+                    &key,
+                    ShardEpoch(6),
+                    KeyEpochScope::Agent,
+                    false,
+                )
+                .await
+                .unwrap()
+                .has_data
+        );
+        assert!(
+            !storage
+                .remove_key_epoch_if_empty(
+                    "test",
+                    "retain_while_present",
+                    state.fence_namespace(),
+                    &key,
+                    ShardEpoch(6),
+                )
+                .await
+                .unwrap()
+        );
+        storage
+            .delete_agent("test", "whole_agent_cleanup", &state, None, false)
+            .await
+            .unwrap();
+        let (remaining,): (i64,) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM index_storage WHERE env = $1 AND agent = $2) + (SELECT count(*) FROM indexed_key_epoch WHERE env = $1 AND agent = $2)",
+        ).bind(env).bind(agent).fetch_one(&pool).await.unwrap();
+        assert_eq!(remaining, 0);
         let deleted = sqlx::query(PostgresIndexedStorage::DELETE_AGENT_ROWS_QUERY)
             .bind(env)
             .bind(agent)
+            .bind(&namespaces)
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(deleted.rows_affected(), 1);
+        assert_eq!(deleted.rows_affected(), 0);
         assert!(
             !storage
                 .observe_agent("test", "absent_after_release", &state.owned_agent_id)
@@ -7629,6 +8849,7 @@ async fn postgres_agent_lookup_plans_use_agent_index_for_present_and_absent_rows
     }
 
     // A committed retry must not issue writes to either table, even with an expired deadline.
+    claim_unseal_epoch(&storage, &state, 7).await;
     storage
         .unseal_agent(
             "test",
@@ -7705,8 +8926,11 @@ async fn postgres_stage_publication_commit_wins_discard_waiting_on_source_lock()
         postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await,
     };
     let config = wrapper.fresh_database().await;
-    let storage: Arc<dyn IndexedStorage + Send + Sync> =
-        Arc::new(PostgresIndexedStorage::configured(&config).await.unwrap());
+    let storage: Arc<dyn IndexedStorage + Send + Sync> = Arc::new(
+        PostgresIndexedStorage::configured(&config, 100, 100)
+            .await
+            .unwrap(),
+    );
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(4)
         .connect_with(config.postgres.connect_options())
@@ -7799,8 +9023,11 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
         postgres: DockerPostgresRdb::new(&Uuid::new_v4().to_string(), false).await,
     };
     let config = wrapper.fresh_database().await;
-    let storage: Arc<dyn IndexedStorage + Send + Sync> =
-        Arc::new(PostgresIndexedStorage::configured(&config).await.unwrap());
+    let storage: Arc<dyn IndexedStorage + Send + Sync> = Arc::new(
+        PostgresIndexedStorage::configured(&config, 100, 100)
+            .await
+            .unwrap(),
+    );
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(8)
         .connect_with(config.postgres.connect_options())
@@ -7892,10 +9119,10 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
         .unwrap();
 
     // Lock the last namespace so release locks the primary first, then pauses.
-    sqlx::query("INSERT INTO indexed_key_epoch (namespace, env, agent, epoch) VALUES ('ephemeral-worker-zz-test-gate', $1, $2, 6)")
+    sqlx::query("INSERT INTO indexed_key_epoch (namespace, env, agent, epoch) VALUES ('ephemeral-worker-staged-oplog', $1, $2, 6)")
         .bind(state.owned_agent_id.environment_id.0).bind(state.owned_agent_id.agent_id.as_uuid()).execute(&pool).await.unwrap();
     let mut gate = pool.begin().await.unwrap();
-    sqlx::query("SELECT epoch FROM indexed_key_epoch WHERE namespace = 'ephemeral-worker-zz-test-gate' AND env = $1 AND agent = $2 FOR UPDATE")
+    sqlx::query("SELECT epoch FROM indexed_key_epoch WHERE namespace = 'ephemeral-worker-staged-oplog' AND env = $1 AND agent = $2 FOR UPDATE")
         .bind(state.owned_agent_id.environment_id.0).bind(state.owned_agent_id.agent_id.as_uuid()).execute(&mut *gate).await.unwrap();
     let releaser = storage.clone();
     let release_state = state.clone();
@@ -7966,6 +9193,7 @@ async fn postgres_agent_transitions_serialize_fenced_writes_without_blocking_oth
     assert_eq!(rows, 0);
 
     // The deadline is checked on the server after an epoch-lock wait, not at transaction start.
+    claim_unseal_epoch(storage.as_ref(), &state, 7).await;
     let mut gate = pool.begin().await.unwrap();
     sqlx::query("SELECT epoch FROM indexed_key_epoch WHERE env = $1 AND agent = $2 FOR UPDATE")
         .bind(state.owned_agent_id.environment_id.0)

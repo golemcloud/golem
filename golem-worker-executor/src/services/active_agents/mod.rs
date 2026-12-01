@@ -77,8 +77,8 @@ use crate::worker::instance::{
 use crate::worker::owner_lane::{EntityCallMode, OwnerInvocationId, OwnerInvocationRegistration};
 use crate::worker::status_flusher::AgentStatusFlushQueue;
 use crate::worker::{
-    CreateIntent, ExistingWorkerAcquisitionError, NewOwner, RetirementReason, Worker,
-    WorkerCreationMode,
+    AcquisitionAdmission, CreateIntent, ExistingWorkerAcquisitionError, NewOwner, RetirementReason,
+    Worker, WorkerCreationMode,
 };
 use crate::worker::{
     EvictionClass, EvictionStopOutcome, FilesystemPressureEligibility, UnloadRequest,
@@ -90,8 +90,8 @@ use golem_common::cache::{
 };
 use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::AgentConfigEntryDto;
 use golem_common::model::agent::InvocationFreshnessDisposition;
+use golem_common::model::agent::{AgentConfigEntryDto, AgentMode};
 use golem_common::model::caller::Caller;
 use golem_common::model::card::CardId;
 use golem_common::model::component::{ComponentId, ComponentRevision};
@@ -426,7 +426,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     exclusive: false,
                     idempotency_key: None,
                 },
-                None,
+                Some(AcquisitionAdmission::for_mode(Some(AgentMode::Durable))),
             )
             .in_current_span()
             .await?;
@@ -504,7 +504,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     exclusive: false,
                     idempotency_key: Some(idempotency_key.clone()),
                 },
-                None,
+                Some(AcquisitionAdmission::for_mode(Some(AgentMode::Ephemeral))),
             )
             .in_current_span()
             .await?;
@@ -546,7 +546,7 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
                     exclusive: false,
                     idempotency_key: Some(key),
                 },
-                None,
+                Some(AcquisitionAdmission::for_mode(Some(AgentMode::Durable))),
             )
             .await?;
         Ok(active_agent.primary())

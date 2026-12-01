@@ -69,6 +69,7 @@ async fn websocket_handshake_completion_before_quota_exhaustion(
             idempotency_key: None,
             exclusive: false,
         },
+        Some(AgentMode::Durable),
     )
     .await?;
     let pool = worker.websocket_connection_pool();

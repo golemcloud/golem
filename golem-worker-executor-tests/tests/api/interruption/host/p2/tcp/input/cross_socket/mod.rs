@@ -191,6 +191,7 @@ async fn cross_socket_pending(
         callers::anonymous(),
         golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
         invocation_create_intent(&executor, component.id, &name, durable, &key, METHOD),
+        Some(mode),
     )
     .await?;
     let source = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

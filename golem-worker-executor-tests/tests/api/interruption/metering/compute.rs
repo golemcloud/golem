@@ -154,6 +154,7 @@ async fn pending_compute(
                 &key,
                 "tcp_collect_p3",
             ),
+            Some(mode),
         )
         .await?
     };

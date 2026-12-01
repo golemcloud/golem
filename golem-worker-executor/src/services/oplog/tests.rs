@@ -26,9 +26,9 @@ use crate::span_test_support::{Tracing, get_tracing_dependency as test_r_get_dep
 use crate::storage::indexed::memory::InMemoryIndexedStorage;
 use crate::storage::indexed::sqlite::SqliteIndexedStorage;
 use crate::storage::indexed::{
-    AgentIndexedState, IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi,
-    IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochScope, ReleaseAgentResult,
-    UnsealAgentResult,
+    AgentIndexedState, EpochClaimToken, IndexedStorage, IndexedStorageError,
+    IndexedStorageLabelledApi, IndexedStorageMetaNamespace, IndexedStorageNamespace, KeyEpochScope,
+    ReconciledEpochClaim, ReleaseAgentResult, UnsealAgentResult,
 };
 use assert2::check;
 use bytes::Bytes;
@@ -233,6 +233,90 @@ struct RecordingArchive {
 #[async_trait::async_trait]
 #[golem_async_trait::region_simple]
 impl OplogArchiveService for RecordingArchiveService {
+    fn open_after_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: &ReconciledEpochClaim,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
+        self.calls.open.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(RecordingArchive {
+            inner: self.inner.open_after_claim(id, mode, claim, fingerprint)?,
+            calls: self.calls.clone(),
+        }))
+    }
+
+    async fn open_with_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        epoch: ShardEpoch,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<(Arc<dyn OplogArchive + Send + Sync>, Option<EpochClaimToken>)> {
+        self.calls.open.fetch_add(1, Ordering::Relaxed);
+        let (inner, claim) = self
+            .inner
+            .open_with_claim(id, mode, epoch, fingerprint)
+            .await?;
+        Ok((
+            Arc::new(RecordingArchive {
+                inner,
+                calls: self.calls.clone(),
+            }),
+            claim,
+        ))
+    }
+
+    async fn get_last_index_claimed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: EpochClaimToken,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<(OplogIndex, ReconciledEpochClaim)> {
+        self.calls.get_last_index.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .get_last_index_claimed(id, mode, claim, observation)
+            .await
+    }
+
+    async fn read_source_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        self.calls.read.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .read_source_observed(id, mode, idx, n, observation)
+            .await
+    }
+
+    async fn exists_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<bool> {
+        self.calls.exists.fetch_add(1, Ordering::Relaxed);
+        self.inner.exists_observed(id, mode, observation).await
+    }
+
+    async fn get_last_index_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<OplogIndex> {
+        self.calls.get_last_index.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .get_last_index_observed(id, mode, observation)
+            .await
+    }
+
     async fn open(
         &self,
         id: &OwnedAgentId,
@@ -348,6 +432,10 @@ impl OplogArchive for RecordingArchive {
         self.calls.length.fetch_add(1, Ordering::Relaxed);
         self.inner.length().await
     }
+    async fn length_observed(&self, observation: &AgentObservationSink) -> OplogArchiveResult<u64> {
+        self.calls.length.fetch_add(1, Ordering::Relaxed);
+        self.inner.length_observed(observation).await
+    }
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {
         self.calls
             .archive_last_index
@@ -451,6 +539,90 @@ impl Debug for BlockingArchiveService {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl OplogArchiveService for BlockingArchiveService {
+    fn open_after_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: &ReconciledEpochClaim,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
+        Ok(Arc::new(BlockingArchive {
+            inner: self.inner.open_after_claim(id, mode, claim, fingerprint)?,
+            pause_at: self.pause_at,
+            paused: self.paused.clone(),
+            release: self.release.clone(),
+            append_finished: self.append_finished.clone(),
+        }))
+    }
+
+    async fn open_with_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        epoch: ShardEpoch,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<(Arc<dyn OplogArchive + Send + Sync>, Option<EpochClaimToken>)> {
+        let (inner, claim) = self
+            .inner
+            .open_with_claim(id, mode, epoch, fingerprint)
+            .await?;
+        Ok((
+            Arc::new(BlockingArchive {
+                inner,
+                pause_at: self.pause_at,
+                paused: self.paused.clone(),
+                release: self.release.clone(),
+                append_finished: self.append_finished.clone(),
+            }),
+            claim,
+        ))
+    }
+
+    async fn get_last_index_claimed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: EpochClaimToken,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<(OplogIndex, ReconciledEpochClaim)> {
+        self.inner
+            .get_last_index_claimed(id, mode, claim, observation)
+            .await
+    }
+
+    async fn read_source_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        self.inner
+            .read_source_observed(id, mode, idx, n, observation)
+            .await
+    }
+
+    async fn exists_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<bool> {
+        self.inner.exists_observed(id, mode, observation).await
+    }
+
+    async fn get_last_index_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<OplogIndex> {
+        self.inner
+            .get_last_index_observed(id, mode, observation)
+            .await
+    }
+
     async fn open(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -624,6 +796,10 @@ impl OplogArchive for BlockingArchive {
         self.inner.length().await
     }
 
+    async fn length_observed(&self, observation: &AgentObservationSink) -> OplogArchiveResult<u64> {
+        self.inner.length_observed(observation).await
+    }
+
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {
         self.inner.get_last_index().await
     }
@@ -738,6 +914,13 @@ impl OplogArchive for TransferTestArchive {
 
     async fn length(&self) -> OplogArchiveResult<u64> {
         Ok(self.entries.lock().unwrap().len() as u64)
+    }
+
+    async fn length_observed(
+        &self,
+        _observations: &AgentObservationSink,
+    ) -> OplogArchiveResult<u64> {
+        panic!("transfer fixtures do not support authority reads")
     }
 
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {
@@ -1034,6 +1217,200 @@ impl ReadCountingIndexedStorage {
 impl IndexedStorage for ReadCountingIndexedStorage {
     fn supports_release(&self) -> bool {
         self.inner.supports_release()
+    }
+
+    async fn claim_key_epoch(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        epoch: ShardEpoch,
+    ) -> Result<crate::storage::indexed::EpochClaimToken, IndexedStorageError> {
+        self.lifecycle_calls.lock().unwrap().push("claim_key_epoch");
+        self.epoch_claims.lock().unwrap().push(api_name);
+        if let (
+            Some(error),
+            IndexedStorageNamespace::CompressedOpLog { .. }
+            | IndexedStorageNamespace::BlobOplogManifest { .. },
+        ) = (&self.archive_epoch_record_error, &namespace)
+        {
+            return Err(error.clone());
+        }
+        self.inner
+            .claim_key_epoch(svc_name, api_name, namespace, key, epoch)
+            .await
+    }
+
+    async fn exists_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, IndexedStorageError> {
+        self.count_read();
+        self.wait_for_read(&namespace, false).await;
+        if self.fail_exists_once.swap(false, Ordering::Relaxed) {
+            return Err(IndexedStorageError::Other(
+                "injected indexed exists failure".to_string(),
+            ));
+        }
+        let result = self
+            .inner
+            .exists_observed(svc_name, api_name, namespace.clone(), key, observation)
+            .await;
+        self.wait_for_read(&namespace, true).await;
+        result
+    }
+
+    async fn read_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start_id: u64,
+        end_id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.count_read();
+        self.wait_for_read(&namespace, false).await;
+        if let Some(error) = &*self.read_error.read().unwrap() {
+            return Err(error.clone());
+        }
+        if let Some(error) = self.read_failures.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        let hide = self
+            .hidden_reads
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok();
+        let result = self
+            .inner
+            .read_observed(
+                svc_name,
+                api_name,
+                entity_name,
+                namespace.clone(),
+                key,
+                start_id,
+                end_id,
+                observation,
+            )
+            .await
+            .map(|entries| if hide { Vec::new() } else { entries });
+        self.wait_for_read(&namespace, true).await;
+        result
+    }
+
+    async fn first_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.count_read();
+        self.inner
+            .first_observed(svc_name, api_name, entity_name, namespace, key, observation)
+            .await
+    }
+
+    async fn last_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.count_read();
+        self.inner
+            .last_observed(svc_name, api_name, entity_name, namespace, key, observation)
+            .await
+    }
+
+    async fn last_id_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        self.count_read();
+        self.wait_for_read(&namespace, false).await;
+        if matches!(&namespace, IndexedStorageNamespace::OpLog { .. })
+            && let Some(error) = self.primary_last_id_error.lock().unwrap().as_ref()
+        {
+            return Err(error.clone());
+        }
+        if self.fail_last_id_once.swap(false, Ordering::Relaxed) {
+            return Err(IndexedStorageError::Other(
+                "injected tail lookup failure".into(),
+            ));
+        }
+        if let (Some(error), IndexedStorageNamespace::CompressedOpLog { .. }) =
+            (&self.archive_last_id_error, &namespace)
+        {
+            return Err(error.clone());
+        }
+        let result = self
+            .inner
+            .last_id_observed(
+                svc_name,
+                api_name,
+                entity_name,
+                namespace.clone(),
+                key,
+                observation,
+            )
+            .await;
+        self.wait_for_read(&namespace, true).await;
+        result
+    }
+
+    async fn closest_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.count_read();
+        self.wait_for_read(&namespace, false).await;
+        if let Some(error) = &*self.read_error.read().unwrap() {
+            return Err(error.clone());
+        }
+        if let Some(error) = self.read_failures.lock().unwrap().pop_front() {
+            return Err(error);
+        }
+        let miss = self.miss_closest_once.swap(false, Ordering::Relaxed);
+        let result = self
+            .inner
+            .closest_observed(
+                svc_name,
+                api_name,
+                entity_name,
+                namespace.clone(),
+                key,
+                id,
+                observation,
+            )
+            .await
+            .map(|entry| if miss { None } else { entry });
+        self.wait_for_read(&namespace, true).await;
+        result
     }
 
     async fn observe_agent(
@@ -1481,6 +1858,34 @@ impl IndexedStorage for ReadCountingIndexedStorage {
             .await
     }
 
+    async fn length_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<u64, IndexedStorageError> {
+        self.count_read();
+        if let (Some(error), IndexedStorageNamespace::CompressedOpLog { .. }) =
+            (&self.archive_length_error, &namespace)
+        {
+            return Err(error.clone());
+        }
+        if self.fail_length_once.swap(false, Ordering::Relaxed) {
+            return Err(IndexedStorageError::Other(
+                "injected indexed length failure".to_string(),
+            ));
+        }
+        self.wait_for_read(&namespace, false).await;
+        let result = self
+            .inner
+            .length_observed(svc_name, api_name, namespace.clone(), key, observation)
+            .await;
+        self.wait_for_read(&namespace, true).await;
+        result
+    }
+
     async fn length(
         &self,
         svc_name: &'static str,
@@ -1499,7 +1904,13 @@ impl IndexedStorage for ReadCountingIndexedStorage {
                 "injected indexed length failure".to_string(),
             ));
         }
-        self.inner.length(svc_name, api_name, namespace, key).await
+        self.wait_for_read(&namespace, false).await;
+        let result = self
+            .inner
+            .length(svc_name, api_name, namespace.clone(), key)
+            .await;
+        self.wait_for_read(&namespace, true).await;
+        result
     }
 
     async fn delete(
@@ -2596,6 +3007,148 @@ async fn primary_fresh_ephemeral_create_does_not_read_storage(_tracing: &Tracing
 }
 
 #[test]
+#[test_r::timeout("30s")]
+async fn archive_initialization_count_latches_an_intervening_absence() {
+    let indexed = Arc::new(ReadCountingIndexedStorage::new());
+    let primary = Arc::new(
+        PrimaryOplogService::new(
+            indexed.clone(),
+            Arc::new(InMemoryBlobStorage::new()),
+            100,
+            100,
+            1024,
+            32,
+            RetryConfig::default(),
+        )
+        .await,
+    );
+    let metadata = make_agent_metadata(
+        AgentId::from_parts(7, 2286),
+        AccountId::new(),
+        EnvironmentId::new(),
+    );
+    let target = metadata.owned_agent_id();
+    let fingerprint = metadata.fingerprint;
+    let initial = create_test_entry(
+        target.agent_id,
+        AgentMode::Durable,
+        ComponentRevision::INITIAL,
+        target.environment_id,
+        metadata.created_by,
+        fingerprint.0,
+    );
+    let writer = primary
+        .create_fresh(
+            &mut primary.lock_lifecycle(&target.agent_id).await,
+            &target,
+            AgentMode::Durable,
+            initial.clone(),
+            metadata,
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            None,
+        )
+        .await
+        .unwrap();
+    let primary_namespace = IndexedStorageNamespace::OpLog {
+        owned_agent_id: target.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let archive_namespace = IndexedStorageNamespace::CompressedOpLog {
+        owned_agent_id: target.clone(),
+        agent_mode: AgentMode::Durable,
+        level: 1,
+    };
+    let observations = Arc::new(AgentObservationSink::new());
+    assert!(
+        indexed
+            .with("test", "initial_presence")
+            .exists_observed(
+                primary_namespace.clone(),
+                &target.storage_key(),
+                &observations,
+            )
+            .await
+            .unwrap()
+    );
+    let service = MultiLayerOplogService::new(
+        primary,
+        nev![
+            Arc::new(CompressedOplogArchiveService::new(
+                indexed.clone(),
+                1,
+                RetryConfig::default()
+            )) as Arc<dyn OplogArchiveService>,
+            Arc::new(CompressedOplogArchiveService::new(
+                indexed.clone(),
+                2,
+                RetryConfig::default()
+            )) as Arc<dyn OplogArchiveService>,
+        ],
+        100,
+        100,
+    );
+    let closed = Arc::new(AtomicBool::new(false));
+    let close = closed.clone();
+    let (before_count, resume_count) = indexed.pause_next_read(archive_namespace.clone(), false);
+    let opening_target = target.clone();
+    let opening_observations = observations.clone();
+    let opening = tokio::spawn(async move {
+        MultiLayerOplog::new(
+            opening_target,
+            AgentMode::Durable,
+            writer,
+            service,
+            Box::new(move || {
+                close.store(true, Ordering::Release);
+            }),
+            None,
+            fingerprint,
+            Some(&opening_observations),
+        )
+        .await
+    });
+    before_count.await.unwrap();
+    indexed
+        .inner
+        .delete(
+            "test",
+            "remove",
+            primary_namespace.clone(),
+            &target.storage_key(),
+        )
+        .await
+        .unwrap();
+    let (after_count, resume_watermarks) = indexed.pause_next_read(archive_namespace, true);
+    resume_count.send(()).unwrap();
+    after_count.await.unwrap();
+    // Restore exactly the first observation before the watermark reads. Only COUNT can retain
+    // the intervening absence; comparing the acquisition and final snapshots misses it.
+    indexed
+        .inner
+        .append(
+            "test",
+            "restore",
+            "entry",
+            primary_namespace,
+            &target.storage_key(),
+            1,
+            serialize(&initial).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    resume_watermarks.send(()).unwrap();
+    let error = opening
+        .await
+        .unwrap()
+        .expect_err("an invalidated initialization must expose no owner");
+    assert!(OplogReadAttempt::is_invalidated_error(&error));
+    assert!(!observations.is_stable());
+    assert!(closed.load(Ordering::Acquire));
+}
+
+#[test]
 async fn cold_never_sealed_load_and_loaded_append_keep_storage_call_budgets() {
     let indexed = Arc::new(ReadCountingIndexedStorage::new());
     let blobs = Arc::new(ReadCountingBlobStorage::new());
@@ -2660,14 +3213,22 @@ async fn cold_never_sealed_load_and_loaded_append_keep_storage_call_budgets() {
         .begin_read_attempt(&target, Some(AgentMode::Durable))
         .await
         .unwrap();
+    assert!(!attempt.is_selected());
+    assert_eq!(indexed.reads(), 0);
+    assert!(indexed.lifecycle_calls.lock().unwrap().is_empty());
+    assert_eq!(blobs.reads(), 0);
+    assert_eq!(
+        attempt
+            .get_last_index(&service, &target, AgentMode::Durable)
+            .await
+            .unwrap(),
+        OplogIndex::INITIAL
+    );
     assert!(attempt.is_present());
     assert_eq!(indexed.reads(), 1);
-    assert_eq!(
-        indexed.lifecycle_calls.lock().unwrap().as_slice(),
-        ["observe_agent", "observe_agent"]
-    );
-    assert_eq!(blobs.reads(), 1);
-    assert_eq!(blobs.seal_lists().len(), 1);
+    assert!(indexed.lifecycle_calls.lock().unwrap().is_empty());
+    assert_eq!(blobs.reads(), 0);
+    assert!(blobs.seal_lists().is_empty());
     let mut lifecycle = service.lock_lifecycle(&target.agent_id).await;
     lifecycle.set_read_attempt(Some(Arc::new(attempt)));
     let writer = service
@@ -2687,14 +3248,9 @@ async fn cold_never_sealed_load_and_loaded_append_keep_storage_call_budgets() {
     assert_eq!(indexed.reads(), 2);
     assert_eq!(
         indexed.lifecycle_calls.lock().unwrap().as_slice(),
-        [
-            "observe_agent",
-            "observe_agent",
-            "set_key_epoch",
-            "observe_agent",
-        ]
+        ["claim_key_epoch"]
     );
-    assert_eq!(blobs.reads(), 1);
+    assert_eq!(blobs.reads(), 0);
 
     indexed.reset();
     indexed.lifecycle_calls.lock().unwrap().clear();
@@ -5628,8 +6184,11 @@ async fn durable_stream_producer_recovers_from_sqlite_storage_restart(_tracing: 
         entity_parent_start_index: None,
     };
 
-    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> =
-        Arc::new(SqliteIndexedStorage::configured(&config).await.unwrap());
+    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> = Arc::new(
+        SqliteIndexedStorage::configured(&config, 3, 3)
+            .await
+            .unwrap(),
+    );
     let service = PrimaryOplogService::new(
         indexed_storage,
         blob_storage.clone(),
@@ -5684,8 +6243,11 @@ async fn durable_stream_producer_recovers_from_sqlite_storage_restart(_tracing: 
     drop(producer);
     drop(service);
 
-    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> =
-        Arc::new(SqliteIndexedStorage::configured(&config).await.unwrap());
+    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> = Arc::new(
+        SqliteIndexedStorage::configured(&config, 3, 3)
+            .await
+            .unwrap(),
+    );
     let restarted_service = PrimaryOplogService::new(
         indexed_storage,
         blob_storage,
@@ -13034,8 +13596,11 @@ async fn concurrent_get_or_open_does_not_cause_unique_key_violation(_tracing: &T
         max_connections: 10,
         foreign_keys: false,
     };
-    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> =
-        Arc::new(SqliteIndexedStorage::configured(&config).await.unwrap());
+    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> = Arc::new(
+        SqliteIndexedStorage::configured(&config, 3, 3)
+            .await
+            .unwrap(),
+    );
     let blob_storage = Arc::new(InMemoryBlobStorage::new());
     let oplog_service = Arc::new(
         PrimaryOplogService::new(
@@ -14723,8 +15288,11 @@ async fn fencing_oplog_service(tempdir: &tempfile::TempDir, name: &str) -> Prima
         max_connections: 4,
         foreign_keys: false,
     };
-    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> =
-        Arc::new(SqliteIndexedStorage::configured(&config).await.unwrap());
+    let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> = Arc::new(
+        SqliteIndexedStorage::configured(&config, 3, 3)
+            .await
+            .unwrap(),
+    );
     PrimaryOplogService::new(
         indexed_storage,
         Arc::new(InMemoryBlobStorage::new()),
@@ -15845,7 +16413,11 @@ async fn archive_storages(
         ("in-memory", Arc::new(InMemoryIndexedStorage::new())),
         (
             "sqlite",
-            Arc::new(SqliteIndexedStorage::configured(&config).await.unwrap()),
+            Arc::new(
+                SqliteIndexedStorage::configured(&config, 3, 3)
+                    .await
+                    .unwrap(),
+            ),
         ),
     ]
 }
@@ -17520,4 +18092,383 @@ async fn discarding_one_stage_does_not_remove_another_stage() {
     other.add(OplogEntry::exited()).await.unwrap();
     other.commit(CommitLevel::Always).await.unwrap();
     assert_eq!(other.length().await.unwrap(), 2);
+}
+
+struct ReusableAcquisitionFixture {
+    indexed: Arc<ReadCountingIndexedStorage>,
+    blobs: Arc<ReadCountingBlobStorage>,
+    seal: Arc<SealService>,
+    shard: Arc<crate::services::shard::ShardServiceDefault>,
+    _scheduler: Arc<dyn crate::services::scheduler::SchedulerService>,
+    metadata: AgentMetadata,
+    service: MultiLayerOplogService,
+    writer: Arc<dyn Oplog>,
+}
+
+impl ReusableAcquisitionFixture {
+    async fn new() -> Self {
+        use crate::services::golem_config::OplogConfig;
+        use crate::storage::keyvalue::memory::InMemoryKeyValueStorage;
+
+        let indexed = Arc::new(ReadCountingIndexedStorage::new());
+        let blobs = Arc::new(ReadCountingBlobStorage::new());
+        let shard = Arc::new(crate::services::shard::ShardServiceDefault::new());
+        Self::register(&shard, 6);
+        let scheduler: Arc<dyn crate::services::scheduler::SchedulerService> =
+            Arc::new(TestSealScheduler);
+        let seal = Arc::new(SealService::new(
+            indexed.clone(),
+            blobs.clone(),
+            Arc::new(InMemoryKeyValueStorage::new()),
+            shard.clone(),
+            Arc::downgrade(&scheduler),
+            OplogConfig {
+                indexed_storage_layers: 2,
+                blob_storage_layers: 1,
+                ..Default::default()
+            },
+            RetryConfig::default(),
+        ));
+        let service = Self::service(indexed.clone(), blobs.clone(), seal.clone()).await;
+        let mut metadata = make_agent_metadata(
+            AgentId::from_parts(7, 21250),
+            AccountId::new(),
+            EnvironmentId::new(),
+        );
+        metadata.last_known_status.oplog_idx = OplogIndex::INITIAL;
+        let target = metadata.owned_agent_id();
+        let writer = service
+            .create_fresh(
+                &mut service.lock_lifecycle(&target.agent_id).await,
+                &target,
+                AgentMode::Durable,
+                create_test_entry(
+                    target.agent_id,
+                    AgentMode::Durable,
+                    ComponentRevision::INITIAL,
+                    target.environment_id,
+                    metadata.created_by,
+                    metadata.fingerprint.0,
+                ),
+                metadata.clone(),
+                default_last_known_status(),
+                default_execution_status(AgentMode::Durable),
+                Some(ShardEpoch(6)),
+            )
+            .await
+            .unwrap();
+        Self {
+            indexed,
+            blobs,
+            seal,
+            shard,
+            _scheduler: scheduler,
+            metadata,
+            service,
+            writer,
+        }
+    }
+
+    fn register(shard: &crate::services::shard::ShardServiceDefault, epoch: u64) {
+        use crate::services::shard::ShardService;
+        use golem_common::model::{ShardId, ShardLeaseClock, ShardLeaseRevision};
+        shard.register(
+            1,
+            &std::collections::HashMap::from([(ShardId::new(0), ShardEpoch(epoch))]),
+            Some(ShardLeaseClock {
+                sent_at: Instant::now(),
+                wall_anchor: std::time::SystemTime::now(),
+                ttl: Duration::from_secs(60),
+            }),
+            ShardLeaseRevision {
+                incarnation: Uuid::from_u128(21250),
+                number: epoch,
+            },
+            std::num::NonZeroUsize::MIN,
+        );
+    }
+
+    async fn service(
+        indexed: Arc<ReadCountingIndexedStorage>,
+        blobs: Arc<ReadCountingBlobStorage>,
+        seal: Arc<SealService>,
+    ) -> MultiLayerOplogService {
+        let primary = Arc::new(
+            PrimaryOplogService::new(
+                indexed.clone(),
+                blobs.clone(),
+                100,
+                100,
+                1024,
+                32,
+                RetryConfig::default(),
+            )
+            .await,
+        );
+        let service = MultiLayerOplogService::new(
+            primary,
+            nev![
+                Arc::new(CompressedOplogArchiveService::new(
+                    indexed.clone(),
+                    1,
+                    RetryConfig::default()
+                )) as Arc<dyn OplogArchiveService>,
+                Arc::new(BlobOplogArchiveService::new(
+                    blobs,
+                    indexed,
+                    0,
+                    RetryConfig::default()
+                )) as Arc<dyn OplogArchiveService>,
+            ],
+            100,
+            100,
+        );
+        service.set_seal_service(seal);
+        service
+    }
+
+    async fn pin_attempt(&self, lifecycle: &OplogLifecycleGuard) -> Arc<OplogReadAttempt> {
+        let target = self.metadata.owned_agent_id();
+        let pin = self
+            .service
+            .pin_reusable(lifecycle, &target.agent_id, ShardEpoch(6))
+            .await
+            .unwrap();
+        Arc::new(
+            self.seal
+                .begin_creation_read_attempt(
+                    &target,
+                    AgentMode::Durable,
+                    AcquisitionReadOwnership::Reusable(pin),
+                )
+                .await
+                .unwrap(),
+        )
+    }
+
+    async fn open(
+        &self,
+        lifecycle: &mut OplogLifecycleGuard,
+    ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
+        self.service
+            .open(
+                lifecycle,
+                &self.metadata.owned_agent_id(),
+                AgentMode::Durable,
+                None,
+                self.metadata.clone(),
+                default_last_known_status(),
+                default_execution_status(AgentMode::Durable),
+                Some(ShardEpoch(6)),
+            )
+            .await
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn reusable_acquisition_pins_outer_cache_handle_without_a_claim() {
+    let f = ReusableAcquisitionFixture::new().await;
+    let target = f.metadata.owned_agent_id();
+    let mut lifecycle = f.service.lock_lifecycle(&target.agent_id).await;
+    f.indexed.lifecycle_calls.lock().unwrap().clear();
+    f.blobs.reset();
+    let attempt = f.pin_attempt(&lifecycle).await;
+    assert!(attempt.validate_reusable(&lifecycle).await);
+    assert_eq!(
+        attempt
+            .get_last_index(&f.service, &target, AgentMode::Durable)
+            .await
+            .unwrap(),
+        OplogIndex::INITIAL
+    );
+    lifecycle.set_read_attempt(Some(attempt.clone()));
+    let reused = f.open(&mut lifecycle).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&reused, &f.writer),
+        "activation must retain the cached outer wrapper"
+    );
+    assert!(f.indexed.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(f.blobs.seal_lists().is_empty());
+    assert!(
+        f.service
+            .pin_reusable(&lifecycle, &target.agent_id, ShardEpoch(5))
+            .await
+            .is_none()
+    );
+    assert!(
+        f.service
+            .pin_reusable(&lifecycle, &target.agent_id, ShardEpoch(7))
+            .await
+            .is_none()
+    );
+    drop(lifecycle);
+    let lifecycle = f.service.lock_lifecycle(&target.agent_id).await;
+    assert!(
+        !attempt.validate_reusable(&lifecycle).await,
+        "relocking cannot extend a pin"
+    );
+    drop(lifecycle);
+    f.writer.stop_and_wait().await.unwrap();
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn reusable_acquisition_retirement_invalidates_and_claimed_retry_reads_seal() {
+    let f = ReusableAcquisitionFixture::new().await;
+    let target = f.metadata.owned_agent_id();
+    let mut lifecycle = f.service.lock_lifecycle(&target.agent_id).await;
+    let attempt = f.pin_attempt(&lifecycle).await;
+    let namespace = IndexedStorageNamespace::OpLog {
+        owned_agent_id: target.clone(),
+        agent_mode: AgentMode::Durable,
+    };
+    let (started, resume) = f.indexed.pause_next_read(namespace, true);
+    let (read, ()) = tokio::join!(
+        attempt.get_last_index(&f.service, &target, AgentMode::Durable),
+        async {
+            started.await.unwrap();
+            f.writer.retire();
+            resume.send(()).unwrap();
+        },
+    );
+    read.unwrap();
+    assert!(!attempt.validate_reusable(&lifecycle).await);
+    lifecycle.set_read_attempt(Some(attempt));
+    let error = f
+        .open(&mut lifecycle)
+        .await
+        .expect_err("retirement must not construct from an unclaimed read");
+    assert!(OplogReadAttempt::is_invalidated_error(&error));
+    lifecycle.set_read_attempt(None);
+
+    // A fresh local owner archives the entries and publishes a seal before the retry.
+    let replacement = f.open(&mut lifecycle).await.unwrap();
+    MultiLayerOplog::try_archive_blocking(&replacement)
+        .await
+        .unwrap();
+    MultiLayerOplog::try_archive_blocking(&replacement)
+        .await
+        .unwrap();
+    let pending = f
+        .seal
+        .prepare(f.metadata.clone(), ShardEpoch(6))
+        .await
+        .unwrap()
+        .unwrap();
+    replacement.retire();
+    f.seal.remove_moved_copies(&pending).await.unwrap();
+    assert!(f.seal.release(&pending).await.unwrap());
+    f.indexed.lifecycle_calls.lock().unwrap().clear();
+    f.indexed.reset();
+    f.blobs.reset();
+    let claim = f
+        .seal
+        .claim_for_acquisition(&target, AgentMode::Durable, ShardEpoch(6))
+        .await
+        .unwrap();
+    assert_eq!(f.indexed.reads(), 0, "claim precedes the bound read");
+    let retry = f
+        .seal
+        .begin_creation_read_attempt(
+            &target,
+            AgentMode::Durable,
+            AcquisitionReadOwnership::Claimed(claim),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retry
+            .get_last_index(&f.service, &target, AgentMode::Durable)
+            .await
+            .unwrap(),
+        OplogIndex::INITIAL
+    );
+    assert_eq!(
+        retry.record().unwrap().writer_nonce,
+        pending.record.writer_nonce
+    );
+    assert_eq!(
+        f.indexed.lifecycle_calls.lock().unwrap().first(),
+        Some(&"claim_key_epoch")
+    );
+    assert!(!f.blobs.seal_lists().is_empty());
+    f.seal
+        .remove_inserted_claim(&target, retry.take_claim().await.unwrap())
+        .await
+        .unwrap();
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn reusable_acquisition_stale_local_handle_cannot_modify_a_newer_seal() {
+    let f = ReusableAcquisitionFixture::new().await;
+    let target = f.metadata.owned_agent_id();
+    let mut lifecycle = f.service.lock_lifecycle(&target.agent_id).await;
+    let attempt = f.pin_attempt(&lifecycle).await;
+    ReusableAcquisitionFixture::register(&f.shard, 7);
+    let higher =
+        ReusableAcquisitionFixture::service(f.indexed.clone(), f.blobs.clone(), f.seal.clone())
+            .await;
+    let current = higher
+        .open(
+            &mut higher.lock_lifecycle(&target.agent_id).await,
+            &target,
+            AgentMode::Durable,
+            None,
+            f.metadata.clone(),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Durable),
+            Some(ShardEpoch(7)),
+        )
+        .await
+        .unwrap();
+    MultiLayerOplog::try_archive_blocking(&current)
+        .await
+        .unwrap();
+    MultiLayerOplog::try_archive_blocking(&current)
+        .await
+        .unwrap();
+    let pending = f
+        .seal
+        .prepare(f.metadata.clone(), ShardEpoch(7))
+        .await
+        .unwrap()
+        .unwrap();
+    current.retire();
+    f.seal.remove_moved_copies(&pending).await.unwrap();
+    assert!(f.seal.release(&pending).await.unwrap());
+    f.blobs.reset();
+    assert!(
+        attempt
+            .get_last_index(&f.service, &target, AgentMode::Durable)
+            .await
+            .is_err()
+    );
+    assert!(!attempt.validate_reusable(&lifecycle).await);
+    assert!(
+        f.blobs.seal_lists().is_empty(),
+        "an unclaimed pin must retry before selecting a seal"
+    );
+    // The local E handle has not observed E'. Its next append must discover the missing fence.
+    f.writer.add(OplogEntry::suspend()).await.unwrap();
+    assert!(matches!(
+        f.writer.commit(CommitLevel::Always).await,
+        Err(OplogError::Fenced(_))
+    ));
+    assert!(!attempt.validate_reusable(&lifecycle).await);
+    lifecycle.set_read_attempt(Some(attempt));
+    assert!(OplogReadAttempt::is_invalidated_error(
+        &f.open(&mut lifecycle).await.unwrap_err()
+    ));
+    assert_eq!(
+        f.seal
+            .record_in_mode(&target, AgentMode::Durable)
+            .await
+            .unwrap()
+            .unwrap()
+            .writer_nonce,
+        pending.record.writer_nonce
+    );
+    f.writer.stop_and_wait().await.unwrap();
 }

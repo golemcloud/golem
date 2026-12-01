@@ -139,6 +139,7 @@ async fn durable_websocket_two_receive_interruption(
             idempotency_key: None,
             exclusive: false,
         },
+        Some(AgentMode::Durable),
     )
     .await?;
     let mut peer = Peer::start().await?;
@@ -438,6 +439,7 @@ async fn pending_reader_lock(
             &key,
             "receive_lock_contention",
         ),
+        Some(mode),
     )
     .await?;
     let mut peer = Peer::start().await?;
@@ -841,6 +843,7 @@ async fn durable_websocket_two_receives_with_second_frame_timeout(
             idempotency_key: None,
             exclusive: false,
         },
+        Some(AgentMode::Durable),
     )
     .await?;
     let mut peer = Peer::start().await?;

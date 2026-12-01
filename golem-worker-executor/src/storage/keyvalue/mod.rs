@@ -354,6 +354,16 @@ pub trait KeyValueStorage: Debug {
         value: &[u8],
     ) -> Result<(), KeyValueStorageError>;
 
+    async fn set_contains(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: KeyValueStorageNamespace,
+        key: &str,
+        value: &[u8],
+    ) -> Result<bool, KeyValueStorageError>;
+
     async fn members_of_set(
         &self,
         svc_name: &'static str,
@@ -877,6 +887,27 @@ impl<'a, S: ?Sized + KeyValueStorage> LabelledEntityKeyValueStorage<'a, S> {
         let serialized = serialize(value)?;
         self.storage
             .remove_from_set(
+                self.svc_name,
+                self.api_name,
+                self.entity_name,
+                namespace,
+                key,
+                &serialized,
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn set_contains<V: BinarySerializer>(
+        &self,
+        namespace: KeyValueStorageNamespace,
+        key: &str,
+        value: &V,
+    ) -> Result<bool, String> {
+        self.record("set_contains");
+        let serialized = serialize(value)?;
+        self.storage
+            .set_contains(
                 self.svc_name,
                 self.api_name,
                 self.entity_name,

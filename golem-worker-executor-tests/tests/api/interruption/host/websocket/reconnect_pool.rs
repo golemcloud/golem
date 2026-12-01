@@ -268,6 +268,7 @@ async fn pending_reconnect(
             idempotency_key: None,
             exclusive: false,
         },
+        Some(AgentMode::Durable),
     )
     .await?;
     let pool = worker.websocket_connection_pool();

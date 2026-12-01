@@ -676,6 +676,22 @@ return 1
         )
     }
 
+    pub async fn sismember<R, K, V>(&self, key: K, member: V) -> RedisResult<R>
+    where
+        R: FromValue,
+        K: AsRef<str>,
+        V: TryInto<Value> + Send,
+        V::Error: Into<RedisError> + Send,
+    {
+        self.ensure_connected().await?;
+        let start = Instant::now();
+        self.record(
+            start,
+            "SISMEMBER",
+            self.pool.sismember(self.prefixed_key(key), member).await,
+        )
+    }
+
     pub async fn set<R, K, V>(
         &self,
         key: K,

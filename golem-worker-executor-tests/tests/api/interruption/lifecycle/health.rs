@@ -1,6 +1,7 @@
 use super::*;
 use golem_common::model::InterruptKind;
 use golem_common::model::Timestamp;
+use golem_common::model::agent::AgentMode;
 use golem_worker_executor::services::UsesAllDeps;
 use golem_worker_executor::worker::Worker;
 use golem_worker_executor_test_utils::callers;
@@ -93,6 +94,11 @@ async fn unavailable_registry_policy_stops_pending_tcp_as_infrastructure_failure
                 &key,
                 "tcp_collect_p3",
             ),
+            Some(if ephemeral {
+                AgentMode::Ephemeral
+            } else {
+                AgentMode::Durable
+            }),
         )
         .await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

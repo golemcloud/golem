@@ -386,6 +386,7 @@ async fn pending_input(
             &key,
             operation.method(),
         ),
+        Some(mode),
     )
     .await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

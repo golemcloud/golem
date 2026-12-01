@@ -118,75 +118,72 @@ impl WorkerService for DefaultWorkerService {
             .seal_service()
             .filter(|seal| seal.enabled());
 
-        let present = || async {
-            let identity = match attempt {
-                Some(attempt) => {
-                    self.resolve_attempt_agent_identity(owned_agent_id, attempt)
-                        .await?
-                }
-                None => self.resolve_present_agent_identity(owned_agent_id).await?,
-            };
-            let Some(identity) = identity else {
-                return Ok(None);
-            };
-            let agent_mode = identity.agent_mode;
-            let resolved_fingerprint = identity.fingerprint;
-            let initial_oplog_entry = Some((OplogIndex::INITIAL, identity.create_entry));
+        let present =
+            async |identity: Option<ResolvedAgentIdentity>,
+                   read_context: Option<crate::services::oplog::OplogReadContext<'_>>| {
+                let Some(identity) = identity else {
+                    return Ok(None);
+                };
+                let agent_mode = identity.agent_mode;
+                let resolved_fingerprint = identity.fingerprint;
+                let initial_oplog_entry = Some((OplogIndex::INITIAL, identity.create_entry));
 
-            debug!("Found initial oplog entry for worker: {initial_oplog_entry:?}");
+                debug!("Found initial oplog entry for worker: {initial_oplog_entry:?}");
 
-            match initial_oplog_entry {
-                None => Ok(None),
-                Some((
-                    _,
-                    OplogEntry::Create {
-                        timestamp,
-                        parameters,
-                    },
-                )) => {
-                    let golem_common::model::oplog::CreateParameters {
-                        agent_id,
-                        component_id,
-                        agent_type_name,
-                        canonical_key,
-                        constructor_parameters,
-                        owner_kind,
-                        agent_mode: persisted_agent_mode,
-                        component_revision,
-                        env,
-                        environment_id,
-                        created_by,
-                        parent,
-                        component_size,
-                        initial_total_linear_memory_size,
-                        initial_active_plugins,
-                        local_agent_config,
-                        instance_id,
-                        create_request,
-                        never_live,
-                        standalone_tool,
-                    } = *parameters;
-                    debug_assert_eq!(persisted_agent_mode, agent_mode);
-                    debug_assert_eq!(AgentFingerprint(instance_id), resolved_fingerprint);
-                    let agent_mode = persisted_agent_mode;
-                    let component_metadata = self
-                        .component_service
-                        .get_metadata(component_id, Some(component_revision))
-                        .await
-                        .map_or_else(
-                            |e| match e {
-                                WorkerExecutorError::ComponentNotFound { .. } => Ok(None),
-                                other => Err(other),
-                            },
-                            |v| Ok(Some(v)),
-                        )
-                        .unwrap_or_else(|err| {
-                            panic!("failed to get component metadata for {owned_agent_id}: {err}")
-                        });
-                    let Some(component_metadata) = component_metadata else {
-                        return Ok(None);
-                    };
-                    let config = local_agent_config
+                match initial_oplog_entry {
+                    None => Ok(None),
+                    Some((
+                        _,
+                        OplogEntry::Create {
+                            timestamp,
+                            parameters,
+                        },
+                    )) => {
+                        let golem_common::model::oplog::CreateParameters {
+                            agent_id,
+                            component_id,
+                            agent_type_name,
+                            canonical_key,
+                            constructor_parameters,
+                            owner_kind,
+                            agent_mode: persisted_agent_mode,
+                            component_revision,
+                            env,
+                            environment_id,
+                            created_by,
+                            parent,
+                            component_size,
+                            initial_total_linear_memory_size,
+                            initial_active_plugins,
+                            local_agent_config,
+                            instance_id,
+                            create_request,
+                            never_live,
+                            standalone_tool,
+                        } = *parameters;
+                        debug_assert_eq!(persisted_agent_mode, agent_mode);
+                        debug_assert_eq!(AgentFingerprint(instance_id), resolved_fingerprint);
+                        let agent_mode = persisted_agent_mode;
+                        let component_metadata = self
+                            .component_service
+                            .get_metadata(component_id, Some(component_revision))
+                            .await
+                            .map_or_else(
+                                |e| match e {
+                                    WorkerExecutorError::ComponentNotFound { .. } => Ok(None),
+                                    other => Err(other),
+                                },
+                                |v| Ok(Some(v)),
+                            )
+                            .unwrap_or_else(|err| {
+                                panic!(
+                                    "failed to get component metadata for {owned_agent_id}: {err}"
+                                )
+                            });
+                        let Some(component_metadata) = component_metadata else {
+                            return Ok(None);
+                        };
+                        let config = local_agent_config
                         .into_iter()
                         .map(|lac| {
                             lac.enrich_with_type(
@@ -202,71 +199,72 @@ impl WorkerService for DefaultWorkerService {
                             )
                         });
 
-                    let initial_worker_metadata = AgentMetadata {
-                        agent_id,
-                        component_id,
-                        agent_type_name,
-                        canonical_key,
-                        constructor_parameters,
-                        owner_kind,
-                        env,
-                        config,
-                        environment_id,
-                        created_by,
-                        created_by_email: component_metadata.account_email,
-                        created_at: timestamp,
-                        parent,
-                        last_known_status: AgentStatusRecord {
-                            component_revision,
-                            component_revision_for_replay: component_revision,
-                            component_size,
-                            total_linear_memory_size: initial_total_linear_memory_size,
-                            active_plugins: initial_active_plugins,
-                            invocation_results: self.config.invocation_results.membership(),
-                            export_fork_admissions: golem_common::model::ExportForkAdmissions {
-                                owner_fingerprint: Some(AgentFingerprint(instance_id)),
-                                ..Default::default()
+                        let initial_worker_metadata = AgentMetadata {
+                            agent_id,
+                            component_id,
+                            agent_type_name,
+                            canonical_key,
+                            constructor_parameters,
+                            owner_kind,
+                            env,
+                            config,
+                            environment_id,
+                            created_by,
+                            created_by_email: component_metadata.account_email,
+                            created_at: timestamp,
+                            parent,
+                            last_known_status: AgentStatusRecord {
+                                component_revision,
+                                component_revision_for_replay: component_revision,
+                                component_size,
+                                total_linear_memory_size: initial_total_linear_memory_size,
+                                active_plugins: initial_active_plugins,
+                                invocation_results: self.config.invocation_results.membership(),
+                                export_fork_admissions: golem_common::model::ExportForkAdmissions {
+                                    owner_fingerprint: Some(AgentFingerprint(instance_id)),
+                                    ..Default::default()
+                                },
+                                agent_mode,
+                                never_live,
+                                ..AgentStatusRecord::default()
                             },
+                            fingerprint: AgentFingerprint(instance_id),
                             agent_mode,
-                            never_live,
-                            ..AgentStatusRecord::default()
-                        },
-                        fingerprint: AgentFingerprint(instance_id),
-                        agent_mode,
-                        create_request,
-                        standalone_tool,
-                    };
+                            create_request,
+                            standalone_tool,
+                        };
 
-                    let fingerprint = AgentFingerprint(instance_id);
-                    let last_known_status = match self
-                        .read_cached_status(owned_agent_id, fingerprint)
-                        .await?
-                    {
-                        Some(mut status) => {
-                            // `agent_mode` is `#[transient]` and therefore not part of the status
-                            // blob; restore it from the authoritative value resolved above so the
-                            // returned record carries the correct mode instead of the `Durable`
-                            // deserialization default.
-                            status.agent_mode = agent_mode;
-                            Some(status)
-                        }
-                        // No cached status (cache miss, missing for ephemeral workers, or stale
-                        // format) -> recompute from oplog, preferring to fold forward from the clean
-                        // checkpoint (if any) over a full re-read.
-                        None => {
-                            // Acquisition folds freshness separately and retains this persisted
-                            // baseline for publication. A recomputed status is not that baseline.
-                            if attempt.is_some() {
-                                return Ok(Some(GetWorkerMetadataResult {
-                                    initial_worker_metadata,
-                                    last_known_status: None,
-                                }));
+                        let fingerprint = AgentFingerprint(instance_id);
+                        let last_known_status = match self
+                            .read_cached_status(owned_agent_id, fingerprint)
+                            .await?
+                        {
+                            Some(mut status) => {
+                                // `agent_mode` is `#[transient]` and therefore not part of the status
+                                // blob; restore it from the authoritative value resolved above so the
+                                // returned record carries the correct mode instead of the `Durable`
+                                // deserialization default.
+                                status.agent_mode = agent_mode;
+                                Some(status)
                             }
-                            let last_known_status = calculate_last_known_status_with_checkpoint_reader(
+                            // No cached status (cache miss, missing for ephemeral workers, or stale
+                            // format) -> recompute from oplog, preferring to fold forward from the clean
+                            // checkpoint (if any) over a full re-read.
+                            None => {
+                                // Acquisition folds freshness separately and retains this persisted
+                                // baseline for publication. A recomputed status is not that baseline.
+                                if attempt.is_some() {
+                                    return Ok(Some(GetWorkerMetadataResult {
+                                        initial_worker_metadata,
+                                        last_known_status: None,
+                                    }));
+                                }
+                                let last_known_status = calculate_last_known_status_with_checkpoint_reader(
                             self,
                             owned_agent_id,
                             agent_mode,
                             None,
+                            read_context,
                             || async {
                                 // The checkpoint is only a fold baseline: a read failure here
                                 // costs a full recompute, not correctness, and the function has
@@ -284,55 +282,61 @@ impl WorkerService for DefaultWorkerService {
                         )
                         .await;
 
-                            let last_known_status = match last_known_status {
-                                Ok(Some(status)) => status,
-                                Ok(None) => return Ok(None),
-                                Err(error) => {
-                                    tracing::error!(
-                                        agent_id = %owned_agent_id,
-                                        %error,
-                                        "Failed to recompute cold worker status"
-                                    );
-                                    // The Create entry still proves the worker exists. Leave status
-                                    // unresolved so typed reconstruction callers report the failure,
-                                    // rather than treating a corrupt status payload as a missing worker.
-                                    return Ok(Some(GetWorkerMetadataResult {
-                                        initial_worker_metadata,
-                                        last_known_status: None,
-                                    }));
-                                }
-                            };
+                                let last_known_status = match last_known_status {
+                                    Ok(Some(status)) => status,
+                                    Ok(None) => return Ok(None),
+                                    Err(error) => {
+                                        tracing::error!(
+                                            agent_id = %owned_agent_id,
+                                            %error,
+                                            "Failed to recompute cold worker status"
+                                        );
+                                        // The Create entry still proves the worker exists. Leave status
+                                        // unresolved so typed reconstruction callers report the failure,
+                                        // rather than treating a corrupt status payload as a missing worker.
+                                        return Ok(Some(GetWorkerMetadataResult {
+                                            initial_worker_metadata,
+                                            last_known_status: None,
+                                        }));
+                                    }
+                                };
 
-                            // Enabled sealing leaves cache publication to the live status actor:
-                            // a cold reader's dispatched writes could outlive seal cleanup.
-                            if seal.is_none() {
-                                if agent_mode != AgentMode::Ephemeral {
-                                    self.clear_invocation_result_index(owned_agent_id, fingerprint)
+                                // Enabled sealing leaves cache publication to the live status actor:
+                                // a cold reader's dispatched writes could outlive seal cleanup.
+                                if seal.is_none() {
+                                    if agent_mode != AgentMode::Ephemeral {
+                                        self.clear_invocation_result_index(
+                                            owned_agent_id,
+                                            fingerprint,
+                                        )
                                         .await?;
+                                    }
+                                    self.write_cached_status(
+                                        owned_agent_id,
+                                        fingerprint,
+                                        None,
+                                        last_known_status.clone(),
+                                    )
+                                    .await?;
                                 }
-                                self.write_cached_status(
-                                    owned_agent_id,
-                                    fingerprint,
-                                    None,
-                                    last_known_status.clone(),
-                                )
-                                .await?;
+
+                                Some(last_known_status)
                             }
+                        };
 
-                            Some(last_known_status)
-                        }
-                    };
-
-                    Ok(Some(GetWorkerMetadataResult {
-                        initial_worker_metadata,
-                        last_known_status,
-                    }))
+                        Ok(Some(GetWorkerMetadataResult {
+                            initial_worker_metadata,
+                            last_known_status,
+                        }))
+                    }
+                    Some(_) => panic!("Encountered malformed oplog without create oplog entry"),
                 }
-                Some(_) => panic!("Encountered malformed oplog without create oplog entry"),
-            }
-        };
+            };
         if let Some(attempt) = attempt {
             attempt.assert_id(owned_agent_id);
+            let identity = self
+                .resolve_attempt_agent_identity(owned_agent_id, attempt)
+                .await?;
             if attempt.is_absent() {
                 return Ok(None);
             }
@@ -343,14 +347,32 @@ impl WorkerService for DefaultWorkerService {
                     initial_worker_metadata: metadata,
                 }));
             }
-            return present().await;
+            return present(
+                identity,
+                Some(crate::services::oplog::OplogReadContext::Attempt(attempt)),
+            )
+            .await;
         }
         if let Some(seal) = &seal {
             return seal
                 .read_with_authority(
                     owned_agent_id,
                     None,
-                    present,
+                    |observation| {
+                        let present = &present;
+                        async move {
+                            let identity = self
+                                .resolve_present_agent_identity(owned_agent_id, Some(&observation))
+                                .await?;
+                            present(
+                                identity,
+                                Some(crate::services::oplog::OplogReadContext::Observed(
+                                    &observation,
+                                )),
+                            )
+                            .await
+                        }
+                    },
                     |record| async move {
                         let metadata = record.metadata;
                         Ok(Some(GetWorkerMetadataResult {
@@ -363,7 +385,12 @@ impl WorkerService for DefaultWorkerService {
                 )
                 .await;
         }
-        present().await
+        present(
+            self.resolve_present_agent_identity(owned_agent_id, None)
+                .await?,
+            None,
+        )
+        .await
     }
 
     async fn get_running_workers_in_shards(
@@ -539,25 +566,29 @@ impl WorkerService for DefaultWorkerService {
         }
         let assignment = self.shard_service.current_assignment()?;
         let shard_id = ShardId::from_agent_id(&id.agent_id, assignment.number_of_shards);
-        let has_running_member = || async {
-            let members: Vec<RunningWorker> = self
-                .key_value_storage
+        let has_running_member = async |fingerprint| {
+            self.key_value_storage
                 .with_entity("worker", "seal_running_workers", "agent_id")
-                .members_of_set(
+                .set_contains(
                     KeyValueStorageNamespace::RunningWorkers,
                     &Self::running_in_shard_key(&shard_id),
+                    &RunningWorker {
+                        owned_agent_id: id.clone(),
+                        fingerprint,
+                    },
                 )
                 .await
-                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-            Ok::<_, WorkerExecutorError>(members.iter().any(|member| member.owned_agent_id == id))
+                .map_err(WorkerExecutorError::runtime)
         };
-        if has_running_member().await? {
+        if has_running_member(metadata.fingerprint).await? {
             return Ok(None);
         }
         let Some(metadata) = retire.await? else {
             return Ok(None);
         };
-        if !seal_status_is_eligible(&metadata.last_known_status) || has_running_member().await? {
+        if !seal_status_is_eligible(&metadata.last_known_status)
+            || has_running_member(metadata.fingerprint).await?
+        {
             return Ok(None);
         }
         let Some(pending) = seal.prepare(metadata, epoch).await? else {

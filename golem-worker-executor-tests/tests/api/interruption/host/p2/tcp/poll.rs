@@ -171,6 +171,7 @@ async fn pending_block(
             &key,
             "tcp_input_block_p2",
         ),
+        Some(mode),
     )
     .await?;
     let (flushed, mut flushes) = tokio::sync::mpsc::unbounded_channel();

@@ -540,7 +540,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + UsesAllDeps<Ctx = Ctx> + Send + Sync + 
             } else {
                 CreateIntent::Existing
             },
-            None,
+            creates.then(|| AcquisitionAdmission::for_mode(resolved.agent_mode)),
         )
         .await
         .map(Some)

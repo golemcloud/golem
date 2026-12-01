@@ -78,21 +78,13 @@ pub(crate) async fn record_owning_epoch(
     agent_id: &AgentId,
     key: &str,
     shard_epoch: ShardEpoch,
-) -> Result<crate::storage::indexed::KeyEpochClaim, OplogFence> {
+) -> Result<crate::storage::indexed::EpochClaimToken, OplogFence> {
     let svc_name = epoch_record_service(&namespace);
     let outcome = retry_storage_op_fenceable(retry_config, "set_key_epoch", key, || {
         let namespace = namespace.clone();
         async move {
             indexed_storage
-                .set_key_epoch(
-                    svc_name,
-                    "set_key_epoch",
-                    namespace,
-                    key,
-                    shard_epoch,
-                    crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
-                    false,
-                )
+                .claim_key_epoch(svc_name, "set_key_epoch", namespace, key, shard_epoch)
                 .await
         }
     })

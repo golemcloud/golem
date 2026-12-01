@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::storage::retry_storage_op_result;
 use super::*;
 use crate::services::oplog::retention::OplogRetention;
+use crate::storage::indexed::AgentObservationSink;
 
 impl Debug for PrimaryOplogService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -107,7 +109,7 @@ impl PrimaryOplogService {
         api_name: &'static str,
         entry: &OplogEntry,
         shard_epoch: Option<ShardEpoch>,
-    ) {
+    ) -> Option<OplogFence> {
         let key = Self::oplog_key(owned_agent_id);
         let namespace = IndexedStorageNamespace::OpLog {
             owned_agent_id: owned_agent_id.clone(),
@@ -129,16 +131,17 @@ impl PrimaryOplogService {
             shard_epoch,
         )
         .await
-        .unwrap_or_else(|err| {
-            // Only a fence reaches here - every other permanent failure already panicked inside
-            // `retry_oplog_append`. Nothing more is written: `open` records the epoch again and,
-            // being refused there too, hands back an oplog that refuses every write.
+        .err()
+        .map(|err| {
+            // Every other permanent failure already panicked inside `retry_oplog_append`.
+            // Carry this refusal into the handle without claiming a released epoch again.
             warn!(
                 agent_id = %owned_agent_id,
                 error = %err,
                 "Initial oplog entry fenced: the shard has a new owner"
             );
-        });
+            OplogFence::refused(owned_agent_id.agent_id, err)
+        })
     }
 
     async fn open_with(
@@ -237,6 +240,35 @@ impl PrimaryOplogService {
             .last_id(namespace, key)
             .await?;
         Ok(OplogIndex::from_u64(last_id.unwrap_or_default()))
+    }
+
+    pub async fn try_get_last_index_from_storage_with_observation(
+        indexed_storage: &(dyn IndexedStorage + Send + Sync),
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        retry_config: &RetryConfig,
+        observation: Option<&AgentObservationSink>,
+    ) -> Result<OplogIndex, OplogReadError> {
+        let key = Self::oplog_key(owned_agent_id);
+        let ns_owner = owned_agent_id.clone();
+        Ok(OplogIndex::from_u64(
+            retry_primary_read(retry_config, "get_last_index", &key, || {
+                let ns = IndexedStorageNamespace::OpLog {
+                    owned_agent_id: ns_owner.clone(),
+                    agent_mode,
+                };
+                let key = key.clone();
+                async move {
+                    let api = indexed_storage.with_entity("oplog", "get_last_index", "entry");
+                    match observation {
+                        Some(observation) => api.last_id_observed(ns, &key, observation).await,
+                        None => api.last_id(ns, &key).await,
+                    }
+                }
+            })
+            .await?
+            .unwrap_or_default(),
+        ))
     }
 
     /// The agents of the storage keys that a scan of the environment returned. A key that is no
@@ -342,6 +374,15 @@ impl PrimaryOplogService {
 impl OplogService for PrimaryOplogService {
     async fn lock_lifecycle(&self, agent_id: &AgentId) -> OplogLifecycleGuard {
         self.oplogs.lock_lifecycle(agent_id).await
+    }
+
+    async fn pin_reusable(
+        &self,
+        lifecycle: &OplogLifecycleGuard,
+        agent_id: &AgentId,
+        epoch: ShardEpoch,
+    ) -> Option<super::super::PinnedReusableOplog> {
+        self.oplogs.pin_reusable(lifecycle, agent_id, epoch).await
     }
 
     fn set_seal_service(&self, service: Arc<super::super::SealService>) {
@@ -521,8 +562,14 @@ impl OplogService for PrimaryOplogService {
         // the initial append would then collide with it. If the claim is refused, this executor
         // has already lost the shard: it writes nothing, so whether the owner created the oplog
         // first is not its question, and `open` below hands back an oplog that refuses every write.
-        let mut inserted_claim = false;
-        let fence_at_create = match shard_epoch {
+        let mut reconciled_claim = match lifecycle.read_attempt() {
+            Some(attempt) => attempt.take_claim().await,
+            None => None,
+        };
+        let prepared_claim = reconciled_claim.is_some();
+        let mut pending_claim = None;
+        let mut fence_at_create = match shard_epoch {
+            Some(_) if prepared_claim => None,
             Some(epoch) => {
                 let claim = record_owning_epoch(
                     &*self.indexed_storage,
@@ -533,73 +580,112 @@ impl OplogService for PrimaryOplogService {
                     epoch,
                 )
                 .await;
-                inserted_claim = claim.as_ref().is_ok_and(|claim| {
-                    claim.change == crate::storage::indexed::KeyEpochChange::Inserted
-                });
-                claim.err()
+                match claim {
+                    Ok(claim) => {
+                        pending_claim = Some(claim);
+                        None
+                    }
+                    Err(fence) => Some(fence),
+                }
             }
             None => None,
         };
 
         if fence_at_create.is_none() {
-            if let Some(attempt) = lifecycle.read_attempt()
-                && let Some(service) = self.seal_service().filter(|service| service.enabled())
-                && (!attempt.is_absent()
-                    || !service
-                        .validate_read_attempt(owned_agent_id, attempt)
-                        .await
-                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?)
+            let service = self.seal_service().filter(|service| service.enabled());
+            let observation = lifecycle
+                .read_attempt()
+                .map(|attempt| attempt.observation.clone())
+                .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
+            let already_exists: bool = if let Some(claim) =
+                pending_claim.filter(|_| service.is_some())
             {
-                return Err(super::super::OplogReadAttempt::invalidated());
-            }
-            if lifecycle.read_attempt().is_none()
-                && let Some(service) = self.seal_service().filter(|service| service.enabled())
-                && matches!(
-                    service
-                        .state(owned_agent_id)
-                        .await
-                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?,
-                    super::super::seal::AgentSealState::Present
-                )
-            {
-                return Err(WorkerExecutorError::AgentAlreadyExists {
-                    agent_id: owned_agent_id.agent_id,
-                });
-            }
-            // A failed probe fails the create before the initial entry is written.
-            let already_exists = self
-                .read_exists(owned_agent_id, agent_mode, "create_exists", "create")
+                let (exists, claim) = claim
+                    .exists_observed(&self.indexed_storage.with("oplog", "create"), &observation)
+                    .await
+                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                reconciled_claim = Some(claim);
+                exists
+            } else {
+                let is = self.indexed_storage.clone();
+                let ns_owner = owned_agent_id.clone();
+                let key = key.clone();
+                retry_primary_read(&self.retry_config, "create_exists", &key, || {
+                    let is = is.clone();
+                    let observation = observation.clone();
+                    let observed = service.is_some();
+                    let ns = IndexedStorageNamespace::OpLog {
+                        owned_agent_id: ns_owner.clone(),
+                        agent_mode,
+                    };
+                    let key = key.clone();
+                    async move {
+                        let api = is.with("oplog", "create");
+                        if observed {
+                            api.exists_observed(ns, &key, &observation).await
+                        } else {
+                            api.exists(ns, &key).await
+                        }
+                    }
+                })
                 .await
-                .map_err(WorkerExecutorError::from)?;
+                .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))?
+            };
 
+            if let Some(service) = &service {
+                if let Some(attempt) = lifecycle.read_attempt()
+                    && (!attempt.is_absent()
+                        || !service
+                            .validate_read_attempt(owned_agent_id, attempt)
+                            .await
+                            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?)
+                {
+                    if let Some(claim) = reconciled_claim {
+                        service.remove_inserted_claim(owned_agent_id, claim).await?;
+                    }
+                    return Err(super::super::OplogReadAttempt::invalidated());
+                }
+                if observation
+                    .first()
+                    .is_some_and(|observed| observed.has_data)
+                {
+                    return Err(WorkerExecutorError::AgentAlreadyExists {
+                        agent_id: owned_agent_id.agent_id,
+                    });
+                }
+            }
             if already_exists {
                 panic!("oplog for worker {owned_agent_id} already exists in indexed storage")
             }
 
-            if let Some(service) = self.seal_service().filter(|service| service.enabled())
-                && service
-                    .record(owned_agent_id)
-                    .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-                    .is_some()
+            if lifecycle.read_attempt().is_none()
+                && let Some(service) = service
             {
-                if inserted_claim && let Some(epoch) = shard_epoch {
-                    service.remove_claim(owned_agent_id, epoch).await?;
+                let (durable, ephemeral) = tokio::try_join!(
+                    service.record_in_mode(owned_agent_id, AgentMode::Durable),
+                    service.record_in_mode(owned_agent_id, AgentMode::Ephemeral),
+                )
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                if durable.is_some() || ephemeral.is_some() {
+                    if let Some(claim) = reconciled_claim {
+                        service.remove_inserted_claim(owned_agent_id, claim).await?;
+                    }
+                    return Err(WorkerExecutorError::AgentAlreadyExists {
+                        agent_id: owned_agent_id.agent_id,
+                    });
                 }
-                return Err(WorkerExecutorError::AgentAlreadyExists {
-                    agent_id: owned_agent_id.agent_id,
-                });
             }
 
-            self.append_initial_entry(
-                owned_agent_id,
-                agent_mode,
-                "create_append",
-                "create",
-                &initial_entry,
-                shard_epoch,
-            )
-            .await;
+            fence_at_create = self
+                .append_initial_entry(
+                    owned_agent_id,
+                    agent_mode,
+                    "create_append",
+                    "create",
+                    &initial_entry,
+                    shard_epoch,
+                )
+                .await;
         }
 
         // The claim came before the initial entry, so `INITIAL` is exact and needs no re-read.
@@ -635,7 +721,7 @@ impl OplogService for PrimaryOplogService {
         // entry is appended directly without any prior read. The epoch record still goes in
         // first - a fresh agent id does not mean a fresh shard.
         let key = Self::oplog_key(owned_agent_id);
-        let fence_at_create = match shard_epoch {
+        let mut fence_at_create = match shard_epoch {
             Some(epoch) => record_owning_epoch(
                 &*self.indexed_storage,
                 &self.retry_config,
@@ -650,15 +736,16 @@ impl OplogService for PrimaryOplogService {
         };
 
         if fence_at_create.is_none() {
-            self.append_initial_entry(
-                owned_agent_id,
-                agent_mode,
-                "create_fresh_append",
-                "create_fresh",
-                &initial_entry,
-                shard_epoch,
-            )
-            .await;
+            fence_at_create = self
+                .append_initial_entry(
+                    owned_agent_id,
+                    agent_mode,
+                    "create_fresh_append",
+                    "create_fresh",
+                    &initial_entry,
+                    shard_epoch,
+                )
+                .await;
         }
 
         // Claimed before the initial entry, so `INITIAL` is exact; not re-reading it keeps a fresh
@@ -716,6 +803,98 @@ impl OplogService for PrimaryOplogService {
         )
         .await
         .map_err(|error| UnreadableOplog::new(&owned_agent_id.agent_id, error))
+    }
+
+    async fn get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        record_oplog_call("get_last_index");
+        Self::try_get_last_index_from_storage_with_observation(
+            self.indexed_storage.as_ref(),
+            id,
+            mode,
+            &self.retry_config,
+            Some(observation),
+        )
+        .await
+        .map_err(|error| UnreadableOplog::new(&id.agent_id, error))
+    }
+
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, String> {
+        self.get_last_index_present(id, mode, observation)
+            .await
+            .map_err(UnreadableOplog::into_tail_maintenance_error)
+    }
+
+    async fn read_source_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        record_oplog_call("read");
+        let Some(end) =
+            checked_range_end(idx, n).map_err(|error| UnreadableOplog::new(&id.agent_id, error))?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let key = Self::oplog_key(id);
+        Ok(super::reader::read_persisted_oplog_entries_observed(
+            self.indexed_storage.clone(),
+            &self.retry_config,
+            Self::namespace(id, mode),
+            key,
+            idx.into(),
+            end.into(),
+            observation,
+        )
+        .await
+        .map_err(|error| UnreadableOplog::new(&id.agent_id, error))?
+        .into_iter()
+        .map(|(idx, entry)| (OplogIndex::from_u64(idx), entry))
+        .collect())
+    }
+
+    async fn read_exact_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        let entries = self
+            .read_source_present(id, mode, idx, n, observation)
+            .await?;
+        exact_from_source(OplogReadSource::Primary, idx, n, entries)
+            .map_err(|error| UnreadableOplog::new(&id.agent_id, error))
+    }
+
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, String> {
+        record_oplog_call("exists");
+        let key = Self::oplog_key(id);
+        retry_storage_op_result(&self.retry_config, "exists", &key, || async {
+            self.indexed_storage
+                .with("oplog", "exists")
+                .exists_observed(Self::namespace(id, mode), &key, observation)
+                .await
+        })
+        .await
     }
 
     async fn assert_owning_epoch(

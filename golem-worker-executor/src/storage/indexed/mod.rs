@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Display, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -46,6 +46,150 @@ pub enum KeyEpochChange {
 pub struct KeyEpochClaim {
     pub has_data: bool,
     pub change: KeyEpochChange,
+}
+
+/// A completed namespace-local claim. Only an inserted claim proves insertion provenance.
+#[derive(Debug)]
+pub struct EpochClaimToken {
+    namespace: IndexedStorageNamespace,
+    key: String,
+    epoch: ShardEpoch,
+    provenance: EpochClaimProvenance,
+}
+
+#[derive(Debug)]
+enum EpochClaimProvenance {
+    Inserted,
+    Existing,
+}
+
+impl EpochClaimToken {
+    fn new(
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        epoch: ShardEpoch,
+        inserted: bool,
+    ) -> Self {
+        Self {
+            namespace,
+            key: key.to_string(),
+            epoch,
+            provenance: if inserted {
+                EpochClaimProvenance::Inserted
+            } else {
+                EpochClaimProvenance::Existing
+            },
+        }
+    }
+
+    pub fn namespace(&self) -> &IndexedStorageNamespace {
+        &self.namespace
+    }
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+    pub fn epoch(&self) -> ShardEpoch {
+        self.epoch
+    }
+    pub fn inserted(&self) -> bool {
+        matches!(self.provenance, EpochClaimProvenance::Inserted)
+    }
+
+    fn is_bound_to(&self, id: &OwnedAgentId) -> bool {
+        let claimed_id = match &self.namespace {
+            IndexedStorageNamespace::OpLog { owned_agent_id, .. }
+            | IndexedStorageNamespace::CompressedOpLog { owned_agent_id, .. }
+            | IndexedStorageNamespace::BlobOplogManifest { owned_agent_id, .. }
+            | IndexedStorageNamespace::SealedPresent { owned_agent_id, .. }
+            | IndexedStorageNamespace::StagedOpLog { owned_agent_id, .. } => owned_agent_id,
+        };
+        claimed_id == id && self.key == id.storage_key()
+    }
+
+    /// Reconciles through the existing data read only when it supplies this agent's
+    /// post-commit authority observation. An unresolved read grants no cleanup provenance.
+    pub async fn reconcile_observed_read<T, E>(
+        self,
+        id: &OwnedAgentId,
+        observation: &AgentObservationSink,
+        read: impl std::future::Future<Output = Result<T, E>>,
+    ) -> (Result<T, E>, Option<ReconciledEpochClaim>) {
+        let bound = self.is_bound_to(id) && observation.first().is_none();
+        let result = read.await;
+        let reconciled = (bound && result.is_ok() && observation.first().is_some())
+            .then_some(ReconciledEpochClaim { claim: self });
+        (result, reconciled)
+    }
+
+    /// One whole-agent observation can reconcile all layer claims completed before it.
+    pub async fn reconcile_batch_observed_read<T, E>(
+        claims: Vec<Self>,
+        id: &OwnedAgentId,
+        observation: &AgentObservationSink,
+        read: impl std::future::Future<Output = Result<T, E>>,
+    ) -> (Result<T, E>, Vec<ReconciledEpochClaim>) {
+        let bound =
+            observation.first().is_none() && claims.iter().all(|claim| claim.is_bound_to(id));
+        let result = read.await;
+        let reconciled = if bound && result.is_ok() && observation.first().is_some() {
+            claims
+                .into_iter()
+                .map(|claim| ReconciledEpochClaim { claim })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (result, reconciled)
+    }
+
+    /// Consumes a completed claim in the bound post-commit reconcile read.
+    /// The caller holds its lifecycle guard and validates the observation before exposing an owner.
+    pub async fn last_id_observed<S: IndexedStorage + ?Sized>(
+        self,
+        storage: &LabelledEntityIndexedStorage<'_, S>,
+        observation: &AgentObservationSink,
+    ) -> Result<(Option<u64>, ReconciledEpochClaim), IndexedStorageError> {
+        let last_id = storage
+            .last_id_observed(self.namespace.clone(), &self.key, observation)
+            .await?;
+        Ok((last_id, ReconciledEpochClaim { claim: self }))
+    }
+
+    pub async fn exists_observed<S: IndexedStorage + ?Sized>(
+        self,
+        storage: &LabelledIndexedStorage<'_, S>,
+        observation: &AgentObservationSink,
+    ) -> Result<(bool, ReconciledEpochClaim), IndexedStorageError> {
+        let exists = storage
+            .exists_observed(self.namespace.clone(), &self.key, observation)
+            .await?;
+        Ok((exists, ReconciledEpochClaim { claim: self }))
+    }
+}
+
+/// Bound insertion provenance retained only after a successful post-commit reconcile read.
+/// This is not proof of absence: cleanup must atomically recheck the exact epoch and whole agent.
+#[derive(Debug)]
+pub struct ReconciledEpochClaim {
+    claim: EpochClaimToken,
+}
+
+impl ReconciledEpochClaim {
+    pub fn namespace(&self) -> &IndexedStorageNamespace {
+        self.claim.namespace()
+    }
+
+    pub fn key(&self) -> &str {
+        self.claim.key()
+    }
+
+    pub fn epoch(&self) -> ShardEpoch {
+        self.claim.epoch()
+    }
+
+    pub fn inserted(&self) -> bool {
+        self.claim.inserted()
+    }
 }
 
 /// Typed error for [`IndexedStorage`] operations.
@@ -336,6 +480,35 @@ pub struct AgentDataObservation {
     pub ephemeral_marker: Option<SealMarker>,
 }
 
+/// Retains the first snapshot and permanently latches any intervening difference.
+#[derive(Debug, Default)]
+pub struct AgentObservationSink {
+    state: Mutex<(Option<AgentDataObservation>, bool)>,
+}
+
+impl AgentObservationSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn first(&self) -> Option<AgentDataObservation> {
+        self.state.lock().unwrap().0
+    }
+
+    pub fn is_stable(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.0.is_some() && !state.1
+    }
+
+    pub fn observe(&self, observation: AgentDataObservation) {
+        let mut state = self.state.lock().unwrap();
+        match state.0 {
+            Some(first) => state.1 |= first != observation,
+            None => state.0 = Some(observation),
+        }
+    }
+}
+
 impl AgentDataObservation {
     fn from_raw(
         has_data: bool,
@@ -356,6 +529,17 @@ impl AgentDataObservation {
                 .map_err(IndexedStorageError::Other)?,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+enum ObservedRead {
+    Exists,
+    Length,
+    Range(u64, u64),
+    First,
+    Last,
+    LastId,
+    Closest(u64),
 }
 
 /// The scope of epoch validation and data presence for an epoch claim.
@@ -579,6 +763,79 @@ pub trait IndexedStorage: Debug + Sync {
         key: &str,
     ) -> Result<bool, IndexedStorageError>;
 
+    /// Reads data and whole-agent authority from the same snapshot, including empty results.
+    async fn exists_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, IndexedStorageError>;
+
+    async fn read_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start_id: u64,
+        end_id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError>;
+
+    async fn first_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError>;
+
+    async fn last_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError>;
+
+    async fn last_id_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError>;
+
+    async fn closest_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError>;
+
+    /// Completes a namespace-local monotonic claim without asserting agent presence.
+    async fn claim_key_epoch(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        epoch: ShardEpoch,
+    ) -> Result<EpochClaimToken, IndexedStorageError>;
+
     /// Pages the keys of a namespace so that the caller can delete the keys it was handed without
     /// the walk skipping any.
     ///
@@ -653,6 +910,16 @@ pub trait IndexedStorage: Debug + Sync {
         api_name: &'static str,
         namespace: IndexedStorageNamespace,
         key: &str,
+    ) -> Result<u64, IndexedStorageError>;
+
+    /// Counts entries and reads whole-agent authority in the same storage statement.
+    async fn length_observed(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
     ) -> Result<u64, IndexedStorageError>;
 
     /// Deletes the index and its key existence, allowing the name to be reused.
@@ -891,6 +1158,30 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
             .await
     }
 
+    pub async fn exists_observed(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, IndexedStorageError> {
+        self.record("exists");
+        self.storage
+            .exists_observed(self.svc_name, self.api_name, namespace, key, observation)
+            .await
+    }
+
+    pub async fn claim_key_epoch(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        epoch: ShardEpoch,
+    ) -> Result<EpochClaimToken, IndexedStorageError> {
+        self.record("claim_key_epoch");
+        self.storage
+            .claim_key_epoch(self.svc_name, self.api_name, namespace, key, epoch)
+            .await
+    }
+
     pub async fn move_if_absent(
         &self,
         source_namespace: IndexedStorageNamespace,
@@ -943,6 +1234,18 @@ impl<'a, S: ?Sized + IndexedStorage> LabelledIndexedStorage<'a, S> {
         self.record("length");
         self.storage
             .length(self.svc_name, self.api_name, namespace, key)
+            .await
+    }
+
+    pub async fn length_observed(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<u64, IndexedStorageError> {
+        self.record("length");
+        self.storage
+            .length_observed(self.svc_name, self.api_name, namespace, key, observation)
             .await
     }
 
@@ -1018,6 +1321,237 @@ pub struct LabelledEntityIndexedStorage<'a, S: IndexedStorage + ?Sized> {
 }
 
 impl<'a, S: ?Sized + IndexedStorage> LabelledEntityIndexedStorage<'a, S> {
+    pub async fn read_raw_observed(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start: u64,
+        end: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.record("read");
+        self.storage
+            .read_observed(
+                self.svc_name,
+                self.api_name,
+                self.entity_name,
+                namespace,
+                key,
+                start,
+                end,
+                observation,
+            )
+            .await
+    }
+
+    pub async fn read_try_decode_observed<V: BinaryDeserializer>(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start: u64,
+        end: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Vec<(u64, Result<V, DecodeError>)>, IndexedStorageError> {
+        Ok(self
+            .read_raw_observed(namespace, key, start, end, observation)
+            .await?
+            .into_iter()
+            .map(|(id, bytes)| (id, decode(&bytes)))
+            .collect())
+    }
+
+    pub async fn read_observed<V: BinaryDeserializer>(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start: u64,
+        end: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Vec<(u64, V)>, IndexedStorageError> {
+        self.read_try_decode_observed(namespace, key, start, end, observation)
+            .await?
+            .into_iter()
+            .map(|(id, value)| Self::expect_decoded(key, id, value).map(|value| (id, value)))
+            .collect()
+    }
+
+    pub async fn first_raw_observed(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.record("first");
+        self.storage
+            .first_observed(
+                self.svc_name,
+                self.api_name,
+                self.entity_name,
+                namespace,
+                key,
+                observation,
+            )
+            .await
+    }
+
+    pub async fn first_try_decode_observed<V: BinaryDeserializer>(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Result<V, DecodeError>)>, IndexedStorageError> {
+        Ok(self
+            .first_raw_observed(namespace, key, observation)
+            .await?
+            .map(|(id, bytes)| (id, decode(&bytes))))
+    }
+
+    pub async fn first_observed<V: BinaryDeserializer>(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, V)>, IndexedStorageError> {
+        self.first_try_decode_observed(namespace, key, observation)
+            .await?
+            .map(|(id, value)| Self::expect_decoded(key, id, value).map(|value| (id, value)))
+            .transpose()
+    }
+
+    pub async fn first_id_observed(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        Ok(self
+            .first_raw_observed(namespace, key, observation)
+            .await?
+            .map(|(id, _)| id))
+    }
+
+    pub async fn last_raw_observed(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.record("last");
+        self.storage
+            .last_observed(
+                self.svc_name,
+                self.api_name,
+                self.entity_name,
+                namespace,
+                key,
+                observation,
+            )
+            .await
+    }
+
+    pub async fn last_try_decode_observed<V: BinaryDeserializer>(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Result<V, DecodeError>)>, IndexedStorageError> {
+        Ok(self
+            .last_raw_observed(namespace, key, observation)
+            .await?
+            .map(|(id, bytes)| (id, decode(&bytes))))
+    }
+
+    pub async fn last_observed<V: BinaryDeserializer>(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, V)>, IndexedStorageError> {
+        self.last_try_decode_observed(namespace, key, observation)
+            .await?
+            .map(|(id, value)| Self::expect_decoded(key, id, value).map(|value| (id, value)))
+            .transpose()
+    }
+
+    pub async fn last_id_observed(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        self.record("last");
+        self.storage
+            .last_id_observed(
+                self.svc_name,
+                self.api_name,
+                self.entity_name,
+                namespace,
+                key,
+                observation,
+            )
+            .await
+    }
+
+    pub async fn closest_raw_observed(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.record("closest");
+        self.storage
+            .closest_observed(
+                self.svc_name,
+                self.api_name,
+                self.entity_name,
+                namespace,
+                key,
+                id,
+                observation,
+            )
+            .await
+    }
+
+    pub async fn closest_try_decode_observed<V: BinaryDeserializer>(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, Result<V, DecodeError>)>, IndexedStorageError> {
+        Ok(self
+            .closest_raw_observed(namespace, key, id, observation)
+            .await?
+            .map(|(id, bytes)| (id, decode(&bytes))))
+    }
+
+    pub async fn closest_observed<V: BinaryDeserializer>(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<(u64, V)>, IndexedStorageError> {
+        self.closest_try_decode_observed(namespace, key, id, observation)
+            .await?
+            .map(|(id, value)| Self::expect_decoded(key, id, value).map(|value| (id, value)))
+            .transpose()
+    }
+
+    pub async fn closest_id_observed(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        Ok(self
+            .closest_raw_observed(namespace, key, id, observation)
+            .await?
+            .map(|(id, _)| id))
+    }
+
     fn record(&self, operation: &'static str) {
         golem_service_base::metrics::storage::record_logical_operation(
             "indexed",
@@ -1416,11 +1950,83 @@ pub fn agent_mode_prefix(mode: AgentMode) -> &'static str {
     }
 }
 
+fn namespace_name(mode: AgentMode, suffix: &str) -> String {
+    format!("{}-worker-{suffix}", agent_mode_prefix(mode))
+}
+
+pub fn indexed_meta_namespace_name(namespace: IndexedStorageMetaNamespace) -> String {
+    match namespace {
+        IndexedStorageMetaNamespace::Oplog { agent_mode } => namespace_name(agent_mode, "oplog"),
+        IndexedStorageMetaNamespace::CompressedOplog { agent_mode, level } => {
+            namespace_name(agent_mode, &format!("c{level}-oplog"))
+        }
+        IndexedStorageMetaNamespace::BlobOplogManifest { agent_mode, level } => {
+            namespace_name(agent_mode, &format!("b{level}-oplog"))
+        }
+    }
+}
+
+pub fn indexed_namespace_name(namespace: IndexedStorageNamespace) -> String {
+    match namespace {
+        IndexedStorageNamespace::SealedPresent { agent_mode, .. } => {
+            namespace_name(agent_mode, "sealed-present")
+        }
+        IndexedStorageNamespace::StagedOpLog { agent_mode, .. } => {
+            namespace_name(agent_mode, "staged-oplog")
+        }
+        IndexedStorageNamespace::OpLog { agent_mode, .. } => {
+            indexed_meta_namespace_name(IndexedStorageMetaNamespace::Oplog { agent_mode })
+        }
+        IndexedStorageNamespace::CompressedOpLog {
+            agent_mode, level, ..
+        } => indexed_meta_namespace_name(IndexedStorageMetaNamespace::CompressedOplog {
+            agent_mode,
+            level,
+        }),
+        IndexedStorageNamespace::BlobOplogManifest {
+            agent_mode, level, ..
+        } => indexed_meta_namespace_name(IndexedStorageMetaNamespace::BlobOplogManifest {
+            agent_mode,
+            level,
+        }),
+    }
+}
+
+/// All data and fence namespaces addressed by an agent-wide SQL operation.
+/// Reducing the configured layer counts is unsupported: removed layers are no longer readable.
+pub fn agent_namespace_names(
+    indexed_storage_layers: usize,
+    blob_storage_layers: usize,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for agent_mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        let layers =
+            std::iter::once(IndexedStorageMetaNamespace::Oplog { agent_mode })
+                .chain((1..indexed_storage_layers).map(|level| {
+                    IndexedStorageMetaNamespace::CompressedOplog { agent_mode, level }
+                }))
+                .chain((0..blob_storage_layers).map(|level| {
+                    IndexedStorageMetaNamespace::BlobOplogManifest { agent_mode, level }
+                }));
+        for name in layers
+            .map(indexed_meta_namespace_name)
+            .chain(std::iter::once(namespace_name(agent_mode, "staged-oplog")))
+        {
+            names.push(format!("{name}-present"));
+            names.push(name);
+        }
+        names.push(namespace_name(agent_mode, "sealed-present"));
+    }
+    names.sort();
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageNamespace, ScanResume,
-        memory::InMemoryIndexedStorage, scan_prefix_upper_bound, stable_scan_key_bounds,
+        IndexedStorage, IndexedStorageError, IndexedStorageLabelledApi, IndexedStorageNamespace,
+        ScanResume, memory::InMemoryIndexedStorage, scan_prefix_upper_bound,
+        stable_scan_key_bounds,
     };
     use golem_common::model::agent::AgentMode;
     use golem_common::model::{AgentId, OwnedAgentId};
@@ -1429,6 +2035,148 @@ mod tests {
     use test_r::test;
 
     test_r::enable!();
+
+    #[test]
+    fn agent_namespace_list_covers_all_variants_and_configured_levels() {
+        let owned_agent_id = OwnedAgentId::new(
+            golem_common::model::environment::EnvironmentId::new(),
+            &AgentId::from_parts(7, 2125),
+        );
+        for (indexed_layers, blob_layers) in [(0, 0), (1, 0), (2, 1), (4, 3)] {
+            let names = super::agent_namespace_names(indexed_layers, blob_layers);
+            let mut expected = Vec::new();
+            for (mode, prefix) in [
+                (AgentMode::Durable, "durable-worker-"),
+                (AgentMode::Ephemeral, "ephemeral-worker-"),
+            ] {
+                let mut variants = vec![
+                    (
+                        "oplog".to_string(),
+                        IndexedStorageNamespace::OpLog {
+                            owned_agent_id: owned_agent_id.clone(),
+                            agent_mode: mode,
+                        },
+                    ),
+                    (
+                        "staged-oplog".to_string(),
+                        IndexedStorageNamespace::StagedOpLog {
+                            owned_agent_id: owned_agent_id.clone(),
+                            agent_mode: mode,
+                        },
+                    ),
+                    (
+                        "sealed-present".to_string(),
+                        IndexedStorageNamespace::SealedPresent {
+                            owned_agent_id: owned_agent_id.clone(),
+                            agent_mode: mode,
+                        },
+                    ),
+                ];
+                variants.extend((1..indexed_layers).map(|level| {
+                    (
+                        format!("c{level}-oplog"),
+                        IndexedStorageNamespace::CompressedOpLog {
+                            owned_agent_id: owned_agent_id.clone(),
+                            agent_mode: mode,
+                            level,
+                        },
+                    )
+                }));
+                variants.extend((0..blob_layers).map(|level| {
+                    (
+                        format!("b{level}-oplog"),
+                        IndexedStorageNamespace::BlobOplogManifest {
+                            owned_agent_id: owned_agent_id.clone(),
+                            agent_mode: mode,
+                            level,
+                        },
+                    )
+                }));
+                for (suffix, namespace) in variants {
+                    let name = format!("{prefix}{suffix}");
+                    assert_eq!(super::indexed_namespace_name(namespace), name);
+                    if suffix != "sealed-present" {
+                        expected.push(format!("{name}-present"));
+                    }
+                    expected.push(name);
+                }
+            }
+            expected.sort();
+            assert_eq!(names, expected);
+            assert_eq!(
+                names
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                names.len()
+            );
+            if (indexed_layers, blob_layers) == (2, 1) {
+                assert_eq!(names.len(), 18);
+            }
+        }
+    }
+
+    #[test]
+    async fn claim_reconciliation_requires_a_successful_bound_observed_read() {
+        let storage = InMemoryIndexedStorage::new();
+        let id = OwnedAgentId::new(
+            golem_common::model::environment::EnvironmentId::new(),
+            &AgentId::from_parts(7, 2125),
+        );
+        let namespace = IndexedStorageNamespace::OpLog {
+            owned_agent_id: id.clone(),
+            agent_mode: AgentMode::Durable,
+        };
+        let key = id.storage_key();
+        let claim = || {
+            storage.claim_key_epoch(
+                "test",
+                "claim",
+                namespace.clone(),
+                &key,
+                super::ShardEpoch(6),
+            )
+        };
+        let token = claim().await.unwrap();
+        let observation = super::AgentObservationSink::new();
+        let (result, reconciled) = token
+            .reconcile_observed_read(&id, &observation, async {
+                Err::<bool, _>(IndexedStorageError::Transient(
+                    "read failed before observation".into(),
+                ))
+            })
+            .await;
+        assert!(
+            matches!(result, Err(IndexedStorageError::Transient(message)) if message == "read failed before observation")
+        );
+        assert!(reconciled.is_none());
+
+        let token = claim().await.unwrap();
+        let (result, reconciled) = token
+            .reconcile_observed_read(&id, &observation, async {
+                Ok::<_, IndexedStorageError>(false)
+            })
+            .await;
+        assert!(!result.unwrap());
+        assert!(
+            reconciled.is_none(),
+            "an unobserved empty result is not reconciliation"
+        );
+
+        let token = claim().await.unwrap();
+        let (result, reconciled) = token
+            .reconcile_observed_read(
+                &id,
+                &observation,
+                storage.exists_observed("test", "read", namespace.clone(), &key, &observation),
+            )
+            .await;
+        assert!(!result.unwrap());
+        assert!(
+            reconciled.is_some(),
+            "an observed empty result reconciles absence"
+        );
+    }
 
     #[test]
     fn agent_observation_rejects_malformed_marker_generations() {

@@ -562,6 +562,29 @@ impl KeyValueStorage for SqliteKeyValueStorage {
             .map_err(KeyValueStorageError::from)
     }
 
+    async fn set_contains(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        _entity_name: &'static str,
+        namespace: KeyValueStorageNamespace,
+        key: &str,
+        value: &[u8],
+    ) -> Result<bool, KeyValueStorageError> {
+        let query =
+            sqlx::query("SELECT 1 FROM set_storage WHERE namespace = ? AND key = ? AND value = ?;")
+                .bind(Self::namespace(namespace))
+                .bind(key)
+                .bind(value);
+
+        self.pool
+            .with_ro(svc_name, api_name)
+            .fetch_optional(query)
+            .await
+            .map(|row| row.is_some())
+            .map_err(KeyValueStorageError::from)
+    }
+
     async fn members_of_set(
         &self,
         svc_name: &'static str,

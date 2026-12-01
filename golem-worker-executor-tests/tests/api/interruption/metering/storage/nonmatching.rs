@@ -133,6 +133,7 @@ async fn nonmatching_storage(
             &key,
             "tcp_collect_p3",
         ),
+        Some(mode),
     )
     .await?;
     let (flushed, mut flushes) = tokio::sync::mpsc::unbounded_channel();

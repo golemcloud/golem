@@ -172,6 +172,7 @@ pub(super) async fn pending_promise(
         callers::anonymous(),
         golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
         invocation_create_intent(&executor, component.id, &name, durable, &key, METHOD),
+        Some(mode),
     )
     .await?;
     let stored_key = executor.external_invocation_key(&id, &key, METHOD).await?;

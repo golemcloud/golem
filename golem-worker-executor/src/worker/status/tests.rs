@@ -5040,6 +5040,7 @@ async fn snapshot_assisted_selection_survives_outcome_revert_and_checkpoint_fold
         &test_case.owned_agent_id,
         AgentMode::Durable,
         None,
+        None,
         || async { Some(checkpoint) },
     )
     .await
@@ -5665,6 +5666,7 @@ async fn checkpoint_repair_folds_from_checkpoint_after_revert() {
         &test_case.owned_agent_id,
         AgentMode::Durable,
         Some(stale_live),
+        None,
         || async { Some(checkpoint) },
     )
     .await
@@ -5695,6 +5697,7 @@ async fn checkpoint_repair_falls_back_to_full_recompute_without_checkpoint() {
         &test_case.owned_agent_id,
         AgentMode::Durable,
         Some(stale_live),
+        None,
         || async { None },
     )
     .await
@@ -5746,6 +5749,7 @@ async fn checkpoint_repair_falls_back_to_full_recompute_when_checkpoint_unusable
         &test_case.owned_agent_id,
         AgentMode::Durable,
         Some(stale_live),
+        None,
         || async { Some(unusable_checkpoint) },
     )
     .await
@@ -6848,6 +6852,68 @@ impl HasOplogService for TestCase {
 
 #[async_trait]
 impl OplogService for TestCase {
+    async fn pin_reusable(
+        &self,
+        _lifecycle: &crate::services::oplog::OplogLifecycleGuard,
+        _agent_id: &AgentId,
+        _epoch: golem_common::model::ShardEpoch,
+    ) -> Option<crate::services::oplog::PinnedReusableOplog> {
+        None
+    }
+
+    async fn get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.get_last_index(id, mode).await
+    }
+
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<OplogIndex, String> {
+        self.get_last_index(id, mode)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn read_source_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.read_source(id, mode, idx, n).await
+    }
+
+    async fn read_exact_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.read_exact(id, mode, idx, n).await
+    }
+
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<bool, String> {
+        self.exists(id, mode)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     async fn staged_exists(
         &self,
         _owned_agent_id: &OwnedAgentId,
@@ -12790,6 +12856,7 @@ async fn an_expired_fold_from_the_cached_status_falls_back_to_the_checkpoint() {
         &owned_agent_id,
         AgentMode::Durable,
         Some(at_create),
+        None,
         || async { Some(checkpoint) },
     )
     .await
@@ -12814,6 +12881,7 @@ async fn a_fold_from_the_cached_status_that_fails_for_another_reason_gives_its_e
         &owned_agent_id,
         AgentMode::Durable,
         Some(cached),
+        None,
         || async {
             checkpoint_read.store(true, std::sync::atomic::Ordering::SeqCst);
             None

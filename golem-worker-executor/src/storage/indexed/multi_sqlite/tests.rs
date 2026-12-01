@@ -38,11 +38,90 @@ async fn warm(storage: &MultiSqliteIndexedStorage, db: &str) {
 }
 
 #[test]
+async fn root_configuration_is_shared_and_rejects_a_different_namespace_universe() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 5, 5).unwrap();
+    let alias = dir.path().join(".");
+    let second = MultiSqliteIndexedStorage::new(&alias, 1, false, 5, 5).unwrap();
+    assert!(Arc::ptr_eq(&storage.root, &second.root));
+    for (indexed, blob) in [(4, 5), (5, 4), (6, 5), (5, 6)] {
+        assert!(
+            matches!(MultiSqliteIndexedStorage::new(&alias, 1, false, indexed, blob), Err(IndexedStorageError::Other(message)) if message.contains("different namespace configuration"))
+        );
+    }
+    let IndexedStorageNamespace::OpLog { owned_agent_id, .. } =
+        oplog_namespace("namespace-universe")
+    else {
+        unreachable!()
+    };
+    let manifest = IndexedStorageNamespace::BlobOplogManifest {
+        owned_agent_id: owned_agent_id.clone(),
+        agent_mode: AgentMode::Ephemeral,
+        level: 4,
+    };
+    let key = owned_agent_id.storage_key();
+    let metadata = storage.root.epoch_storage().await.unwrap();
+    metadata
+        .append(
+            "test",
+            "metadata_seed",
+            "entry",
+            manifest.clone(),
+            &key,
+            1,
+            vec![1],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        metadata
+            .observe_agent("test", "metadata_presence", &owned_agent_id)
+            .await
+            .unwrap()
+            .has_data
+    );
+    metadata
+        .delete("test", "metadata_cleanup", manifest.clone(), &key)
+        .await
+        .unwrap();
+    storage
+        .with_database(
+            "namespace-propagation.db".into(),
+            move |managed| async move {
+                managed
+                    .append(
+                        "test",
+                        "managed_seed",
+                        "entry",
+                        manifest.clone(),
+                        &key,
+                        1,
+                        vec![1],
+                        None,
+                    )
+                    .await?;
+                assert!(
+                    managed
+                        .observe_agent("test", "managed_presence", &owned_agent_id)
+                        .await?
+                        .has_data
+                );
+                managed
+                    .delete("test", "managed_cleanup", manifest, &key)
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[test]
 #[test_r::timeout("30s")]
 async fn cancelled_warm_read_poisons_before_exclusive_admission() {
     use golem_service_base::db::LabelledPoolTransaction;
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let ns = oplog_namespace("cancelled-read");
     storage
         .append(
@@ -140,7 +219,7 @@ async fn cancelled_warm_read_poisons_before_exclusive_admission() {
 #[test]
 async fn cancelling_read_before_admission_does_not_poison() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let ns = oplog_namespace("not-admitted");
     storage
         .append(
@@ -182,8 +261,8 @@ async fn cancelling_read_before_admission_does_not_poison() {
 #[test_r::timeout("30s")]
 async fn shared_readers_overlap_exclusive_waits_and_other_file_progresses() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 2, false);
-    let second = MultiSqliteIndexedStorage::new(&dir.path().join("."), 2, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 2, false, 3, 3).unwrap();
+    let second = MultiSqliteIndexedStorage::new(&dir.path().join("."), 2, false, 3, 3).unwrap();
     assert!(Arc::ptr_eq(&storage.root, &second.root));
     warm(&storage, "first.db").await;
     let (entered_tx, entered_rx) = oneshot::channel();
@@ -214,7 +293,7 @@ async fn shared_readers_overlap_exclusive_waits_and_other_file_progresses() {
 #[test_r::timeout("30s")]
 async fn eviction_during_operation_keeps_registration_until_completion() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     warm(&storage, "active.db").await;
     let file = FileLifetime::get(storage.root.root_dir.join("active.db"));
     let worker = storage.clone();
@@ -249,7 +328,7 @@ async fn retirement_wait_includes_earlier_evicted_generation() {
     use golem_service_base::db::{LabelledPoolTransaction, PoolApi};
     for entrypoint in 0..4 {
         let dir = tempfile::tempdir().unwrap();
-        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
         let ns = oplog_namespace("retiring");
         storage
             .set_key_epoch(
@@ -376,7 +455,7 @@ async fn retirement_wait_includes_earlier_evicted_generation() {
 #[test_r::timeout("30s")]
 async fn cancellation_retains_admission_until_owned_operation_finishes() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let worker = storage.clone();
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
@@ -411,7 +490,7 @@ async fn completed_errors_retire_without_poison_and_reopening_waits() {
     for warm_read in [false, true] {
         for kind in 0..3 {
             let dir = tempfile::tempdir().unwrap();
-            let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+            let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
             let db = "failed.db".to_string();
             warm(&storage, &db).await;
             let file = FileLifetime::get(storage.root.root_dir.join(&db));
@@ -451,7 +530,7 @@ async fn completed_errors_retire_without_poison_and_reopening_waits() {
 #[test]
 async fn initialization_failure_poison_survives_reconstruction() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let path = storage.root.root_dir.join("bad.db");
     std::fs::create_dir(&path).unwrap();
     assert!(
@@ -468,7 +547,7 @@ async fn initialization_failure_poison_survives_reconstruction() {
 #[test_r::timeout("30s")]
 async fn cancelled_cold_request_finishes_loading_without_pending_cache_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let file = FileLifetime::get(storage.root.root_dir.join("cold.db"));
     let exclusive = file.gate.clone().write_owned().await;
     let (finished_tx, finished_rx) = oneshot::channel();
@@ -500,7 +579,7 @@ async fn cancelled_cold_request_finishes_loading_without_pending_cache_entry() {
 async fn root_reconstruction_keeps_previous_retiring_lifetime() {
     use golem_service_base::db::LabelledPoolTransaction;
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     warm(&storage, "old.db").await;
     let path = storage.root.root_dir.join("old.db");
     let file = FileLifetime::get(path.clone());
@@ -512,7 +591,7 @@ async fn root_reconstruction_keeps_previous_retiring_lifetime() {
     drop(cached);
     drop(storage);
     assert!(old_root.upgrade().is_none());
-    let replacement = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let replacement = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let file = FileLifetime::get(path);
     assert!(Arc::ptr_eq(&old_file.upgrade().unwrap(), &file));
     let reopened = warm(&replacement, "old.db");
@@ -535,7 +614,7 @@ fn interrupted_retirement_permanently_poisons_reconstructed_path() {
         .unwrap();
     let storage = {
         let _entered = runtime.enter();
-        MultiSqliteIndexedStorage::new(dir.path(), 1, false)
+        MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap()
     };
     let path = storage.root.root_dir.join("interrupted.db");
     runtime.block_on(warm(&storage, "interrupted.db"));
@@ -560,7 +639,7 @@ fn interrupted_retirement_permanently_poisons_reconstructed_path() {
         .unwrap();
     let replacement = {
         let _entered = runtime.enter();
-        MultiSqliteIndexedStorage::new(dir.path(), 1, false)
+        MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap()
     };
     runtime.block_on(warm(&replacement, "interrupted.db"));
     assert!(FileLifetime::get(path).is_poisoned());
@@ -570,7 +649,7 @@ fn interrupted_retirement_permanently_poisons_reconstructed_path() {
 #[test]
 async fn append_many_preserves_per_agent_database_routing() {
     let tempdir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(tempdir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(tempdir.path(), 1, false, 3, 3).unwrap();
     let first_namespace = oplog_namespace("first-agent");
     let second_namespace = oplog_namespace("second-agent");
 
@@ -626,7 +705,7 @@ async fn append_many_preserves_per_agent_database_routing() {
 #[test]
 async fn staging_publication_and_fencing_survive_reclamation() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let visible = oplog_namespace("staged");
     let IndexedStorageNamespace::OpLog {
         owned_agent_id,
@@ -708,7 +787,7 @@ async fn staging_publication_and_fencing_survive_reclamation() {
 async fn failed_staging_move_rolls_back_and_later_drain_reclaims() {
     for cold in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
         let visible = oplog_namespace("invalid-move");
         let IndexedStorageNamespace::OpLog {
             owned_agent_id,
@@ -787,7 +866,7 @@ async fn failed_staging_move_rolls_back_and_later_drain_reclaims() {
 async fn reclamation_churn_does_not_retain_empty_epoch_snapshots() {
     use golem_service_base::db::{LabelledPoolTransaction, PoolApi};
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     for agent in 0..9 {
         let mut ns = oplog_namespace(&format!("churn-{agent}"));
         if agent % 3 == 2 {
@@ -879,7 +958,7 @@ async fn reclamation_churn_does_not_retain_empty_epoch_snapshots() {
 async fn deleting_last_snapshot_epoch_cleans_residual_files_before_metadata() {
     for fail_unlink in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
         let ns = oplog_namespace("last-epoch");
         storage
             .append(
@@ -944,7 +1023,7 @@ async fn deleting_last_snapshot_epoch_cleans_residual_files_before_metadata() {
 async fn trailing_read_cleans_empty_snapshot_after_interrupted_unlink_handoff() {
     for residual_file in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
         let ns = oplog_namespace("empty-handoff");
         let db = MultiSqliteIndexedStorage::namespace_to_db(&ns);
         if residual_file {
@@ -986,7 +1065,7 @@ async fn trailing_read_cleans_empty_snapshot_after_interrupted_unlink_handoff() 
 #[test]
 async fn scan_counts_empty_files_and_reads_each_file_whole() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     warm(&storage, "durable-oplog-000.db").await;
     let ns = oplog_namespace("scan");
     for key in ["a", "b", "c"] {
@@ -1021,7 +1100,7 @@ async fn scan_counts_empty_files_and_reads_each_file_whole() {
 async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
     use golem_service_base::db::LabelledPoolTransaction;
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 2, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 2, false, 3, 3).unwrap();
     let ns = oplog_namespace("drain");
     let IndexedStorageNamespace::OpLog {
         owned_agent_id,
@@ -1253,7 +1332,7 @@ async fn reclamation_drains_pools_and_preserves_all_epochs_for_recreation() {
 #[test]
 async fn staged_rows_other_keys_and_presence_markers_prevent_reclamation() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let ns = oplog_namespace("presence");
     let IndexedStorageNamespace::OpLog {
         owned_agent_id,
@@ -1311,7 +1390,7 @@ async fn staged_rows_other_keys_and_presence_markers_prevent_reclamation() {
 #[test]
 async fn compressed_prefix_reclaims_and_retains_writer_epoch() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let IndexedStorageNamespace::OpLog {
         owned_agent_id,
         agent_mode,
@@ -1416,7 +1495,7 @@ async fn snapshots_are_authoritative_over_leftovers_including_empty_and_partial_
         ],
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
         let ns = oplog_namespace("interrupted");
         let db = MultiSqliteIndexedStorage::namespace_to_db(&ns);
         storage
@@ -1494,7 +1573,7 @@ async fn snapshots_are_authoritative_over_leftovers_including_empty_and_partial_
 #[test]
 async fn poisoned_successful_delete_leaves_empty_file_and_failed_mutation_never_reclaims() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let ns = oplog_namespace("poisoned-delete");
     storage
         .set_key_epoch(
@@ -1560,7 +1639,7 @@ async fn poisoned_successful_delete_leaves_empty_file_and_failed_mutation_never_
 #[test]
 async fn absent_destructive_access_never_materializes_and_validates_snapshot_epochs() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let ns = oplog_namespace("absent");
     let db = MultiSqliteIndexedStorage::namespace_to_db(&ns);
     let path = storage.root.root_dir.join(&db);
@@ -1701,7 +1780,7 @@ async fn absent_destructive_access_never_materializes_and_validates_snapshot_epo
 #[test_r::timeout("30s")]
 async fn committed_snapshot_save_error_evicts_cache_and_keeps_snapshot_authority() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let ns = oplog_namespace("committed-save");
     storage
         .append(
@@ -1779,7 +1858,7 @@ async fn committed_snapshot_save_error_evicts_cache_and_keeps_snapshot_authority
 async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
     for boundary in [2, 3] {
         let dir = tempfile::tempdir().unwrap();
-        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+        let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
         let ns = oplog_namespace("snapshot-delete");
         let db = MultiSqliteIndexedStorage::namespace_to_db(&ns);
         let file = FileLifetime::get(storage.root.root_dir.join(&db));
@@ -1897,7 +1976,7 @@ async fn restored_snapshot_delete_failures_do_not_publish_or_append() {
 #[test]
 async fn metadata_save_failure_evicts_before_poison_and_never_unlinks() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let ns = oplog_namespace("metadata-failure");
     storage
         .append(
@@ -1925,7 +2004,7 @@ async fn metadata_save_failure_evicts_before_poison_and_never_unlinks() {
 #[test]
 async fn restoration_failure_keeps_snapshot_and_registered_unpublished_pools() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let ns = oplog_namespace("restore-failure");
     let db = MultiSqliteIndexedStorage::namespace_to_db(&ns);
     let file = FileLifetime::get(storage.root.root_dir.join(&db));
@@ -1979,7 +2058,7 @@ async fn restoration_failure_keeps_snapshot_and_registered_unpublished_pools() {
 #[test]
 async fn deletion_dirty_listing_is_stable_for_resume_and_refreshes_next_walk() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let first = oplog_namespace("listing-first");
     let second = oplog_namespace("listing-second");
     for (ns, key) in [(first.clone(), "alpha"), (second.clone(), "zeta")] {
@@ -2082,7 +2161,7 @@ fn every_database_file_maps_to_the_listing_of_its_namespace() {
 #[test]
 async fn canonical_stage_key_uses_target_database_and_move_ignores_epoch() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false);
+    let storage = MultiSqliteIndexedStorage::new(dir.path(), 1, false, 3, 3).unwrap();
     let primary = oplog_namespace("stage-routing-target");
     let IndexedStorageNamespace::OpLog {
         owned_agent_id: owned,

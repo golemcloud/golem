@@ -53,6 +53,7 @@ impl DefaultWorkerService {
                 Some(ref entry @ OplogEntry::Create { ref parameters, .. })
                     if parameters.agent_mode == mode =>
                 {
+                    attempt.pin_identity(Some(AgentFingerprint(parameters.instance_id)));
                     return Ok(Some(ResolvedAgentIdentity {
                         agent_mode: mode,
                         fingerprint: AgentFingerprint(parameters.instance_id),
@@ -66,6 +67,7 @@ impl DefaultWorkerService {
                 }
             }
         }
+        attempt.pin_identity(None);
         Ok(None)
     }
 
@@ -96,7 +98,10 @@ impl DefaultWorkerService {
                 .read_with_authority(
                     owned_agent_id,
                     None,
-                    || self.resolve_present_agent_identity(owned_agent_id),
+                    |observation| async move {
+                        self.resolve_present_agent_identity(owned_agent_id, Some(&observation))
+                            .await
+                    },
                     |record| {
                         let seal = seal.clone();
                         async move {
@@ -109,12 +114,14 @@ impl DefaultWorkerService {
                 )
                 .await;
         }
-        self.resolve_present_agent_identity(owned_agent_id).await
+        self.resolve_present_agent_identity(owned_agent_id, None)
+            .await
     }
 
     pub(super) async fn resolve_present_agent_identity(
         &self,
         owned_agent_id: &OwnedAgentId,
+        observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
         let hint = self.read_cached_agent_mode(owned_agent_id).await?;
         record_agent_identity_resolution(if hint.is_some() { "hint" } else { "no_hint" });
@@ -126,13 +133,13 @@ impl DefaultWorkerService {
             AgentMode::Ephemeral => AgentMode::Durable,
         };
         let resolved = match self
-            .read_agent_identity_in_mode(owned_agent_id, first_mode)
+            .read_agent_identity_in_mode(owned_agent_id, first_mode, observation)
             .await?
         {
             Some(identity) => Some(identity),
             None => {
                 record_agent_identity_resolution("alternate_mode_fallback");
-                self.read_agent_identity_in_mode(owned_agent_id, second_mode)
+                self.read_agent_identity_in_mode(owned_agent_id, second_mode, observation)
                     .await?
             }
         };
@@ -313,12 +320,27 @@ impl DefaultWorkerService {
         &self,
         owned_agent_id: &OwnedAgentId,
         agent_mode: AgentMode,
+        observation: Option<&crate::storage::indexed::AgentObservationSink>,
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
-        let entry = self
-            .oplog_service
-            .read_source(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
-            .await?
-            .remove(&OplogIndex::INITIAL);
+        let entry = match observation {
+            Some(observation) => {
+                self.oplog_service
+                    .read_source_present(
+                        owned_agent_id,
+                        agent_mode,
+                        OplogIndex::INITIAL,
+                        1,
+                        observation,
+                    )
+                    .await?
+            }
+            None => {
+                self.oplog_service
+                    .read_source(owned_agent_id, agent_mode, OplogIndex::INITIAL, 1)
+                    .await?
+            }
+        }
+        .remove(&OplogIndex::INITIAL);
         match entry {
             None => Ok(None),
             Some(ref create_entry @ OplogEntry::Create { ref parameters, .. })
@@ -345,7 +367,7 @@ impl DefaultWorkerService {
         deleting_mode: AgentMode,
     ) -> Result<Option<ResolvedAgentIdentity>, WorkerExecutorError> {
         if let Some(identity) = self
-            .read_agent_identity_in_mode(owned_agent_id, deleting_mode)
+            .read_agent_identity_in_mode(owned_agent_id, deleting_mode, None)
             .await?
         {
             return Ok(Some(identity));
@@ -354,7 +376,7 @@ impl DefaultWorkerService {
             AgentMode::Durable => AgentMode::Ephemeral,
             AgentMode::Ephemeral => AgentMode::Durable,
         };
-        self.read_agent_identity_in_mode(owned_agent_id, alternate_mode)
+        self.read_agent_identity_in_mode(owned_agent_id, alternate_mode, None)
             .await
     }
 }

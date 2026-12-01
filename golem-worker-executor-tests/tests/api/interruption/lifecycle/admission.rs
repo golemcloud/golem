@@ -5,6 +5,7 @@ mod initialization {
     use super::*;
     use anyhow::Context as _;
     use golem_common::model::InterruptKind;
+    use golem_common::model::agent::AgentMode;
     use golem_common::model::oplog::{AgentError, OplogEntry, OplogErrorKind};
     use golem_worker_executor::services::{HasOplog, UsesAllDeps};
     use golem_worker_executor::worker::Worker;
@@ -120,6 +121,11 @@ mod initialization {
             callers::anonymous(),
             golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
             invocation_create_intent(&executor, component.id, &name, durable, &key, "increment"),
+            Some(if durable {
+                AgentMode::Durable
+            } else {
+                AgentMode::Ephemeral
+            }),
         )
         .await?;
         let mut initializer = worker

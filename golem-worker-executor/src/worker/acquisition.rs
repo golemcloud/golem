@@ -36,6 +36,18 @@ pub(crate) struct AcquisitionAdmission {
     pub observe_failed: bool,
 }
 
+impl AcquisitionAdmission {
+    pub fn for_mode(mode: Option<AgentMode>) -> Self {
+        Self {
+            mode,
+            freshness_key: None,
+            after_freshness: Ok(()),
+            check_health: false,
+            observe_failed: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ConstructionError {
     RequestRejected(WorkerExecutorError),
@@ -241,6 +253,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             caller,
             InvocationFreshnessDisposition::MayExist,
             CreateIntent::Existing,
+            None,
         )
         .await
     }
@@ -255,6 +268,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         caller: Caller,
         freshness_disposition: InvocationFreshnessDisposition,
         create_intent: CreateIntent,
+        agent_mode: Option<AgentMode>,
     ) -> Result<Arc<Self>, WorkerExecutorError>
     where
         T: HasAll<Ctx> + Clone + Send + Sync + 'static,
@@ -271,7 +285,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 Ok(caller),
                 freshness_disposition,
                 create_intent,
-                None,
+                Some(AcquisitionAdmission::for_mode(agent_mode)),
             )
             .await
     }
@@ -459,6 +473,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             caller,
             freshness_disposition,
             CreateIntent::Existing,
+            None,
         )
         .await?;
         Self::start_if_needed(worker.clone()).await?;
@@ -728,6 +743,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             admission.as_ref(),
                         )
                         .await;
+                        if metadata.is_err()
+                            && let Some(attempt) = lifecycle.read_attempt()
+                            && let Some(claim) = attempt.take_claim().await
+                            && let Some(seal) = worker.deps.oplog_service().seal_service()
+                        {
+                            seal.remove_inserted_claim(&worker.owned_agent_id, claim)
+                                .await?;
+                        }
                         if let Err(error) = &metadata
                             && crate::services::oplog::OplogReadAttempt::is_invalidated_error(
                                 error.error(),
@@ -738,8 +761,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                                 lifecycle.set_read_attempt(None);
                                 continue;
                             }
-                            break Err(WorkerExecutorError::runtime(
-                                "Oplog authority changed repeatedly during acquisition",
+                            break Err(OplogError::Unavailable(
+                                "Oplog authority changed repeatedly during acquisition".into(),
                             )
                             .into());
                         }
@@ -1565,25 +1588,30 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .begin_read_attempt(owned_agent_id, None)
                     .await
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-                if let Some((nonce, error)) = frozen_failure.take()
-                    && attempt
-                        .record()
-                        .is_some_and(|record| record.writer_nonce == nonce)
-                {
-                    return Err(error);
-                }
                 lifecycle.set_read_attempt(Some(Arc::new(attempt)));
             }
             let attempt = lifecycle.read_attempt().cloned();
+            let mut confirmed_frozen_failure = false;
             let result = async {
                 let metadata = match &attempt {
                     Some(attempt) => {
                         this.worker_service()
                             .get_for_acquisition(owned_agent_id, attempt)
-                            .await?
+                            .await
                     }
-                    None => this.worker_service().get(owned_agent_id).await?,
+                    None => this.worker_service().get(owned_agent_id).await,
                 };
+                if let Some(attempt) = &attempt
+                    && attempt.is_selected()
+                    && let Some((nonce, error)) = frozen_failure.take()
+                    && attempt
+                        .record()
+                        .is_some_and(|record| record.writer_nonce == nonce)
+                {
+                    confirmed_frozen_failure = true;
+                    return Err(error);
+                }
+                let metadata = metadata?;
                 let Some(metadata) = metadata else {
                     return Ok(None);
                 };
@@ -1603,6 +1631,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .map(Some)
             }
             .await;
+            if confirmed_frozen_failure {
+                return result;
+            }
             if let Err(error) = &result
                 && crate::services::oplog::OplogReadAttempt::is_invalidated_error(error)
             {
@@ -1627,9 +1658,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             }
             return result;
         }
-        Err(WorkerExecutorError::runtime(
-            "Oplog authority changed repeatedly during acquisition",
-        ))
+        Err(
+            OplogError::Unavailable("Oplog authority changed repeatedly during acquisition".into())
+                .into(),
+        )
     }
     pub(in crate::worker) async fn hydrate_existing_worker_metadata<
         T: HasWorkerService + HasComponentService + HasOplogService + HasConfig + Sync,
@@ -1813,37 +1845,83 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .oplog_service()
             .seal_service()
             .filter(|seal| seal.enabled());
+        let creation_mode = if create_intent.owner().is_some() {
+            Some(
+                admission
+                    .and_then(|admission| admission.mode)
+                    .ok_or_else(|| {
+                        WorkerExecutorError::invalid_request(
+                            "A creating acquisition requires its agent mode",
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
         let mut frozen_failure = None;
+        let mut force_claim = false;
         for _ in 0..this.config().indexed_storage_retry.max_attempts.max(1) {
             lifecycle.set_read_attempt(None);
             if freshness != InvocationFreshnessDisposition::KnownFresh
                 && let Some(seal) = &seal
             {
-                let attempt = seal
-                    .begin_read_attempt(
+                let attempt = if let (Some(mode), Some(epoch)) = (creation_mode, shard_epoch) {
+                    use crate::services::oplog::AcquisitionReadOwnership;
+                    let pin = if force_claim {
+                        None
+                    } else {
+                        this.oplog_service()
+                            .pin_reusable(lifecycle, &owned_agent_id.agent_id, epoch)
+                            .await
+                    };
+                    let ownership = match pin {
+                        Some(pin) => AcquisitionReadOwnership::Reusable(pin),
+                        None => AcquisitionReadOwnership::Claimed(
+                            seal.claim_for_acquisition(owned_agent_id, mode, epoch)
+                                .await?,
+                        ),
+                    };
+                    seal.begin_creation_read_attempt(owned_agent_id, mode, ownership)
+                        .await
+                } else {
+                    seal.begin_read_attempt(
                         owned_agent_id,
                         admission.and_then(|admission| admission.mode),
                     )
                     .await
-                    .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
-                if let Some((nonce, error)) = frozen_failure.take()
-                    && attempt
-                        .record()
-                        .is_some_and(|record| record.writer_nonce == nonce)
-                {
-                    return Err(error);
                 }
+                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
                 lifecycle.set_read_attempt(Some(Arc::new(attempt)));
             }
             let attempt = lifecycle.read_attempt().cloned();
+            let mut confirmed_frozen_failure = false;
             let result = async {
+                if let Some(attempt) = &attempt
+                    && !attempt.validate_reusable(lifecycle).await
+                {
+                    return Err(crate::services::oplog::OplogReadAttempt::invalidated().into());
+                }
                 let metadata = if freshness == InvocationFreshnessDisposition::KnownFresh {
-                    None
+                    Ok(None)
                 } else if let Some(attempt) = &attempt {
-                    this.worker_service().get_for_acquisition(owned_agent_id, attempt).await?
+                    this.worker_service().get_for_acquisition(owned_agent_id, attempt).await
                 } else {
-                    this.worker_service().get(owned_agent_id).await?
+                    this.worker_service().get(owned_agent_id).await
                 };
+                if let Some(attempt) = &attempt
+                    && !attempt.validate_reusable(lifecycle).await
+                {
+                    return Err(crate::services::oplog::OplogReadAttempt::invalidated().into());
+                }
+                if let Some(attempt) = &attempt
+                    && attempt.is_selected()
+                    && let Some((nonce, error)) = frozen_failure.take()
+                    && attempt.record().is_some_and(|record| record.writer_nonce == nonce)
+                {
+                    confirmed_frozen_failure = true;
+                    return Err(error);
+                }
+                let metadata = metadata?;
                 if let Some(admission) = admission {
                     if let Some(key) = &admission.freshness_key {
                         Self::validate_freshness_from_metadata(
@@ -1911,9 +1989,41 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     None => Ok(None),
                 }
             }.await;
+            let result = if let Some(attempt) = &attempt
+                && !attempt.validate_reusable(lifecycle).await
+            {
+                confirmed_frozen_failure = false;
+                Err(crate::services::oplog::OplogReadAttempt::invalidated().into())
+            } else {
+                result
+            };
+            if attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.reusable().is_some())
+                && result.is_err()
+            {
+                force_claim = true;
+            }
+            if confirmed_frozen_failure {
+                if let (Some(seal), Some(attempt)) = (&seal, &attempt)
+                    && let Some(claim) = attempt.take_claim().await
+                {
+                    seal.remove_inserted_claim(owned_agent_id, claim).await?;
+                }
+                return result;
+            }
+            if result.is_err()
+                && let (Some(seal), Some(attempt)) = (&seal, &attempt)
+                && let Some(claim) = attempt.take_claim().await
+            {
+                seal.remove_inserted_claim(owned_agent_id, claim).await?;
+            }
             if let Err(error) = &result
                 && crate::services::oplog::OplogReadAttempt::is_invalidated_error(error.error())
             {
+                if let Some(pin) = attempt.as_ref().and_then(|attempt| attempt.reusable()) {
+                    pin.retire();
+                }
                 continue;
             }
             if result.is_err()
@@ -1924,6 +2034,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                     .await
                     .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
                 {
+                    if let Some(pin) = attempt.reusable() {
+                        pin.retire();
+                    }
                     continue;
                 }
                 if let Err(ConstructionError::Failed(_)) = &result
@@ -1936,7 +2049,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             return result;
         }
         Err(
-            WorkerExecutorError::runtime("Oplog authority changed repeatedly during acquisition")
+            OplogError::Unavailable("Oplog authority changed repeatedly during acquisition".into())
                 .into(),
         )
     }

@@ -168,6 +168,7 @@ async fn pending_multi_poll(
             &key,
             "tcp_inputs_poll_p2",
         ),
+        Some(mode),
     )
     .await?;
     let stored_key = executor
@@ -524,6 +525,7 @@ async fn pending_multi_poll(
                     &fresh_key,
                     "tcp_inputs_poll_p2",
                 ),
+                Some(AgentMode::Ephemeral),
             )
             .await?;
             cleanup.push((fresh_owned.clone(), fresh_worker.clone()));

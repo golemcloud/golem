@@ -108,6 +108,7 @@ async fn native_failed_cleanup_releases_execution_refuses_startup_and_repairs(
                 idempotency_key: None,
                 exclusive: false,
             },
+            Some(AgentMode::Durable),
         )
         .await?;
         if later {

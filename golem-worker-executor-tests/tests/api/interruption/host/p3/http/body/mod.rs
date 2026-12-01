@@ -165,6 +165,7 @@ async fn pending_response_body(
             &key,
             "get_for_quota_wait",
         ),
+        Some(mode),
     )
     .await?;
     let stored_key = executor

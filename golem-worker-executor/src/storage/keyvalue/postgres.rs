@@ -692,6 +692,30 @@ impl KeyValueStorage for PostgresKeyValueStorage {
             .map_err(KeyValueStorageError::from)
     }
 
+    async fn set_contains(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        _entity_name: &'static str,
+        namespace: KeyValueStorageNamespace,
+        key: &str,
+        value: &[u8],
+    ) -> Result<bool, KeyValueStorageError> {
+        let query = sqlx::query_as::<_, (bool,)>(
+            "SELECT EXISTS(SELECT 1 FROM set_storage WHERE namespace = $1 AND key = $2 AND value = $3);",
+        )
+        .bind(Self::namespace(namespace))
+        .bind(key)
+        .bind(value);
+
+        self.pool
+            .with_ro(svc_name, api_name)
+            .fetch_one_as::<(bool,), _>(query)
+            .await
+            .map(|row| row.0)
+            .map_err(KeyValueStorageError::from)
+    }
+
     async fn members_of_set(
         &self,
         svc_name: &'static str,

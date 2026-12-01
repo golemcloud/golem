@@ -14,7 +14,7 @@
 use super::*;
 use async_trait::async_trait;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::{AgentConfigEntryDto, AgentConfigSource};
+use golem_common::model::agent::{AgentConfigEntryDto, AgentConfigSource, AgentMode};
 use golem_common::model::application::ApplicationId;
 use golem_common::model::component::{ComponentId, ComponentRevision};
 use golem_common::model::component_metadata::ComponentMetadata;
@@ -174,6 +174,7 @@ async fn identical_keyed_record_config_retry_is_admitted(
                         exclusive: true,
                         idempotency_key: Some(key),
                     },
+                    Some(AgentMode::Durable),
                 )
                 .await
             }

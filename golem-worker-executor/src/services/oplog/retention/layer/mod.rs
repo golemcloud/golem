@@ -28,6 +28,7 @@ use crate::services::oplog::{
     ReservedRawStartBuilder, ScanPage, SealService, StagePublication, StreamSessionIndexService,
     UnreadableOplog, WorkerTasks,
 };
+use crate::storage::indexed::AgentObservationSink;
 use crate::storage::keyvalue::KeyValueStorage;
 use async_trait::async_trait;
 use golem_common::model::agent::AgentMode;
@@ -363,6 +364,15 @@ impl OplogService for RetentionOplogService {
         self.inner.lock_lifecycle(agent_id).await
     }
 
+    async fn pin_reusable(
+        &self,
+        lifecycle: &OplogLifecycleGuard,
+        agent_id: &AgentId,
+        epoch: ShardEpoch,
+    ) -> Option<crate::services::oplog::PinnedReusableOplog> {
+        self.inner.pin_reusable(lifecycle, agent_id, epoch).await
+    }
+
     fn set_stream_session_index(&self, index: Arc<StreamSessionIndexService>) {
         self.inner.set_stream_session_index(index);
     }
@@ -552,8 +562,31 @@ impl OplogService for RetentionOplogService {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
+        observation: &AgentObservationSink,
     ) -> Result<OplogIndex, UnreadableOplog> {
-        self.inner.get_last_index_present(id, mode).await
+        self.inner
+            .get_last_index_present(id, mode, observation)
+            .await
+    }
+
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, String> {
+        self.inner
+            .try_get_last_index_present(id, mode, observation)
+            .await
+    }
+
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, String> {
+        self.inner.try_exists_present(id, mode, observation).await
     }
 
     async fn read_source_present(
@@ -562,13 +595,15 @@ impl OplogService for RetentionOplogService {
         mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: &AgentObservationSink,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.read_with_retention(
             id,
             mode,
             idx,
             n,
-            self.inner.read_source_present(id, mode, idx, n),
+            self.inner
+                .read_source_present(id, mode, idx, n, observation),
         )
         .await
     }
@@ -579,13 +614,14 @@ impl OplogService for RetentionOplogService {
         mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: &AgentObservationSink,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         self.read_with_retention(
             id,
             mode,
             idx,
             n,
-            self.inner.read_exact_present(id, mode, idx, n),
+            self.inner.read_exact_present(id, mode, idx, n, observation),
         )
         .await
     }

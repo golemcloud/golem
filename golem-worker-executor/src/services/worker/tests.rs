@@ -19,9 +19,11 @@ use super::*;
 use crate::model::ExecutionStatus;
 use crate::services::golem_config::ScanBudget;
 use crate::services::oplog::Oplog;
+use crate::services::oplog::OplogArchiveService;
 use crate::services::oplog::ScanPage;
 use crate::services::oplog::UnreadableOplog;
 use crate::services::shard::ShardServiceDefault;
+use crate::storage::indexed::AgentObservationSink;
 use crate::storage::keyvalue::KeyValueStorageError;
 use crate::storage::keyvalue::fault_injecting::{
     FaultInjectingKeyValueStorage, KeyValueStorageFaults,
@@ -59,6 +61,7 @@ struct IndexTestOplogService {
     entries: BTreeMap<OplogIndex, OplogEntry>,
     stream_index: std::sync::OnceLock<Arc<StreamSessionIndexService>>,
     seal: std::sync::OnceLock<Arc<crate::services::oplog::SealService>>,
+    archive: std::sync::OnceLock<Arc<dyn OplogArchiveService>>,
     churn_authority:
         std::sync::OnceLock<Arc<crate::storage::indexed::memory::InMemoryIndexedStorage>>,
     reads: StdMutex<Vec<(OplogIndex, u64)>>,
@@ -75,6 +78,7 @@ impl IndexTestOplogService {
             entries,
             stream_index: std::sync::OnceLock::new(),
             seal: std::sync::OnceLock::new(),
+            archive: std::sync::OnceLock::new(),
             churn_authority: std::sync::OnceLock::new(),
             reads: StdMutex::new(Vec::new()),
             delete_attempts: AtomicUsize::new(0),
@@ -105,8 +109,121 @@ impl IndexTestOplogService {
 
 #[async_trait]
 impl OplogService for IndexTestOplogService {
+    async fn pin_reusable(
+        &self,
+        _lifecycle: &OplogLifecycleGuard,
+        _agent_id: &AgentId,
+        _epoch: ShardEpoch,
+    ) -> Option<crate::services::oplog::PinnedReusableOplog> {
+        None
+    }
+
     fn seal_service(&self) -> Option<Arc<crate::services::oplog::SealService>> {
         self.seal.get().cloned()
+    }
+
+    async fn get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        if let Some(archive) = self.archive.get() {
+            return archive
+                .get_last_index_observed(id, mode, observation)
+                .await
+                .map_err(|error| {
+                    UnreadableOplog::new(
+                        &id.agent_id,
+                        crate::services::oplog::OplogReadError::of_archive(
+                            crate::services::oplog::OplogReadSource::Archive(0),
+                            error,
+                        ),
+                    )
+                });
+        }
+        self.get_last_index(id, mode).await
+    }
+
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, String> {
+        self.get_last_index_present(id, mode, observation)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn read_source_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        let Some(archive) = self.archive.get() else {
+            return self.read_source(id, mode, idx, n).await;
+        };
+        // Both sides of the fault gate read the actual manifest and chunks. In particular,
+        // an empty manifest still contributes its atomic authority observation.
+        archive
+            .read_source_observed(id, mode, idx, n, observation)
+            .await
+            .map_err(|error| UnreadableOplog::new(&id.agent_id, error))?;
+        let injected = self.read_exact(id, mode, idx, n).await;
+        let actual = archive
+            .read_source_observed(id, mode, idx, n, observation)
+            .await
+            .map_err(|error| UnreadableOplog::new(&id.agent_id, error));
+        let injected = injected?;
+        let actual = actual?;
+        if injected.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        Ok(actual)
+    }
+
+    async fn read_exact_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        if self.archive.get().is_none() {
+            return self.read_exact(id, mode, idx, n).await;
+        }
+        let entries = self
+            .read_source_present(id, mode, idx, n, observation)
+            .await?;
+        crate::services::oplog::exact_from_source(
+            crate::services::oplog::OplogReadSource::Archive(0),
+            idx,
+            n,
+            entries,
+        )
+        .map_err(|error| UnreadableOplog::new(&id.agent_id, error))
+    }
+
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, String> {
+        if let Some(archive) = self.archive.get() {
+            return archive
+                .exists_observed(id, mode, observation)
+                .await
+                .map_err(|error| error.to_string());
+        }
+        self.exists(id, mode)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn staged_exists(
@@ -556,15 +673,86 @@ struct ColdSealFixture {
     _scheduler: Arc<UnusedSealScheduler>,
 }
 
+impl crate::services::HasWorkerService for ColdSealFixture {
+    fn worker_service(&self) -> Arc<dyn WorkerService> {
+        self.service.clone()
+    }
+}
+
+impl crate::services::HasOplogService for ColdSealFixture {
+    fn oplog_service(&self) -> Arc<dyn OplogService> {
+        self.oplog.clone()
+    }
+}
+
+impl crate::services::HasConfig for ColdSealFixture {
+    fn config(&self) -> Arc<GolemConfig> {
+        self.service.config.clone()
+    }
+}
+
+impl crate::services::HasComponentService for ColdSealFixture {
+    fn component_service(&self) -> Arc<dyn ComponentService> {
+        self.service.component_service.clone()
+    }
+}
+
 impl ColdSealFixture {
     async fn new() -> Self {
         Self::with_seal_storage(1, None, None).await
+    }
+
+    async fn with_live_shard_lease() -> Self {
+        use golem_common::model::{ShardLeaseClock, ShardLeaseRevision};
+        use std::time::{Duration, Instant, SystemTime};
+
+        let shard = Arc::new(ShardServiceDefault::new());
+        shard.register(
+            1,
+            &HashMap::from([(ShardId::new(0), ShardEpoch(1))]),
+            Some(ShardLeaseClock {
+                sent_at: Instant::now(),
+                wall_anchor: SystemTime::now(),
+                ttl: Duration::from_secs(60),
+            }),
+            ShardLeaseRevision {
+                incarnation: Uuid::new_v4(),
+                number: 1,
+            },
+            std::num::NonZeroUsize::MIN,
+        );
+        let fixture = Self::with_seal_storage_and_shard(1, None, None, shard).await;
+        assert!(
+            fixture
+                .oplog
+                .seal
+                .get()
+                .unwrap()
+                .deadline(&fixture.id(), fixture.record.writer_epoch)
+                .is_some()
+        );
+        fixture
     }
 
     async fn with_seal_storage(
         blob_layers: usize,
         seal_indexed: Option<Arc<dyn crate::storage::indexed::IndexedStorage + Send + Sync>>,
         seal_blobs: Option<Arc<dyn golem_service_base::storage::blob::BlobStorage>>,
+    ) -> Self {
+        Self::with_seal_storage_and_shard(
+            blob_layers,
+            seal_indexed,
+            seal_blobs,
+            Arc::new(ShardServiceDefault::new()),
+        )
+        .await
+    }
+
+    async fn with_seal_storage_and_shard(
+        blob_layers: usize,
+        seal_indexed: Option<Arc<dyn crate::storage::indexed::IndexedStorage + Send + Sync>>,
+        seal_blobs: Option<Arc<dyn golem_service_base::storage::blob::BlobStorage>>,
+        shard: Arc<ShardServiceDefault>,
     ) -> Self {
         use crate::services::oplog::{BlobOplogArchiveService, OplogArchiveService, SealService};
         let id = test_owned_agent_id("cold-seal-reader");
@@ -581,7 +769,15 @@ impl ColdSealFixture {
             Arc::new(InMemoryKeyValueStorage::new()),
             faults.clone(),
         ));
-        let service = index_test_service_with(storage, oplog.clone());
+        let mut config = GolemConfig::default();
+        config.invocation_results.physical_index_catch_up_chunk_size = 2;
+        let service = Arc::new(DefaultWorkerService::new(
+            storage,
+            shard.clone(),
+            oplog.clone(),
+            Arc::new(IndexTestComponentService),
+            Arc::new(config),
+        ));
         let result = service.get(&id).await.unwrap().unwrap();
         let mut metadata = result.initial_worker_metadata;
         metadata.last_known_status = result.last_known_status.unwrap();
@@ -589,8 +785,12 @@ impl ColdSealFixture {
         metadata.last_known_status.total_linear_memory_size = 9876;
         let indexed = Arc::new(crate::storage::indexed::memory::InMemoryIndexedStorage::new());
         let blobs = Arc::new(golem_service_base::storage::blob::memory::InMemoryBlobStorage::new());
-        let archive =
-            BlobOplogArchiveService::new(blobs.clone(), indexed.clone(), 0, Default::default());
+        let archive = Arc::new(BlobOplogArchiveService::new(
+            blobs.clone(),
+            indexed.clone(),
+            0,
+            Default::default(),
+        ));
         archive
             .open(&id, AgentMode::Durable, None, metadata.fingerprint)
             .await
@@ -623,13 +823,14 @@ impl ColdSealFixture {
         let scheduler = Arc::new(UnusedSealScheduler);
         let scheduler_ref: Arc<dyn crate::services::scheduler::SchedulerService> =
             scheduler.clone();
+        oplog.archive.set(archive).unwrap();
         oplog
             .seal
             .set(Arc::new(SealService::new(
                 seal_indexed.unwrap_or_else(|| indexed.clone()),
                 seal_blobs.unwrap_or_else(|| blobs.clone()),
                 service.key_value_storage.clone(),
-                Arc::new(ShardServiceDefault::new()),
+                shard,
                 Arc::downgrade(&scheduler_ref),
                 config,
                 Default::default(),
@@ -652,6 +853,24 @@ impl ColdSealFixture {
 
     fn id(&self) -> OwnedAgentId {
         self.record.metadata.owned_agent_id()
+    }
+
+    async fn add_running_member(&self, fingerprint: AgentFingerprint) {
+        let assignment = self.service.shard_service.current_assignment().unwrap();
+        let shard_id = ShardId::from_agent_id(&self.id().agent_id, assignment.number_of_shards);
+        self.service
+            .key_value_storage
+            .with_entity("test", "add_running_member", "agent_id")
+            .add_to_set(
+                KeyValueStorageNamespace::RunningWorkers,
+                &DefaultWorkerService::running_in_shard_key(&shard_id),
+                &RunningWorker {
+                    owned_agent_id: self.id(),
+                    fingerprint,
+                },
+            )
+            .await
+            .unwrap();
     }
 
     fn cold_cache_mutations(&self) -> [usize; 4] {
@@ -817,6 +1036,124 @@ impl ColdSealFixture {
 
 #[test]
 #[test_r::timeout("10s")]
+async fn seal_generation_matching_running_member_prevents_retirement() {
+    let fixture = ColdSealFixture::with_live_shard_lease().await;
+    fixture.add_running_member(fixture.record.fingerprint).await;
+    let retired = AtomicBool::new(false);
+
+    let result = fixture
+        .service
+        .seal_generation(
+            fixture.record.metadata.clone(),
+            fixture.record.writer_epoch,
+            Box::pin(async {
+                retired.store(true, Ordering::SeqCst);
+                Ok(None)
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result, None);
+    assert!(!retired.load(Ordering::SeqCst));
+    assert_eq!(fixture.faults.calls("seal_running_workers"), 1);
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn seal_generation_matching_running_member_inserted_during_retirement_refuses_seal() {
+    let fixture = ColdSealFixture::with_live_shard_lease().await;
+    let metadata = fixture.record.metadata.clone();
+    assert!(seal_status_is_eligible(&metadata.last_known_status));
+    let retired = AtomicBool::new(false);
+
+    let result = fixture
+        .service
+        .seal_generation(
+            metadata.clone(),
+            fixture.record.writer_epoch,
+            Box::pin(async {
+                retired.store(true, Ordering::SeqCst);
+                fixture.add_running_member(metadata.fingerprint).await;
+                Ok(Some(metadata.clone()))
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result, None);
+    assert!(retired.load(Ordering::SeqCst));
+    assert_eq!(fixture.faults.calls("seal_running_workers"), 2);
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn seal_generation_stale_running_member_does_not_prevent_retirement() {
+    let fixture = ColdSealFixture::with_live_shard_lease().await;
+    let stale_fingerprint = AgentFingerprint::new();
+    assert_ne!(stale_fingerprint, fixture.record.fingerprint);
+    fixture.add_running_member(stale_fingerprint).await;
+    let retired = AtomicBool::new(false);
+
+    let result = fixture
+        .service
+        .seal_generation(
+            fixture.record.metadata.clone(),
+            fixture.record.writer_epoch,
+            Box::pin(async {
+                retired.store(true, Ordering::SeqCst);
+                Ok(None)
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result, None);
+    assert!(retired.load(Ordering::SeqCst));
+    assert_eq!(fixture.faults.calls("seal_running_workers"), 1);
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn seal_generation_running_member_probe_errors_are_propagated() {
+    for successful_probes in [0, 1] {
+        let fixture = ColdSealFixture::with_live_shard_lease().await;
+        let metadata = fixture.record.metadata.clone();
+        assert!(seal_status_is_eligible(&metadata.last_known_status));
+        let storage_error =
+            KeyValueStorageError::Other(format!("running member probe {successful_probes} failed"));
+        fixture.faults.fail_after(
+            "seal_running_workers",
+            successful_probes,
+            1,
+            storage_error.clone(),
+        );
+        let retired = AtomicBool::new(false);
+
+        let error = fixture
+            .service
+            .seal_generation(
+                metadata.clone(),
+                fixture.record.writer_epoch,
+                Box::pin(async {
+                    retired.store(true, Ordering::SeqCst);
+                    Ok(Some(metadata.clone()))
+                }),
+            )
+            .await
+            .expect_err("a failed membership probe must not become a seal refusal");
+
+        assert_eq!(error, WorkerExecutorError::runtime(storage_error));
+        assert_eq!(retired.load(Ordering::SeqCst), successful_probes == 1);
+        assert_eq!(
+            fixture.faults.calls("seal_running_workers"),
+            successful_probes + 1
+        );
+    }
+}
+
+#[test]
+#[test_r::timeout("10s")]
 async fn cold_reads_keep_presence_authoritative_without_publishing_caches() {
     for has_record in [false, true] {
         let fixture = ColdSealFixture::new().await;
@@ -882,7 +1219,7 @@ async fn cold_reads_do_not_list_seal_records_for_stable_presence_or_disabled_sea
     pool.close().await;
     let directory = tempfile::tempdir().unwrap();
     let multi_sqlite: Arc<dyn IndexedStorage + Send + Sync> =
-        Arc::new(MultiSqliteIndexedStorage::new(directory.path(), 1, false));
+        Arc::new(MultiSqliteIndexedStorage::new(directory.path(), 1, false, 2, 1).unwrap());
     let cases = [
         (0, None, false),
         (1, Some(multi_sqlite), false),
@@ -985,7 +1322,7 @@ async fn cold_reads_retry_frozen_authority_after_release_during_identity_read() 
 
 #[test]
 #[test_r::timeout("10s")]
-async fn cold_get_uses_frozen_metadata_after_release_during_status_read() {
+async fn cold_status_cache_read_preserves_errors_and_retries_observed_release() {
     for fail_read in [false, true] {
         let fixture = ColdSealFixture::new().await;
         let gate = if fail_read {
@@ -1008,11 +1345,21 @@ async fn cold_get_uses_frozen_metadata_after_release_during_status_read() {
             .unwrap();
         fixture.release().await;
         gate.release();
-        let result = reader.await.unwrap().unwrap().unwrap();
-        assert_eq!(
-            result.last_known_status,
-            Some(fixture.record.metadata.last_known_status.clone())
-        );
+        let result = reader.await.unwrap();
+        if fail_read {
+            assert_eq!(
+                result.unwrap_err(),
+                WorkerExecutorError::runtime(format!(
+                    "failed to get agent status for {} from KV storage: released",
+                    fixture.id()
+                ))
+            );
+        } else {
+            assert_eq!(
+                result.unwrap().unwrap().last_known_status,
+                Some(fixture.record.metadata.last_known_status.clone())
+            );
+        }
         fixture.assert_no_cold_caches().await;
     }
 }
@@ -1140,6 +1487,36 @@ async fn cold_metadata_and_identity_authority_churn_remains_retryable() {
             WorkerExecutorError::RecoveryRequired { .. }
         ));
     }
+}
+
+#[test]
+#[test_r::timeout("10s")]
+async fn cold_acquisition_authority_exhaustion_is_unavailable() {
+    let fixture = ColdSealFixture::new().await;
+    fixture.install_generation().await;
+    fixture
+        .oplog
+        .churn_authority
+        .set(fixture.indexed.clone())
+        .unwrap();
+    fixture.oplog.clear_reads();
+    let id = fixture.id();
+    let oplogs = crate::services::oplog::OpenOplogs::new("cold-acquisition");
+    let mut lifecycle = oplogs.lock_lifecycle(&id.agent_id).await;
+    let result =
+        crate::worker::Worker::<crate::workerctx::default::Context>::get_existing_worker_metadata(
+            &fixture,
+            &mut lifecycle,
+            &id,
+            None,
+            Some(ShardEpoch(1)),
+        )
+        .await;
+    assert!(matches!(result, Err(WorkerExecutorError::ShardingNotReady)));
+    assert!(
+        fixture.oplog.read_starts().len() > 1,
+        "acquisition must exhaust its retry budget"
+    );
 }
 
 #[test]
@@ -3173,6 +3550,68 @@ struct FakeOplogService {
 
 #[async_trait]
 impl OplogService for FakeOplogService {
+    async fn pin_reusable(
+        &self,
+        _lifecycle: &OplogLifecycleGuard,
+        _agent_id: &AgentId,
+        _epoch: ShardEpoch,
+    ) -> Option<crate::services::oplog::PinnedReusableOplog> {
+        None
+    }
+
+    async fn get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.get_last_index(id, mode).await
+    }
+
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, String> {
+        self.get_last_index(id, mode)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn read_source_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        _observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.read_source(id, mode, idx, n).await
+    }
+
+    async fn read_exact_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        _observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.read_exact(id, mode, idx, n).await
+    }
+
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &AgentObservationSink,
+    ) -> Result<bool, String> {
+        self.exists(id, mode)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     async fn staged_exists(
         &self,
         _owned_agent_id: &OwnedAgentId,

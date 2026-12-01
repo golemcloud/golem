@@ -125,6 +125,7 @@ pub(super) async fn pending_sleep(
         callers::anonymous(),
         golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
         invocation_create_intent(&executor, component.id, &name, durable, &key, abi.method()),
+        Some(mode),
     )
     .await?;
     let stored_key = executor

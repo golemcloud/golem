@@ -582,10 +582,11 @@ async fn sealed_open_producer_deletion_preserves_ordinary_attached_consumer_fail
                 .any(|entry| matches!(entry.entry, PublicOplogEntry::StreamTerminal(_))),
             "the producer output must still be open before deletion"
         );
-        let indexed = SqliteIndexedStorage::configured(&derive_disjoint_sqlite_config(
-            &sqlite_storage_config(deps, &context),
-            "indexed",
-        ))
+        let indexed = SqliteIndexedStorage::configured(
+            &derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed"),
+            2,
+            1,
+        )
         .await?;
         if seal_producer {
             let worker = executor.active_agents().try_get(&producer).await.unwrap();
@@ -1103,12 +1104,12 @@ async fn sealed_duplicate(
         derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed");
     let indexed: Arc<dyn IndexedStorage + Send + Sync> = if let Some(config) = &postgres_config {
         Arc::new(
-            PostgresIndexedStorage::configured(config)
+            PostgresIndexedStorage::configured(config, 2, 1)
                 .await
                 .map_err(anyhow::Error::msg)?,
         )
     } else {
-        Arc::new(SqliteIndexedStorage::configured(&indexed_config).await?)
+        Arc::new(SqliteIndexedStorage::configured(&indexed_config, 2, 1).await?)
     };
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -2949,10 +2950,11 @@ async fn interrupted_ephemeral_retirement_evicts_without_sealing_under_a_valid_l
                 if method.method_name == "instance")
     )), "the interrupt must reach startup, not the method: {history:#?}");
     assert_no_seal_records(blobs.get().unwrap().as_ref(), &owned).await?;
-    let indexed = SqliteIndexedStorage::configured(&derive_disjoint_sqlite_config(
-        &sqlite_storage_config(deps, &context),
-        "indexed",
-    ))
+    let indexed = SqliteIndexedStorage::configured(
+        &derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed"),
+        2,
+        1,
+    )
     .await?;
     assert!(
         indexed
@@ -3091,10 +3093,11 @@ async fn ephemeral_retirement_evicts_when_seal_storage_fails(
             .await?
             .is_empty()
     );
-    let indexed = SqliteIndexedStorage::configured(&derive_disjoint_sqlite_config(
-        &sqlite_storage_config(deps, &context),
-        "indexed",
-    ))
+    let indexed = SqliteIndexedStorage::configured(
+        &derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed"),
+        2,
+        1,
+    )
     .await?;
     assert!(
         indexed
@@ -3210,10 +3213,11 @@ async fn fenced_cold_ephemeral_archive_does_not_publish_a_seal_record(
         AgentStatus::Idle
     );
     install_sealable_lease(shard.get().unwrap().as_ref())?;
-    let indexed = SqliteIndexedStorage::configured(&derive_disjoint_sqlite_config(
-        &sqlite_storage_config(deps, &context),
-        "indexed",
-    ))
+    let indexed = SqliteIndexedStorage::configured(
+        &derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed"),
+        2,
+        1,
+    )
     .await?;
     let newer_epoch = ShardEpoch(epoch.0.checked_add(1).unwrap());
     {
@@ -3789,7 +3793,7 @@ async fn fully_archived_running_agent_stops_scheduling_and_seals_when_idle(
     assert_eq!(scheduled_action_count(deps, &context).await?, 0);
     let indexed_config =
         derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed");
-    let indexed = SqliteIndexedStorage::configured(&indexed_config).await?;
+    let indexed = SqliteIndexedStorage::configured(&indexed_config, 1, 1).await?;
     assert!(
         indexed
             .observe_agent("test", "running", &id)
@@ -4005,7 +4009,7 @@ async fn seal_declines_starting_generation(
     tokio::time::timeout(Duration::from_secs(30), readiness).await???;
     let indexed_config =
         derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed");
-    let indexed = SqliteIndexedStorage::configured(&indexed_config).await?;
+    let indexed = SqliteIndexedStorage::configured(&indexed_config, 1, 1).await?;
     tokio::time::timeout(Duration::from_secs(30), async {
         while indexed
             .observe_agent("test", "idle_retrigger", &id)
@@ -4290,7 +4294,7 @@ async fn deletion_race(
     let history = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
     let indexed_config =
         derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed");
-    let indexed = SqliteIndexedStorage::configured(&indexed_config).await?;
+    let indexed = SqliteIndexedStorage::configured(&indexed_config, 2, 1).await?;
     assert!(
         indexed
             .observe_agent("test", "resident_delete_race", &owned)
@@ -4668,11 +4672,11 @@ async fn sealed_cached_worker(
         derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed");
     let indexed: Arc<dyn IndexedStorage + Send + Sync> = match &postgres {
         Some(config) => Arc::new(
-            PostgresIndexedStorage::configured(config)
+            PostgresIndexedStorage::configured(config, 1, 1)
                 .await
                 .map_err(anyhow::Error::msg)?,
         ),
-        None => Arc::new(SqliteIndexedStorage::configured(&indexed_config).await?),
+        None => Arc::new(SqliteIndexedStorage::configured(&indexed_config, 1, 1).await?),
     };
     let resident = indexed.observe_agent("test", "before_seal", &owned).await?;
     assert!(resident.has_data);

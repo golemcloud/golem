@@ -26,6 +26,7 @@ use crate::services::oplog::{
     OplogCloseCompletion, OplogError, OplogFence, OplogService, OrderedOplogStart, PendingUpload,
     RawOplogPayloadDownloadError, ReservedRawStartBuilder, downcast_oplog, refuse_if_fenced,
 };
+use crate::storage::indexed::{AgentObservationSink, EpochClaimToken};
 use async_trait::async_trait;
 use futures::FutureExt;
 use golem_common::model::agent::AgentMode;
@@ -909,11 +910,25 @@ impl EphemeralOplog {
         fresh: bool,
         shard_epoch: Option<ShardEpoch>,
         fingerprint: AgentFingerprint,
+        first_opened: Option<Arc<dyn OplogArchive + Send + Sync>>,
+        observation: Option<&AgentObservationSink>,
+        mut claims: Option<&mut Vec<EpochClaimToken>>,
     ) -> Result<NEVec<Arc<dyn OplogArchive + Send + Sync>>, UnreadableOplog> {
         let mut shard_epoch = shard_epoch;
+        let mut first_opened = first_opened;
         let mut lower: Vec<Arc<dyn OplogArchive + Send + Sync>> = Vec::new();
         for (i, layer) in lower_services.iter().enumerate() {
-            let raw = if fresh {
+            let raw = if i == 0 && first_opened.is_some() {
+                Ok(first_opened.take().unwrap())
+            } else if let (Some(claims), Some(epoch)) = (claims.as_mut(), shard_epoch) {
+                layer
+                    .open_with_claim(owned_agent_id, agent_mode, epoch, fingerprint)
+                    .await
+                    .map(|(raw, claim)| {
+                        claims.extend(claim);
+                        raw
+                    })
+            } else if fresh {
                 layer
                     .open_fresh(owned_agent_id, agent_mode, shard_epoch, fingerprint)
                     .await
@@ -953,8 +968,15 @@ impl EphemeralOplog {
                         owned_agent_id.clone(),
                         multi_layer_oplog_service.clone(),
                         entry_count_limit,
+                        observation,
                     )
                     .await
+                    .map_err(|error| {
+                        UnreadableOplog::new(
+                            &owned_agent_id.agent_id,
+                            OplogReadError::of_archive(OplogReadSource::Archive(i), error),
+                        )
+                    })?
                 };
                 lower.push(Arc::new(wrapped));
             } else {

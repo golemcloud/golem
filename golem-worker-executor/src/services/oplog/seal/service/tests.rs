@@ -39,6 +39,283 @@ mod deletion_tests;
 mod scan_tests;
 
 #[test]
+async fn id_only_absence_and_sealed_ephemeral_acquisition_make_no_claim() {
+    use crate::services::oplog::tests::{
+        ReadCountingIndexedStorage, default_execution_status, default_last_known_status,
+    };
+
+    let indexed = Arc::new(ReadCountingIndexedStorage::new());
+    let f = Fixture::with_mode(indexed.clone(), AgentMode::Ephemeral).await;
+    let seal = f.service();
+    let service = f.oplog_service().await;
+    let mut missing = f.id();
+    missing.agent_id = AgentId::from_parts(7, 2126);
+    indexed.lifecycle_calls.lock().unwrap().clear();
+    f.blobs.reset();
+    let attempt = seal.begin_read_attempt(&missing, None).await.unwrap();
+    assert!(
+        attempt
+            .read_source(
+                &service,
+                &missing,
+                AgentMode::Durable,
+                OplogIndex::INITIAL,
+                1
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(attempt.is_absent());
+    assert_eq!(f.blobs.seal_lists().len(), 2);
+    assert!(
+        indexed
+            .lifecycle_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| *call == "observe_agent")
+    );
+
+    let pending = seal
+        .prepare(f.metadata.clone(), ShardEpoch(6))
+        .await
+        .unwrap()
+        .unwrap();
+    seal.remove_moved_copies(&pending).await.unwrap();
+    assert!(seal.release(&pending).await.unwrap());
+    indexed.lifecycle_calls.lock().unwrap().clear();
+    f.blobs.reset();
+    let attempt = seal.begin_read_attempt(&f.id(), None).await.unwrap();
+    assert_eq!(
+        attempt
+            .get_last_index(&service, &f.id(), AgentMode::Ephemeral)
+            .await
+            .unwrap(),
+        pending.record.last_index
+    );
+    let mut lifecycle = service.lock_lifecycle(&f.id().agent_id).await;
+    lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+    let oplog = service
+        .open(
+            &mut lifecycle,
+            &f.id(),
+            AgentMode::Ephemeral,
+            None,
+            f.metadata.clone(),
+            default_last_known_status(),
+            default_execution_status(AgentMode::Ephemeral),
+            Some(ShardEpoch(6)),
+        )
+        .await
+        .unwrap();
+    assert!(oplog.fence().is_some());
+    oplog.stop_and_wait().await.unwrap();
+    assert_eq!(f.blobs.seal_lists().len(), 2);
+    assert!(
+        indexed
+            .lifecycle_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| *call == "observe_agent")
+    );
+    f.assert_epoch(&pending.state, None).await;
+}
+
+#[test]
+#[test_r::timeout("60s")]
+async fn stale_may_exist_create_cannot_replace_a_higher_epoch_seal() {
+    use crate::services::oplog::tests::{default_execution_status, default_last_known_status};
+    use crate::services::oplog::{CommitLevel, EphemeralOplog, MultiLayerOplog};
+
+    for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+        let mut f = Fixture::with_mode(Arc::new(InMemoryIndexedStorage::new()), mode).await;
+        let stale_seal = f.service();
+        let state = stale_seal
+            .indexed_state(&f.id(), mode, &SealManifest::new())
+            .unwrap();
+        f.indexed
+            .delete_agent("test", "empty_target", &state, None, false)
+            .await
+            .unwrap();
+        let stale_service = f.oplog_service().await;
+        let mut lifecycle = stale_service.lock_lifecycle(&f.id().agent_id).await;
+        let claim = stale_seal
+            .claim_for_acquisition(&f.id(), mode, ShardEpoch(6))
+            .await
+            .unwrap();
+        let attempt = stale_seal
+            .begin_creation_read_attempt(&f.id(), mode, AcquisitionReadOwnership::Claimed(claim))
+            .await
+            .unwrap();
+        assert!(
+            attempt
+                .read_source(&stale_service, &f.id(), mode, OplogIndex::INITIAL, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(attempt.is_absent());
+        lifecycle.set_read_attempt(Some(Arc::new(attempt)));
+
+        // The other executor creates and fully releases while the stale constructor is paused.
+        f.shard = Arc::new(ShardServiceDefault::new());
+        f.register(7, true);
+        f.metadata.fingerprint = AgentFingerprint::new();
+        f.metadata.last_known_status.oplog_idx = OplogIndex::INITIAL;
+        let higher = f.oplog_service().await;
+        let initial = Fixture::initial_entry(&f.metadata);
+        let live = higher
+            .create_fresh(
+                &mut higher.lock_lifecycle(&f.id().agent_id).await,
+                &f.id(),
+                mode,
+                initial.clone(),
+                f.metadata.clone(),
+                default_last_known_status(),
+                default_execution_status(mode),
+                Some(ShardEpoch(7)),
+            )
+            .await
+            .unwrap();
+        live.commit(CommitLevel::Always).await.unwrap();
+        let mut drained = false;
+        for _ in 0..16 {
+            let more = match mode {
+                AgentMode::Durable => MultiLayerOplog::try_archive_blocking(&live).await.unwrap(),
+                AgentMode::Ephemeral => EphemeralOplog::try_archive_blocking(&live).await.unwrap(),
+            };
+            if more == Some(false) {
+                drained = true;
+                break;
+            }
+        }
+        assert!(drained);
+        live.stop_and_wait().await.unwrap();
+        let current = f.service();
+        let pending = current
+            .prepare(f.metadata.clone(), ShardEpoch(7))
+            .await
+            .unwrap()
+            .unwrap();
+        current.remove_moved_copies(&pending).await.unwrap();
+        assert!(current.release(&pending).await.unwrap());
+
+        let result = stale_service
+            .create(
+                &mut lifecycle,
+                &f.id(),
+                mode,
+                initial.clone(),
+                f.metadata.clone(),
+                default_last_known_status(),
+                default_execution_status(mode),
+                Some(ShardEpoch(6)),
+            )
+            .await;
+        match result {
+            Err(error) => assert!(OplogReadAttempt::is_invalidated_error(&error)),
+            Ok(oplog) => {
+                assert!(oplog.fence().is_some());
+                oplog.stop_and_wait().await.unwrap();
+            }
+        }
+        f.assert_epoch(&pending.state, None).await;
+        assert_eq!(
+            current
+                .record_in_mode(&f.id(), mode)
+                .await
+                .unwrap()
+                .unwrap()
+                .writer_nonce,
+            pending.record.writer_nonce
+        );
+        assert_eq!(
+            higher
+                .read_source(&f.id(), mode, OplogIndex::INITIAL, 1)
+                .await
+                .unwrap(),
+            BTreeMap::from([(OplogIndex::INITIAL, initial)])
+        );
+    }
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn ephemeral_open_released_after_its_first_layer_read_leaves_no_epoch_rows() {
+    use crate::services::oplog::tests::{
+        ReadCountingIndexedStorage, default_execution_status, default_last_known_status,
+    };
+
+    let indexed = Arc::new(ReadCountingIndexedStorage::new());
+    let mut f = Fixture::with_mode(indexed.clone(), AgentMode::Ephemeral).await;
+    let stale_seal = f.service();
+    let service = f.oplog_service().await;
+    let attempt = Arc::new(
+        stale_seal
+            .begin_read_attempt(&f.id(), Some(AgentMode::Ephemeral))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        attempt
+            .get_last_index(&service, &f.id(), AgentMode::Ephemeral)
+            .await
+            .unwrap(),
+        OplogIndex::from_u64(9)
+    );
+    assert!(attempt.is_present());
+    let fence = stale_seal
+        .indexed_state(&f.id(), AgentMode::Ephemeral, &SealManifest::new())
+        .unwrap()
+        .fence_namespace();
+    let (first_read, resume) = indexed.pause_next_read(fence, true);
+    let id = f.id();
+    let metadata = f.metadata.clone();
+    let opening = tokio::spawn(async move {
+        let mut lifecycle = service.lock_lifecycle(&id.agent_id).await;
+        lifecycle.set_read_attempt(Some(attempt));
+        service
+            .open(
+                &mut lifecycle,
+                &id,
+                AgentMode::Ephemeral,
+                None,
+                metadata,
+                default_last_known_status(),
+                default_execution_status(AgentMode::Ephemeral),
+                Some(ShardEpoch(6)),
+            )
+            .await
+    });
+    first_read.await.unwrap();
+
+    // A different executor takes over and releases all epoch rows before the old
+    // constructor opens its remaining layers.
+    f.shard = Arc::new(ShardServiceDefault::new());
+    f.register(7, true);
+    f.claim_ephemeral_epoch(ShardEpoch(7)).await;
+    let current = f.service();
+    let pending = current
+        .prepare(f.metadata.clone(), ShardEpoch(7))
+        .await
+        .unwrap()
+        .unwrap();
+    current.remove_moved_copies(&pending).await.unwrap();
+    assert!(current.release(&pending).await.unwrap());
+    resume.send(()).unwrap();
+    let error = opening
+        .await
+        .unwrap()
+        .expect_err("a released observation must not expose an owning oplog");
+    assert!(OplogReadAttempt::is_invalidated_error(&error));
+    f.assert_epoch(&pending.state, None).await;
+    f.assert_history(&pending.record).await;
+    assert!(!current.observe(&f.id()).await.unwrap().has_data);
+}
+
+#[test]
 async fn activation_reselects_a_newer_record_after_the_epoch_claim() {
     use crate::services::oplog::tests::{default_execution_status, default_last_known_status};
 
@@ -56,6 +333,13 @@ async fn activation_reselects_a_newer_record_after_the_epoch_claim() {
         .await
         .unwrap();
     let stale_oplog = f.oplog_service().await;
+    assert_eq!(
+        attempt
+            .get_last_index(&stale_oplog, &f.id(), AgentMode::Durable)
+            .await
+            .unwrap(),
+        pending.record.last_index
+    );
     let requester_shard = f.shard.clone();
 
     // A new executor owns epoch 7 while the old executor retains its unexpired local grant.
@@ -121,11 +405,19 @@ async fn activation_reselects_a_newer_record_after_the_epoch_claim() {
             .unwrap()
             .has_data
     );
+    f.assert_epoch(&newer.state, None).await;
 
     let selected = stale_seal
         .begin_read_attempt(&f.id(), Some(AgentMode::Durable))
         .await
         .unwrap();
+    assert_eq!(
+        selected
+            .get_last_index(&stale_oplog, &f.id(), AgentMode::Durable)
+            .await
+            .unwrap(),
+        newer.record.last_index
+    );
     assert_eq!(
         selected.record().unwrap().writer_nonce,
         newer.record.writer_nonce
@@ -154,16 +446,91 @@ async fn activation_reselects_a_newer_record_after_the_epoch_claim() {
 }
 
 #[test]
+#[test_r::timeout("30s")]
+async fn external_release_during_post_unseal_initialization_invalidates_owner() {
+    use crate::services::oplog::tests::{
+        ReadCountingIndexedStorage, default_execution_status, default_last_known_status,
+    };
+
+    let indexed = Arc::new(ReadCountingIndexedStorage::new());
+    let f = Fixture::new(indexed.clone()).await;
+    let seal = f.service();
+    let pending = seal
+        .prepare(f.metadata.clone(), ShardEpoch(6))
+        .await
+        .unwrap()
+        .unwrap();
+    seal.remove_moved_copies(&pending).await.unwrap();
+    assert!(seal.release(&pending).await.unwrap());
+    let service = f.oplog_service().await;
+    let attempt = Arc::new(
+        seal.begin_read_attempt(&f.id(), Some(AgentMode::Durable))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        attempt
+            .get_last_index(&service, &f.id(), AgentMode::Durable)
+            .await
+            .unwrap(),
+        pending.record.last_index
+    );
+    let (before_count, resume_count) = indexed.pause_next_read(
+        IndexedStorageNamespace::CompressedOpLog {
+            owned_agent_id: f.id(),
+            agent_mode: AgentMode::Durable,
+            level: 1,
+        },
+        false,
+    );
+    let original_observation = attempt.observation.clone();
+    let id = f.id();
+    let metadata = f.metadata.clone();
+    let opening = tokio::spawn(async move {
+        let mut lifecycle = service.lock_lifecycle(&id.agent_id).await;
+        lifecycle.set_read_attempt(Some(attempt));
+        service
+            .open(
+                &mut lifecycle,
+                &id,
+                AgentMode::Durable,
+                None,
+                metadata,
+                default_last_known_status(),
+                default_execution_status(AgentMode::Durable),
+                Some(ShardEpoch(6)),
+            )
+            .await
+    });
+    before_count.await.unwrap();
+    assert!(seal.observe(&f.id()).await.unwrap().has_data);
+    assert!(seal.release(&pending).await.unwrap());
+    resume_count.send(()).unwrap();
+    let error = opening
+        .await
+        .unwrap()
+        .expect_err("a release during restored initialization must expose no owner");
+    assert!(OplogReadAttempt::is_invalidated_error(&error));
+    assert!(original_observation.is_stable());
+    assert!(!original_observation.first().unwrap().has_data);
+}
+
+#[test]
 async fn read_attempt_keeps_one_selected_source_until_authority_changes() {
     for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
-        let f = Fixture::with_mode(Arc::new(InMemoryIndexedStorage::new()), mode).await;
+        let indexed = Arc::new(InMemoryIndexedStorage::new());
+        let f = Fixture::with_mode(indexed.clone(), mode).await;
         let seal = f.service();
         let service = f.oplog_service().await;
         f.blobs.reset();
+        let reads = indexed.read_count();
         let present = seal.begin_read_attempt(&f.id(), Some(mode)).await.unwrap();
-        assert!(present.is_present());
+        assert_eq!(indexed.read_count(), reads, "begin must not query storage");
+        assert_eq!(f.blobs.reads(), 0, "begin must not query blobs");
+        assert!(!present.is_selected());
         assert!(present.record().is_none());
-        assert_eq!(f.blobs.seal_lists().len(), 1);
+        assert!(!seal.validate_read_attempt(&f.id(), &present).await.unwrap());
+        assert_eq!(indexed.read_count(), reads);
         assert_eq!(
             present
                 .read_exact(&service, &f.id(), mode, OplogIndex::INITIAL, 9)
@@ -171,8 +538,11 @@ async fn read_attempt_keeps_one_selected_source_until_authority_changes() {
                 .unwrap(),
             f.original
         );
+        assert!(present.is_present());
+        let reads = indexed.read_count();
         assert!(seal.validate_read_attempt(&f.id(), &present).await.unwrap());
-        assert_eq!(f.blobs.seal_lists().len(), 1);
+        assert_eq!(indexed.read_count(), reads, "validation must not query");
+        assert!(f.blobs.seal_lists().is_empty(), "unmarked reads skip LIST");
 
         f.reject(&[5, 8]).await;
         let pending = seal
@@ -182,10 +552,32 @@ async fn read_attempt_keeps_one_selected_source_until_authority_changes() {
             .unwrap();
         seal.remove_moved_copies(&pending).await.unwrap();
         assert!(seal.release(&pending).await.unwrap());
+        assert!(seal.validate_read_attempt(&f.id(), &present).await.unwrap());
+        // A later mutation alone does not revalidate a quiet selected attempt. The next
+        // actual read observes the change without replacing its selected present source.
+        assert!(
+            present
+                .read_source(&service, &f.id(), mode, OplogIndex::INITIAL, 9)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(present.is_present());
         assert!(!seal.validate_read_attempt(&f.id(), &present).await.unwrap());
 
         f.blobs.reset();
+        let reads = indexed.read_count();
         let frozen = seal.begin_read_attempt(&f.id(), Some(mode)).await.unwrap();
+        assert_eq!(indexed.read_count(), reads);
+        assert_eq!(f.blobs.reads(), 0);
+        assert!(!frozen.is_selected());
+        assert_eq!(
+            frozen
+                .get_last_index(&service, &f.id(), mode)
+                .await
+                .unwrap(),
+            OplogIndex::from_u64(9)
+        );
         assert!(!frozen.is_present());
         assert!(!frozen.is_absent());
         assert_eq!(
@@ -219,15 +611,81 @@ async fn read_attempt_keeps_one_selected_source_until_authority_changes() {
                 .unwrap()
                 .is_empty()
         );
+        let reads = indexed.read_count();
         assert!(seal.validate_read_attempt(&f.id(), &frozen).await.unwrap());
+        assert_eq!(indexed.read_count(), reads);
         assert_eq!(f.blobs.seal_lists().len(), 1);
+
+        // Ephemeral restoration is permitted only for deletion.
+        seal.unseal_record(
+            &f.id(),
+            ShardEpoch(6),
+            &pending.record,
+            OplogOpenPurpose::Delete,
+        )
+        .await
+        .unwrap();
+        let restored = seal.begin_read_attempt(&f.id(), Some(mode)).await.unwrap();
+        assert_eq!(
+            restored
+                .read_exact(&service, &f.id(), mode, OplogIndex::INITIAL, 9)
+                .await
+                .unwrap(),
+            f.original
+        );
+        let before = seal.observe(&f.id()).await.unwrap();
+        assert!(seal.release(&pending).await.unwrap());
+        assert!(
+            restored
+                .read_source(&service, &f.id(), mode, OplogIndex::INITIAL, 9)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        seal.unseal_record(
+            &f.id(),
+            ShardEpoch(6),
+            &pending.record,
+            OplogOpenPurpose::Delete,
+        )
+        .await
+        .unwrap();
+        let after = seal.observe(&f.id()).await.unwrap();
+        assert!(before.has_data && after.has_data);
+        let before_marker = before.durable_marker.or(before.ephemeral_marker).unwrap();
+        let after_marker = after.durable_marker.or(after.ephemeral_marker).unwrap();
+        assert_eq!(before_marker.fingerprint, after_marker.fingerprint);
+        assert_ne!(before_marker.generation, after_marker.generation);
+        assert_eq!(
+            restored
+                .read_exact(&service, &f.id(), mode, OplogIndex::INITIAL, 9)
+                .await
+                .unwrap(),
+            f.original
+        );
+        assert!(restored.is_present());
+        assert!(restored.record().is_none());
+        let reads = indexed.read_count();
+        assert!(
+            !seal
+                .validate_read_attempt(&f.id(), &restored)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            indexed.read_count(),
+            reads,
+            "ABA invalidation stays latched"
+        );
     }
 }
 
 #[test]
 async fn absent_read_attempt_validation_does_not_list_again() {
-    let f = Fixture::new(Arc::new(InMemoryIndexedStorage::new())).await;
+    let indexed = Arc::new(InMemoryIndexedStorage::new());
+    let f = Fixture::new(indexed.clone()).await;
     let seal = f.service();
+    let service = f.oplog_service().await;
     let id = OwnedAgentId::new(f.id().environment_id(), &AgentId::from_parts(7, 9999));
     for (mode, lists) in [
         (Some(AgentMode::Durable), 1),
@@ -235,11 +693,43 @@ async fn absent_read_attempt_validation_does_not_list_again() {
         (None, 2),
     ] {
         f.blobs.reset();
+        let reads = indexed.read_count();
         let attempt = seal.begin_read_attempt(&id, mode).await.unwrap();
+        assert!(!attempt.is_selected());
+        assert_eq!(f.blobs.reads(), 0);
+        assert_eq!(indexed.read_count(), reads);
+        let read_mode = mode.unwrap_or(AgentMode::Durable);
+        assert!(
+            attempt
+                .read_source(&service, &id, read_mode, OplogIndex::INITIAL, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            attempt
+                .read_exact(&service, &id, read_mode, OplogIndex::INITIAL, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!attempt.is_selected());
+        assert!(!seal.validate_read_attempt(&id, &attempt).await.unwrap());
+        assert_eq!(f.blobs.reads(), 0);
+        assert_eq!(indexed.read_count(), reads);
+        assert_eq!(
+            attempt
+                .get_last_index(&service, &id, read_mode)
+                .await
+                .unwrap(),
+            OplogIndex::NONE
+        );
         assert!(attempt.is_absent());
         assert!(!attempt.is_present());
         assert!(attempt.record().is_none());
+        let reads = indexed.read_count();
         assert!(seal.validate_read_attempt(&id, &attempt).await.unwrap());
+        assert_eq!(indexed.read_count(), reads);
         assert_eq!(f.blobs.seal_lists().len(), lists);
     }
 }
@@ -268,7 +758,27 @@ async fn mode_addressed_records_list_only_the_requested_namespace() {
             seal.read_with_authority(
                 &missing,
                 mode,
-                || async { Ok::<_, OplogArchiveError>(false) },
+                |observations| {
+                    let missing = &missing;
+                    let indexed = &f.indexed;
+                    async move {
+                        indexed
+                            .exists_observed(
+                                "test",
+                                "missing_authority",
+                                IndexedStorageNamespace::OpLog {
+                                    owned_agent_id: missing.clone(),
+                                    agent_mode: mode.unwrap_or(AgentMode::Durable),
+                                },
+                                &missing.storage_key(),
+                                &observations,
+                            )
+                            .await
+                            .map_err(|error| {
+                                OplogArchiveError::of_indexed(&error, error.to_string())
+                            })
+                    }
+                },
                 |_| async { Ok(false) },
                 || Ok(true),
                 std::convert::identity,
@@ -438,6 +948,7 @@ impl Fixture {
             EnvironmentId::new(),
         );
         metadata.agent_mode = mode;
+        metadata.last_known_status.agent_mode = mode;
         metadata.created_at = metadata.created_at.rounded();
         metadata.last_known_status.oplog_idx = OplogIndex::from_u64(9);
         metadata.last_known_status.last_automatic_snapshot = Some(AutomaticSnapshot {
@@ -506,13 +1017,7 @@ impl Fixture {
             handle.append(&entries).await.unwrap();
         }
         if mode == AgentMode::Ephemeral {
-            assert!(
-                fixture
-                    .service()
-                    .claim_ephemeral(&fixture.id(), ShardEpoch(6))
-                    .await
-                    .unwrap()
-            );
+            fixture.claim_ephemeral_epoch(ShardEpoch(6)).await;
         }
         fixture
     }
@@ -602,6 +1107,23 @@ impl Fixture {
         );
         service.set_seal_service(Arc::new(self.service()));
         service
+    }
+
+    async fn claim_ephemeral_epoch(&self, epoch: ShardEpoch) {
+        let state = self
+            .service()
+            .indexed_state(&self.id(), AgentMode::Ephemeral, &SealManifest::new())
+            .unwrap();
+        self.indexed
+            .claim_key_epoch(
+                "test",
+                "claim_ephemeral",
+                state.fence_namespace(),
+                &self.id().storage_key(),
+                epoch,
+            )
+            .await
+            .unwrap();
     }
 
     fn register(&self, epoch: u64, expiring: bool) {
@@ -709,11 +1231,15 @@ async fn storages(root: &tempfile::TempDir) -> Vec<Arc<dyn IndexedStorage + Send
     vec![
         Arc::new(InMemoryIndexedStorage::new()),
         Arc::new(
-            SqliteIndexedStorage::configured(&DbSqliteConfig {
-                database: root.path().join("seal.db").to_string_lossy().into_owned(),
-                max_connections: 4,
-                foreign_keys: false,
-            })
+            SqliteIndexedStorage::configured(
+                &DbSqliteConfig {
+                    database: root.path().join("seal.db").to_string_lossy().into_owned(),
+                    max_connections: 4,
+                    foreign_keys: false,
+                },
+                2,
+                2,
+            )
             .await
             .unwrap(),
         ),
@@ -2432,11 +2958,18 @@ async fn sealed_durable_source_open_is_frozen_and_leaves_no_indexed_rows() {
             let service = f.oplog_service().await;
             let mut lifecycle = service.lock_lifecycle(&f.id().agent_id).await;
             if with_attempt {
-                lifecycle.set_read_attempt(Some(Arc::new(
-                    seal.begin_read_attempt(&f.id(), Some(AgentMode::Durable))
+                let attempt = seal
+                    .begin_read_attempt(&f.id(), Some(AgentMode::Durable))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    attempt
+                        .get_last_index(&service, &f.id(), AgentMode::Durable)
                         .await
                         .unwrap(),
-                )));
+                    pending.record.last_index
+                );
+                lifecycle.set_read_attempt(Some(Arc::new(attempt)));
             }
             let oplog = service
                 .open(

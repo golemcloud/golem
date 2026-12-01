@@ -22,6 +22,7 @@ use axum::Router;
 use axum::routing::get;
 use futures::FutureExt;
 use golem_common::model::AgentStatus;
+use golem_common::model::agent::AgentMode;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor::worker::EvictionClass;
@@ -361,6 +362,7 @@ async fn initial_wait_processes_interrupt_after_permit_grant(
                 idempotency_key: None,
                 exclusive: false,
             },
+            Some(AgentMode::Durable),
         )
         .await?;
         let attempt = Worker::start_if_needed(worker.clone()).await?.unwrap();

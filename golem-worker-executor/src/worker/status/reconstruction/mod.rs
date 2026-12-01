@@ -78,11 +78,10 @@ impl<'a> StatusOplogReader<'a> {
     ) -> Self {
         Self {
             service: this.oplog_service(),
-            opened,
+            read_context: opened.map(crate::services::oplog::OplogReadContext::Opened),
             owned_agent_id,
             agent_mode,
             horizon,
-            attempt: None,
         }
     }
 
@@ -95,20 +94,19 @@ impl<'a> StatusOplogReader<'a> {
             return Ok(BTreeMap::new());
         }
         let count = count.min(self.horizon.as_u64() - first.as_u64() + 1);
-        match self.opened {
-            Some(oplog) => oplog.read_exact(first, count).await,
+        match self.read_context {
+            Some(context) => {
+                context
+                    .read_exact(
+                        self.service.as_ref(),
+                        self.owned_agent_id,
+                        self.agent_mode,
+                        first,
+                        count,
+                    )
+                    .await
+            }
             None => {
-                if let Some(attempt) = self.attempt {
-                    return attempt
-                        .read_exact(
-                            self.service.as_ref(),
-                            self.owned_agent_id,
-                            self.agent_mode,
-                            first,
-                            count,
-                        )
-                        .await;
-                }
                 self.service
                     .read_exact(self.owned_agent_id, self.agent_mode, first, count)
                     .await
@@ -155,6 +153,7 @@ where
         owned_agent_id,
         agent_mode,
         last_known,
+        None,
         || async { None },
     )
     .await
@@ -185,6 +184,7 @@ where
         owned_agent_id,
         agent_mode,
         last_known,
+        None,
         || async move {
             // The checkpoint is only a fold baseline, and this function has no way to report a
             // read failure: falling back to a full recompute costs time, not correctness.
@@ -225,17 +225,27 @@ pub async fn calculate_last_known_status_with_checkpoint_reader<T, Fut>(
     owned_agent_id: &OwnedAgentId,
     agent_mode: AgentMode,
     last_known: Option<AgentStatusRecord>,
+    read_context: Option<crate::services::oplog::OplogReadContext<'_>>,
     read_checkpoint: impl FnOnce() -> Fut,
 ) -> Result<Option<AgentStatusRecord>, StatusError>
 where
     T: HasOplogService + HasConfig + HasComponentService + Sync,
     Fut: std::future::Future<Output = Option<AgentStatusRecord>>,
 {
-    let horizon = this
-        .oplog_service()
-        .get_last_index(owned_agent_id, agent_mode)
-        .await?;
-    let reader = StatusOplogReader::new(this, owned_agent_id, agent_mode, None, horizon);
+    let horizon = match read_context {
+        Some(context) => {
+            context
+                .get_last_index(this.oplog_service().as_ref(), owned_agent_id, agent_mode)
+                .await?
+        }
+        None => {
+            this.oplog_service()
+                .get_last_index(owned_agent_id, agent_mode)
+                .await?
+        }
+    };
+    let mut reader = StatusOplogReader::new(this, owned_agent_id, agent_mode, None, horizon);
+    reader.read_context = read_context;
     calculate_status_with_reader(this, &reader, last_known, read_checkpoint).await
 }
 
@@ -282,12 +292,15 @@ where
     T: HasOplogService + HasConfig + HasComponentService + Sync,
     Fut: std::future::Future<Output = Option<AgentStatusRecord>>,
 {
-    let horizon = attempt
-        .get_last_index(this.oplog_service().as_ref(), id, mode)
-        .await?;
-    let mut reader = StatusOplogReader::new(this, id, mode, None, horizon);
-    reader.attempt = Some(attempt);
-    calculate_status_with_reader(this, &reader, last_known, read_checkpoint).await
+    calculate_last_known_status_with_checkpoint_reader(
+        this,
+        id,
+        mode,
+        last_known,
+        Some(crate::services::oplog::OplogReadContext::Attempt(attempt)),
+        read_checkpoint,
+    )
+    .await
 }
 
 pub(in crate::worker) async fn calculate_status_with_reader<T, Fut>(

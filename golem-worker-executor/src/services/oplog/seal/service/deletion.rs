@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use crate::services::oplog::primary::read_persisted_oplog_entries;
 use crate::services::oplog::{
     BlobOplogArchiveService, CompressedOplogArchiveService, OplogArchiveService,
 };
@@ -370,23 +369,37 @@ impl SealService {
         &self,
         id: &OwnedAgentId,
     ) -> Result<Option<AgentFingerprint>, OplogError> {
-        for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
-            let mut entry = read_persisted_oplog_entries(
-                self.indexed.clone(),
-                &self.indexed_retry,
-                "seal_indexed_identity",
-                IndexedStorageNamespace::OpLog {
-                    owned_agent_id: id.clone(),
-                    agent_mode: mode,
-                },
-                &id.storage_key(),
-                1,
-                1,
-            )
+        self.indexed_identity_observed(id, &AgentObservationSink::new())
             .await
-            .map_err(maintenance)?
-            .pop()
-            .map(|(_, entry)| entry);
+    }
+
+    pub async fn indexed_identity_observed(
+        &self,
+        id: &OwnedAgentId,
+        observation: &AgentObservationSink,
+    ) -> Result<Option<AgentFingerprint>, OplogError> {
+        for mode in [AgentMode::Durable, AgentMode::Ephemeral] {
+            let mut entry = self
+                .indexed
+                .read_observed(
+                    "oplog_seal",
+                    "identity",
+                    "entry",
+                    IndexedStorageNamespace::OpLog {
+                        owned_agent_id: id.clone(),
+                        agent_mode: mode,
+                    },
+                    &id.storage_key(),
+                    1,
+                    1,
+                    observation,
+                )
+                .await
+                .map_err(maintenance)?
+                .pop()
+                .map(|(_, bytes)| deserialize::<OplogEntry>(&bytes))
+                .transpose()
+                .map_err(maintenance)?;
             for level in 1..self.config.indexed_storage_layers {
                 if entry.is_some() {
                     break;
@@ -396,7 +409,7 @@ impl SealService {
                     level,
                     self.indexed_retry.clone(),
                 )
-                .read_source(id, mode, OplogIndex::INITIAL, 1)
+                .read_source_observed(id, mode, OplogIndex::INITIAL, 1, observation)
                 .await
                 .map_err(maintenance)?
                 .remove(&OplogIndex::INITIAL);
@@ -411,7 +424,7 @@ impl SealService {
                     level,
                     self.indexed_retry.clone(),
                 )
-                .read_source(id, mode, OplogIndex::INITIAL, 1)
+                .read_source_observed(id, mode, OplogIndex::INITIAL, 1, observation)
                 .await
                 .map_err(maintenance)?
                 .remove(&OplogIndex::INITIAL);

@@ -3310,10 +3310,11 @@ pub async fn take_agent_oplog_over_at_epoch(
     owned_agent_id: &OwnedAgentId,
     epoch: u64,
 ) -> anyhow::Result<()> {
-    let storage = SqliteIndexedStorage::configured(&derive_disjoint_sqlite_config(
-        &sqlite_storage_config(deps, context),
-        "indexed",
-    ))
+    let storage = SqliteIndexedStorage::configured(
+        &derive_disjoint_sqlite_config(&sqlite_storage_config(deps, context), "indexed"),
+        3,
+        3,
+    )
     .await
     .map_err(|err| anyhow!(err))?;
     // The namespace and key the executor's own open records its epoch under.
@@ -3418,10 +3419,11 @@ async fn sqlite_indexed_storage(
     deps: &WorkerExecutorTestDependencies,
     context: &TestContext,
 ) -> anyhow::Result<SqliteIndexedStorage> {
-    SqliteIndexedStorage::configured(&derive_disjoint_sqlite_config(
-        &sqlite_storage_config(deps, context),
-        "indexed",
-    ))
+    SqliteIndexedStorage::configured(
+        &derive_disjoint_sqlite_config(&sqlite_storage_config(deps, context), "indexed"),
+        3,
+        3,
+    )
     .await
     .map_err(|err| anyhow!(err))
 }
@@ -3666,10 +3668,11 @@ pub async fn agent_oplog_length(
     context: &TestContext,
     owned_agent_id: &OwnedAgentId,
 ) -> anyhow::Result<u64> {
-    let storage = SqliteIndexedStorage::configured(&derive_disjoint_sqlite_config(
-        &sqlite_storage_config(deps, context),
-        "indexed",
-    ))
+    let storage = SqliteIndexedStorage::configured(
+        &derive_disjoint_sqlite_config(&sqlite_storage_config(deps, context), "indexed"),
+        3,
+        3,
+    )
     .await
     .map_err(|err| anyhow!(err))?;
     Ok(storage

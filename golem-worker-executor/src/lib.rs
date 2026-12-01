@@ -831,9 +831,13 @@ async fn create_worker_executor_impl<
     let indexed_storage: Arc<dyn IndexedStorage + Send + Sync> = match &golem_config.indexed_storage
     {
         IndexedStorageConfig::Postgres(postgres) => {
-            let is = PostgresIndexedStorage::configured(postgres)
-                .await
-                .map_err(|err| anyhow!(err))?;
+            let is = PostgresIndexedStorage::configured(
+                postgres,
+                golem_config.oplog.indexed_storage_layers,
+                golem_config.oplog.blob_storage_layers,
+            )
+            .await
+            .map_err(|err| anyhow!(err))?;
             let is_metrics = is.clone();
             join_set.spawn(async move { is_metrics.run_metrics_loop().await });
             Arc::new(is)
@@ -850,9 +854,13 @@ async fn create_worker_executor_impl<
             // `_sqlx_migrations` table.
             let indexed_sqlite_config = derive_disjoint_sqlite_config(kv_sqlite_config, "indexed");
             Arc::new(
-                SqliteIndexedStorage::configured(&indexed_sqlite_config)
-                    .await
-                    .map_err(|err| anyhow!(err))?,
+                SqliteIndexedStorage::configured(
+                    &indexed_sqlite_config,
+                    golem_config.oplog.indexed_storage_layers,
+                    golem_config.oplog.blob_storage_layers,
+                )
+                .await
+                .map_err(|err| anyhow!(err))?,
             )
         }
         IndexedStorageConfig::KVStoreMultiSqlite(_) => match &golem_config.key_value_storage {
@@ -861,23 +869,31 @@ async fn create_worker_executor_impl<
                     &multi_sqlite.root_dir,
                     multi_sqlite.max_connections,
                     multi_sqlite.foreign_keys,
-                ))
+                    golem_config.oplog.indexed_storage_layers,
+                    golem_config.oplog.blob_storage_layers,
+                )?)
             }
             _ => panic!(
                 "Invalid configuration: multi-sqlite must be used as key-value storage when using KVStoreMultiSqlite"
             ),
         },
         IndexedStorageConfig::Sqlite(sqlite) => Arc::new(
-            SqliteIndexedStorage::configured(sqlite)
-                .await
-                .map_err(|err| anyhow!(err))?,
+            SqliteIndexedStorage::configured(
+                sqlite,
+                golem_config.oplog.indexed_storage_layers,
+                golem_config.oplog.blob_storage_layers,
+            )
+            .await
+            .map_err(|err| anyhow!(err))?,
         ),
         IndexedStorageConfig::MultiSqlite(multi_sqlite) => {
             Arc::new(MultiSqliteIndexedStorage::new(
                 &multi_sqlite.root_dir,
                 multi_sqlite.max_connections,
                 multi_sqlite.foreign_keys,
-            ))
+                golem_config.oplog.indexed_storage_layers,
+                golem_config.oplog.blob_storage_layers,
+            )?)
         }
         IndexedStorageConfig::InMemory(_) => {
             Arc::new(storage::indexed::memory::InMemoryIndexedStorage::new())

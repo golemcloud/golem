@@ -34,10 +34,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DB_TYPE: &str = "sqlite";
-const OBSERVE_AGENT_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM index_storage WHERE key = ?1), (SELECT value FROM index_storage WHERE namespace = 'durable-worker-sealed-present' AND key = ?1 AND id = 0), (SELECT value FROM index_storage WHERE namespace = 'ephemeral-worker-sealed-present' AND key = ?1 AND id = 0);";
-const AGENT_HAS_DATA_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM index_storage WHERE key = ?);";
-const AGENT_ROWS_QUERY: &str = "SELECT namespace, key, id, value FROM index_storage WHERE key = ?;";
-const DELETE_AGENT_ROWS_QUERY: &str = "DELETE FROM index_storage WHERE key = ?;";
+const OBSERVE_AGENT_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM index_storage WHERE namespace IN (SELECT value FROM json_each(?2)) AND key = ?1), (SELECT value FROM index_storage WHERE namespace = 'durable-worker-sealed-present' AND key = ?1 AND id = 0), (SELECT value FROM index_storage WHERE namespace = 'ephemeral-worker-sealed-present' AND key = ?1 AND id = 0);";
+const AGENT_HAS_DATA_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM index_storage WHERE namespace IN (SELECT value FROM json_each(?2)) AND key = ?1);";
+const AGENT_ROWS_QUERY: &str = "SELECT namespace, key, id, value FROM index_storage WHERE namespace IN (SELECT value FROM json_each(?2)) AND key = ?1;";
+const DELETE_AGENT_ROWS_QUERY: &str =
+    "DELETE FROM index_storage WHERE namespace IN (SELECT value FROM json_each(?2)) AND key = ?1;";
 const SCAN_INCLUSIVE_BOUNDED_QUERY: &str = "SELECT key FROM index_storage WHERE namespace = ? AND key >= ? AND key < ? UNION SELECT key FROM index_storage WHERE namespace = ? AND key >= ? AND key < ? ORDER BY key LIMIT ?;";
 const SCAN_EXCLUSIVE_BOUNDED_QUERY: &str = "SELECT key FROM index_storage WHERE namespace = ? AND key > ? AND key < ? UNION SELECT key FROM index_storage WHERE namespace = ? AND key > ? AND key < ? ORDER BY key LIMIT ?;";
 const SCAN_INCLUSIVE_UNBOUNDED_QUERY: &str = "SELECT key FROM index_storage WHERE namespace = ? AND key >= ? UNION SELECT key FROM index_storage WHERE namespace = ? AND key >= ? ORDER BY key LIMIT ?;";
@@ -66,11 +67,95 @@ impl From<FencedTxError> for UnsealTxError {
 #[derive(Debug, Clone)]
 pub struct SqliteIndexedStorage {
     pool: SqlitePool,
+    agent_namespaces: sqlx::types::Json<Vec<String>>,
 }
 
 impl SqliteIndexedStorage {
+    async fn observed_read(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        read: super::ObservedRead,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        use super::ObservedRead;
+        let namespace = Self::namespace(namespace);
+        let (start, end) = match read {
+            ObservedRead::Range(start, end) => (start, end),
+            ObservedRead::Closest(start) => (start, super::MAX_INDEXED_ID),
+            _ => (0, super::MAX_INDEXED_ID),
+        };
+        let payload = if matches!(read, ObservedRead::Exists | ObservedRead::LastId) {
+            "NULL"
+        } else {
+            "value"
+        };
+        let selection = if matches!(read, ObservedRead::Exists) {
+            "namespace IN (?2, ?5)"
+        } else {
+            "namespace = ?2"
+        };
+        let order = if matches!(read, ObservedRead::Last | ObservedRead::LastId) {
+            "DESC"
+        } else {
+            "ASC"
+        };
+        let limit = if matches!(read, ObservedRead::Range(..)) {
+            ""
+        } else {
+            "LIMIT 1"
+        };
+        let selected = if matches!(read, ObservedRead::Length) {
+            "SELECT COUNT(*) AS id, NULL AS value FROM index_storage WHERE key = ?1 AND namespace = ?2 AND id BETWEEN ?3 AND ?4".to_string()
+        } else {
+            format!(
+                "SELECT id, {payload} AS value FROM index_storage WHERE key = ?1 AND {selection} AND id BETWEEN ?3 AND ?4 ORDER BY id {order} {limit}"
+            )
+        };
+        let sql = format!(
+            "WITH observation AS ({observation}), selected AS ({selected}) SELECT observation.*, selected.id, selected.value FROM observation LEFT JOIN selected ON true ORDER BY selected.id ASC",
+            observation = OBSERVE_AGENT_QUERY
+                .trim_end_matches(';')
+                .replace("?2", "?6"),
+        );
+        let query = sqlx::query_as(&sql)
+            .bind(key)
+            .bind(&namespace)
+            .bind(sqlx::types::Json(start))
+            .bind(sqlx::types::Json(end))
+            .bind(format!("{namespace}-present"))
+            .bind(&self.agent_namespaces);
+        type Row = (
+            bool,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<i64>,
+            Option<Vec<u8>>,
+        );
+        let rows: Vec<Row> = self
+            .pool
+            .with_ro(svc, api)
+            .fetch_all_as(query)
+            .await
+            .map_err(Self::classify_repo_error)?;
+        let mut result = Vec::new();
+        for (has_data, durable, ephemeral, id, value) in rows {
+            sink.observe(AgentDataObservation::from_raw(
+                has_data, durable, ephemeral,
+            )?);
+            if let Some(id) = id {
+                result.push((id as u64, value.unwrap_or_default()));
+            }
+        }
+        Ok(result)
+    }
+
     pub(super) async fn configured_managed(
         config: &DbSqliteConfig,
+        indexed_storage_layers: usize,
+        blob_storage_layers: usize,
     ) -> Result<Self, IndexedStorageError> {
         let migrations = IncludedMigrationsDir::new(&DB_MIGRATIONS);
         golem_service_base::db::sqlite::migrate_managed(config, migrations.sqlite_migrations())
@@ -86,10 +171,14 @@ impl SqliteIndexedStorage {
                     error,
                 )
             })?;
-        Ok(Self { pool })
+        Ok(Self::new(pool, indexed_storage_layers, blob_storage_layers))
     }
 
-    pub async fn configured(config: &DbSqliteConfig) -> Result<Self, IndexedStorageError> {
+    pub async fn configured(
+        config: &DbSqliteConfig,
+        indexed_storage_layers: usize,
+        blob_storage_layers: usize,
+    ) -> Result<Self, IndexedStorageError> {
         Self::migrate(config).await?;
 
         let pool = SqlitePool::configured(config).await.map_err(|err| {
@@ -99,7 +188,7 @@ impl SqliteIndexedStorage {
             )
         })?;
 
-        Ok(Self { pool })
+        Ok(Self::new(pool, indexed_storage_layers, blob_storage_layers))
     }
 
     /// Apply the indexed storage migrations on the given sqlite config without
@@ -116,8 +205,18 @@ impl SqliteIndexedStorage {
             })
     }
 
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub fn new(
+        pool: SqlitePool,
+        indexed_storage_layers: usize,
+        blob_storage_layers: usize,
+    ) -> Self {
+        Self {
+            pool,
+            agent_namespaces: sqlx::types::Json(super::agent_namespace_names(
+                indexed_storage_layers,
+                blob_storage_layers,
+            )),
+        }
     }
 
     pub(super) async fn close(&self) {
@@ -232,61 +331,11 @@ impl SqliteIndexedStorage {
     }
 
     pub(super) fn namespace(namespace: IndexedStorageNamespace) -> String {
-        match namespace {
-            IndexedStorageNamespace::SealedPresent { agent_mode, .. } => {
-                format!(
-                    "{}-worker-sealed-present",
-                    super::agent_mode_prefix(agent_mode)
-                )
-            }
-            IndexedStorageNamespace::OpLog {
-                owned_agent_id: _,
-                agent_mode,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-oplog")
-            }
-            IndexedStorageNamespace::StagedOpLog {
-                owned_agent_id: _,
-                agent_mode,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-staged-oplog")
-            }
-            IndexedStorageNamespace::CompressedOpLog {
-                owned_agent_id: _,
-                agent_mode,
-                level,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-c{level}-oplog")
-            }
-            IndexedStorageNamespace::BlobOplogManifest {
-                owned_agent_id: _,
-                agent_mode,
-                level,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-b{level}-oplog")
-            }
-        }
+        super::indexed_namespace_name(namespace)
     }
 
     fn meta_namespace(namespace: IndexedStorageMetaNamespace) -> String {
-        match namespace {
-            IndexedStorageMetaNamespace::Oplog { agent_mode } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-oplog")
-            }
-            IndexedStorageMetaNamespace::CompressedOplog { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-c{level}-oplog")
-            }
-            IndexedStorageMetaNamespace::BlobOplogManifest { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-b{level}-oplog")
-            }
-        }
+        super::indexed_meta_namespace_name(namespace)
     }
 
     /// sqlx has no `Encode<Sqlite>` for `u64`, so a value that must stay integer-bound (rather
@@ -342,10 +391,11 @@ impl SqliteIndexedStorage {
         tx: &mut SqliteLabelledTransaction,
         key: &str,
         expected: ShardEpoch,
+        agent_namespaces: &sqlx::types::Json<Vec<String>>,
     ) -> Result<(), FencedTxError> {
         let rows: Vec<(String, i64)> = tx
             .fetch_all_as(
-                sqlx::query_as("SELECT key, epoch FROM indexed_key_epoch WHERE key = ?;").bind(key),
+                sqlx::query_as("SELECT key, epoch FROM indexed_key_epoch WHERE namespace IN (SELECT value FROM json_each(?2)) AND key = ?1;").bind(key).bind(agent_namespaces),
             )
             .await?;
         for (key, stored) in rows {
@@ -364,9 +414,14 @@ impl SqliteIndexedStorage {
     async fn agent_has_data_in_tx(
         tx: &mut SqliteLabelledTransaction,
         key: &str,
+        agent_namespaces: &sqlx::types::Json<Vec<String>>,
     ) -> Result<bool, RepoError> {
         let (present,): (bool,) = tx
-            .fetch_one_as(sqlx::query_as(AGENT_HAS_DATA_QUERY).bind(key))
+            .fetch_one_as(
+                sqlx::query_as(AGENT_HAS_DATA_QUERY)
+                    .bind(key)
+                    .bind(agent_namespaces),
+            )
             .await?;
         Ok(present)
     }
@@ -415,6 +470,145 @@ impl IndexedStorage for SqliteIndexedStorage {
         true
     }
 
+    async fn exists_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<bool, IndexedStorageError> {
+        Ok(!self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::Exists, sink)
+            .await?
+            .is_empty())
+    }
+
+    async fn read_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start: u64,
+        end: u64,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.observed_read(
+            svc,
+            api,
+            namespace,
+            key,
+            super::ObservedRead::Range(start, end),
+            sink,
+        )
+        .await
+    }
+
+    async fn first_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        Ok(self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::First, sink)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn last_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        Ok(self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::Last, sink)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn last_id_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        Ok(self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::LastId, sink)
+            .await?
+            .into_iter()
+            .next()
+            .map(|pair| pair.0))
+    }
+
+    async fn closest_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        Ok(self
+            .observed_read(
+                svc,
+                api,
+                namespace,
+                key,
+                super::ObservedRead::Closest(id),
+                sink,
+            )
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn claim_key_epoch(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        new_epoch: ShardEpoch,
+    ) -> Result<super::EpochClaimToken, IndexedStorageError> {
+        let db_namespace = Self::namespace(namespace.clone());
+        let epoch = Self::to_i64(new_epoch.0, "epoch")?;
+        let owned_key = key.to_string();
+        let inserted = self.pool.with_tx_err::<bool, FencedTxError, _>(svc, api, |tx| {
+            async move {
+                let stored: Option<(i64,)> = tx.fetch_optional_as(sqlx::query_as(
+                    "SELECT epoch FROM indexed_key_epoch WHERE namespace = ? AND key = ?"
+                ).bind(&db_namespace).bind(&owned_key)).await?;
+                let result = tx.execute(sqlx::query(
+                    "INSERT INTO indexed_key_epoch (namespace, key, epoch) VALUES (?, ?, ?) ON CONFLICT(namespace, key) DO UPDATE SET epoch = excluded.epoch WHERE epoch <= excluded.epoch"
+                ).bind(&db_namespace).bind(&owned_key).bind(epoch)).await?;
+                if result.rows_affected() == 0 {
+                    Self::check_epoch(tx, &db_namespace, &owned_key, new_epoch).await?;
+                }
+                Ok(stored.is_none())
+            }.boxed()
+        }).await.map_err(|error| error.into_indexed_storage_error(Self::classify_repo_error_primary_oplog_insert))?;
+        Ok(super::EpochClaimToken::new(
+            namespace, key, new_epoch, inserted,
+        ))
+    }
+
     async fn observe_agent(
         &self,
         svc_name: &'static str,
@@ -426,7 +620,8 @@ impl IndexedStorage for SqliteIndexedStorage {
             .with_ro(svc_name, api_name)
             .fetch_one_as(
                 sqlx::query_as::<_, (bool, Option<Vec<u8>>, Option<Vec<u8>>)>(OBSERVE_AGENT_QUERY)
-                    .bind(&key),
+                    .bind(&key)
+                    .bind(&self.agent_namespaces),
             )
             .await
             .map_err(Self::classify_repo_error)
@@ -476,6 +671,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         let key = state.owned_agent_id.storage_key();
         let fence = Self::namespace(state.fence_namespace());
         let mut expected = BTreeMap::new();
+        let agent_namespaces = self.agent_namespaces.clone();
         for (level, pairs) in &state.manifests {
             let namespace = Self::namespace(state.manifest_namespace(*level));
             for (id, value) in pairs.iter() {
@@ -491,13 +687,13 @@ impl IndexedStorage for SqliteIndexedStorage {
         self.pool
             .with_tx_err::<_, FencedTxError, _>(svc_name, api_name, |tx| {
                 Box::pin(async move {
-                    if !Self::agent_has_data_in_tx(tx, &key).await? {
+                    if !Self::agent_has_data_in_tx(tx, &key, &agent_namespaces).await? {
                         let (has_epochs,): (bool,) = tx
                             .fetch_one_as(
                                 sqlx::query_as(
-                                    "SELECT EXISTS(SELECT 1 FROM indexed_key_epoch WHERE key = ?);",
+                                    "SELECT EXISTS(SELECT 1 FROM indexed_key_epoch WHERE namespace IN (SELECT value FROM json_each(?2)) AND key = ?1);",
                                 )
-                                .bind(&key),
+                                .bind(&key).bind(&agent_namespaces),
                             )
                             .await?;
                         if !has_epochs {
@@ -505,9 +701,9 @@ impl IndexedStorage for SqliteIndexedStorage {
                         }
                     }
                     Self::check_epoch(tx, &fence, &key, epoch).await?;
-                    Self::agent_epochs(tx, &key, epoch).await?;
+                    Self::agent_epochs(tx, &key, epoch, &agent_namespaces).await?;
                     let rows: Vec<(String, String, i64, Vec<u8>)> = tx
-                        .fetch_all_as(sqlx::query_as(AGENT_ROWS_QUERY).bind(&key))
+                        .fetch_all_as(sqlx::query_as(AGENT_ROWS_QUERY).bind(&key).bind(&agent_namespaces))
                         .await?;
                     for (namespace, row_key, id, value) in rows {
                         if namespace == "durable-worker-sealed-present"
@@ -529,10 +725,10 @@ impl IndexedStorage for SqliteIndexedStorage {
                     if !expected.is_empty() {
                         return Ok(ReleaseAgentResult::NotReleased);
                     }
-                    tx.execute(sqlx::query(DELETE_AGENT_ROWS_QUERY).bind(&key))
+                    tx.execute(sqlx::query(DELETE_AGENT_ROWS_QUERY).bind(&key).bind(&agent_namespaces))
                         .await?;
                     tx.execute(
-                        sqlx::query("DELETE FROM indexed_key_epoch WHERE key = ?;").bind(&key),
+                        sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace IN (SELECT value FROM json_each(?2)) AND key = ?1;").bind(&key).bind(&agent_namespaces),
                     )
                     .await?;
                     Ok(ReleaseAgentResult::Released)
@@ -560,27 +756,28 @@ impl IndexedStorage for SqliteIndexedStorage {
         }
         let key = state.owned_agent_id.storage_key();
         let fence = Self::namespace(state.fence_namespace());
+        let agent_namespaces = self.agent_namespaces.clone();
         self.pool
             .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
                 Box::pin(async move {
                     if let Some(expected) = expected_epoch {
-                        Self::agent_epochs(tx, &key, expected).await?;
+                        Self::agent_epochs(tx, &key, expected, &agent_namespaces).await?;
                         Self::check_epoch(tx, &fence, &key, expected).await?;
                     }
-                    tx.execute(sqlx::query(DELETE_AGENT_ROWS_QUERY).bind(&key))
+                    tx.execute(sqlx::query(DELETE_AGENT_ROWS_QUERY).bind(&key).bind(&agent_namespaces))
                         .await?;
                     if retain_epoch {
                         tx.execute(
                             sqlx::query(
-                                "DELETE FROM indexed_key_epoch WHERE key = ? AND namespace <> ?;",
+                                "DELETE FROM indexed_key_epoch WHERE namespace IN (SELECT value FROM json_each(?3)) AND key = ?1 AND namespace <> ?2;",
                             )
                             .bind(&key)
-                            .bind(fence),
+                            .bind(fence).bind(&agent_namespaces),
                         )
                         .await?;
                     } else {
                         tx.execute(
-                            sqlx::query("DELETE FROM indexed_key_epoch WHERE key = ?;").bind(&key),
+                            sqlx::query("DELETE FROM indexed_key_epoch WHERE namespace IN (SELECT value FROM json_each(?2)) AND key = ?1;").bind(&key).bind(&agent_namespaces),
                         )
                         .await?;
                     }
@@ -611,6 +808,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         }
         let epoch_value = Self::to_i64(epoch.0, "epoch")?;
         let write_epoch = Self::to_i64(epoch.max(record_epoch).0, "epoch")?;
+        let agent_namespaces = self.agent_namespaces.clone();
         let deadline = valid_until
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -635,14 +833,17 @@ impl IndexedStorage for SqliteIndexedStorage {
         }
         let result = self.pool.with_tx_err::<_, UnsealTxError, _>(svc_name, api_name, |tx| {
             Box::pin(async move {
-                Self::agent_epochs(tx, &key, epoch).await?;
+                Self::agent_epochs(tx, &key, epoch, &agent_namespaces).await?;
                 let epochs: Vec<(String, String, i64)> = tx.fetch_all_as(sqlx::query_as(
-                    "SELECT namespace, key, epoch FROM indexed_key_epoch WHERE key = ?;",
-                ).bind(&key)).await?;
-                if Self::agent_has_data_in_tx(tx, &key).await? {
+                    "SELECT namespace, key, epoch FROM indexed_key_epoch WHERE namespace IN (SELECT value FROM json_each(?2)) AND key = ?1;",
+                ).bind(&key).bind(&agent_namespaces)).await?;
+                let stored = epochs.iter().find(|(namespace, row_key, _)| namespace == &fence && row_key == &key)
+                    .map(|(_, _, stored)| *stored);
+                FencedTxError::check_record(&key, epoch, stored, Self::negative_epoch_message)?;
+                if Self::agent_has_data_in_tx(tx, &key, &agent_namespaces).await? {
                     let rows: Vec<(String, String, i64, Vec<u8>)> = tx.fetch_all_as(sqlx::query_as(
                         AGENT_ROWS_QUERY,
-                    ).bind(&key)).await?;
+                    ).bind(&key).bind(&agent_namespaces)).await?;
                     let mut expected: BTreeMap<_, _> = manifests.iter().map(|(namespace, id, value)| {
                         ((namespace.clone(), *id), value.to_vec())
                     }).collect();
@@ -679,13 +880,11 @@ impl IndexedStorage for SqliteIndexedStorage {
                 };
                 // SQLite's clock has millisecond precision. Compare its next millisecond to
                 // the floored deadline so rounding cannot admit a write after expiry.
-                for (namespace, row_key, _) in &epochs {
-                    let updated = tx.execute(sqlx::query(
-                        "UPDATE indexed_key_epoch SET epoch = ? WHERE namespace = ? AND key = ? AND CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER) + 1 <= ?;",
-                    ).bind(write_epoch).bind(namespace).bind(row_key).bind(deadline)).await?;
-                    if updated.rows_affected() != 1 {
-                        return Err(UnsealTxError::Expired);
-                    }
+                let updated = tx.execute(sqlx::query(
+                    "UPDATE indexed_key_epoch SET epoch = ? WHERE namespace IN (SELECT value FROM json_each(?)) AND key = ? AND CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER) + 1 <= ?;",
+                ).bind(write_epoch).bind(&agent_namespaces).bind(&key).bind(deadline)).await?;
+                if updated.rows_affected() != epochs.len() as u64 {
+                    return Err(UnsealTxError::Expired);
                 }
                 let mut required: BTreeSet<_> = namespaces.into_iter().collect();
                 required.insert(fence);
@@ -738,11 +937,12 @@ impl IndexedStorage for SqliteIndexedStorage {
         let epoch = Self::to_i64(epoch.0, "epoch")?;
         let key = key.to_string();
         let agent_key = key.clone();
+        let agent_namespaces = self.agent_namespaces.clone();
         self.pool.with_tx(svc_name, api_name, |tx| {
             Box::pin(async move {
                 let removed = tx.execute(sqlx::query(
-                    "DELETE FROM indexed_key_epoch WHERE namespace = ? AND key = ? AND epoch = ? AND NOT EXISTS(SELECT 1 FROM index_storage WHERE key = ?);",
-                ).bind(namespace).bind(key).bind(epoch).bind(&agent_key)).await?;
+                    "DELETE FROM indexed_key_epoch WHERE namespace = ? AND key = ? AND epoch = ? AND NOT EXISTS(SELECT 1 FROM index_storage WHERE namespace IN (SELECT value FROM json_each(?)) AND key = ?);",
+                ).bind(namespace).bind(key).bind(epoch).bind(&agent_namespaces).bind(&agent_key)).await?;
                 Ok(removed.rows_affected() > 0)
             })
         }).await.map_err(Self::classify_repo_error)
@@ -959,11 +1159,12 @@ impl IndexedStorage for SqliteIndexedStorage {
             .chain(std::iter::once(namespace.clone()))
             .collect();
         let agent_scope = matches!(scope, super::KeyEpochScope::Agent);
+        let agent_namespaces = self.agent_namespaces.clone();
         let key = key.to_string();
         self.pool.with_tx_err::<KeyEpochClaim, FencedTxError, _>(svc_name, api_name, |tx| {
             Box::pin(async move {
                 if agent_scope {
-                    Self::agent_epochs(tx, &key, new_epoch).await?;
+                    Self::agent_epochs(tx, &key, new_epoch, &agent_namespaces).await?;
                 }
                 let stored: Option<(i64,)> = tx.fetch_optional_as(sqlx::query_as(
                     "SELECT epoch FROM indexed_key_epoch WHERE namespace = ? AND key = ?;"
@@ -982,7 +1183,7 @@ impl IndexedStorage for SqliteIndexedStorage {
                     Self::check_epoch(tx, &namespace, &key, new_epoch).await?;
                 }
                 if agent_scope {
-                    if Self::agent_has_data_in_tx(tx, &key).await? {
+                    if Self::agent_has_data_in_tx(tx, &key, &agent_namespaces).await? {
                         return Ok(KeyEpochClaim { has_data: true, change });
                     }
                 } else {
@@ -1075,6 +1276,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         let seal_marker = format!("{}-worker-sealed-present", super::agent_mode_prefix(mode));
         let namespace = Self::namespace(namespace);
         let key = key.to_string();
+        let agent_namespaces = self.agent_namespaces.clone();
         self.pool
             .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
                 Box::pin(async move {
@@ -1101,7 +1303,7 @@ impl IndexedStorage for SqliteIndexedStorage {
                                 if !retain_epoch {
                                     return Ok(());
                                 }
-                                Self::agent_epochs(tx, &key, expected).await?;
+                                Self::agent_epochs(tx, &key, expected, &agent_namespaces).await?;
                             } else {
                                 FencedTxError::check_record(
                                     &key,
@@ -1173,6 +1375,7 @@ impl IndexedStorage for SqliteIndexedStorage {
         let target_namespace = Self::namespace(target_namespace);
         let source_key = source_key.to_string();
         let target_key = target_key.to_string();
+        let agent_namespaces = self.agent_namespaces.clone();
         let result = self.pool
             .with_tx_err::<bool, FencedTxError, _>(svc_name, api_name, |tx| {
                 async move {
@@ -1180,7 +1383,7 @@ impl IndexedStorage for SqliteIndexedStorage {
                     // transaction cannot upgrade its snapshot after a concurrent write.
                     if let Some(expected) = expected_epoch {
                         Self::check_epoch(tx, &target_namespace, &target_key, expected).await?;
-                        if Self::agent_has_data_in_tx(tx, &target_key).await? {
+                        if Self::agent_has_data_in_tx(tx, &target_key, &agent_namespaces).await? {
                             return Ok(false);
                         }
                     }
@@ -1226,6 +1429,20 @@ impl IndexedStorage for SqliteIndexedStorage {
                 err.into_indexed_storage_error(Self::classify_repo_error_primary_oplog_insert)
             }),
         }
+    }
+
+    async fn length_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<u64, IndexedStorageError> {
+        let rows = self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::Length, sink)
+            .await?;
+        Ok(rows[0].0)
     }
 
     async fn length(
@@ -1465,17 +1682,40 @@ mod tests {
     }
 
     async fn sqlite_storage(database: String) -> SqliteIndexedStorage {
-        SqliteIndexedStorage::configured(&DbSqliteConfig {
-            database,
-            max_connections: 1,
-            foreign_keys: false,
-        })
+        SqliteIndexedStorage::configured(
+            &DbSqliteConfig {
+                database,
+                max_connections: 1,
+                foreign_keys: false,
+            },
+            3,
+            3,
+        )
         .await
         .unwrap()
     }
 
     fn sealed_fingerprint() -> golem_common::model::AgentFingerprint {
         golem_common::model::AgentFingerprint(uuid::Uuid::from_u128(42))
+    }
+
+    async fn claim_unseal_epoch(
+        storage: &dyn IndexedStorage,
+        state: &AgentIndexedState,
+        epoch: u64,
+    ) {
+        storage
+            .set_key_epoch(
+                "test",
+                "claim_unseal",
+                state.fence_namespace(),
+                &state.owned_agent_id.storage_key(),
+                ShardEpoch(epoch),
+                crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
+                false,
+            )
+            .await
+            .unwrap();
     }
 
     fn sealed_state(agent_mode: AgentMode) -> AgentIndexedState {
@@ -1491,7 +1731,7 @@ mod tests {
     }
 
     #[test]
-    async fn agent_lookup_plans_use_agent_index_for_present_and_absent_rows() {
+    async fn agent_lookup_plans_use_primary_key_for_configured_namespaces() {
         let tempdir = tempfile::tempdir().unwrap();
         let storage = sqlite_storage(
             tempdir
@@ -1501,15 +1741,24 @@ mod tests {
                 .into(),
         )
         .await;
+        // Isolate the primary key from the redundant namespace/key secondary index.
+        storage
+            .pool
+            .with_rw("test", "primary_key_only")
+            .execute(sqlx::query("DROP INDEX idx_key;"))
+            .await
+            .unwrap();
         storage.pool.with_rw("test", "seed_plan").execute(sqlx::query(
             "WITH RECURSIVE agents(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM agents WHERE n < 2048), namespaces(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM namespaces WHERE n < 16) INSERT INTO index_storage (namespace, key, id, value) SELECT 'unconfigured-' || namespaces.n, 'other-agent-' || agents.n, 1, x'01' FROM agents CROSS JOIN namespaces;",
         )).await.unwrap();
         let state = sealed_state(AgentMode::Durable);
         let key = state.owned_agent_id.storage_key();
-        // Neither a staged-only row nor an unconfigured namespace may be hidden by the lookup.
+        // Configured rows need no epoch record to participate in agent-wide operations.
         for (namespace, row_key, present) in [
-            ("unconfigured-level", key.clone(), true),
+            ("unconfigured-level", key.clone(), false),
             ("durable-worker-staged-oplog", key.clone(), true),
+            ("ephemeral-worker-b2-oplog-present", key.clone(), true),
+            ("durable-worker-c2-oplog", key.clone(), true),
             ("unconfigured-level", format!("{key}$neighbor"), false),
         ] {
             storage.pool.with_rw("test", "seed_target").execute(sqlx::query(
@@ -1525,7 +1774,11 @@ mod tests {
                 let (found, durable, ephemeral): (bool, Option<Vec<u8>>, Option<Vec<u8>>) = storage
                     .pool
                     .with_ro("test", "presence")
-                    .fetch_one_as(sqlx::query_as(OBSERVE_AGENT_QUERY).bind(lookup))
+                    .fetch_one_as(
+                        sqlx::query_as(OBSERVE_AGENT_QUERY)
+                            .bind(lookup)
+                            .bind(&storage.agent_namespaces),
+                    )
                     .await
                     .unwrap();
                 assert_eq!(found, expected);
@@ -1533,6 +1786,7 @@ mod tests {
                 assert_eq!(ephemeral, None);
                 for query in [
                     OBSERVE_AGENT_QUERY,
+                    AGENT_HAS_DATA_QUERY,
                     AGENT_ROWS_QUERY,
                     DELETE_AGENT_ROWS_QUERY,
                 ] {
@@ -1540,7 +1794,11 @@ mod tests {
                     let plan: Vec<(i64, i64, i64, String)> = storage
                         .pool
                         .with_ro("test", "agent_plan")
-                        .fetch_all_as(sqlx::query_as(&explain).bind(lookup))
+                        .fetch_all_as(
+                            sqlx::query_as(&explain)
+                                .bind(lookup)
+                                .bind(&storage.agent_namespaces),
+                        )
                         .await
                         .unwrap();
                     let details = plan
@@ -1549,17 +1807,13 @@ mod tests {
                         .collect::<Vec<_>>()
                         .join("\n");
                     assert!(
-                        details.contains("idx_index_storage_agent"),
+                        details
+                            .contains("sqlite_autoindex_index_storage_1 (namespace=? AND key=?)"),
                         "{query}: {details}"
                     );
                     assert!(
                         !details.contains("SCAN index_storage"),
                         "{query}: {details}"
-                    );
-                    assert_eq!(
-                        details.matches("idx_index_storage_agent").count(),
-                        1,
-                        "the exact key must use the index: {details}"
                     );
                 }
             }
@@ -1574,24 +1828,157 @@ mod tests {
             let rows: Vec<(String, String, i64, Vec<u8>)> = storage
                 .pool
                 .with_ro("test", "unseal_rows")
-                .fetch_all_as(sqlx::query_as(AGENT_ROWS_QUERY).bind(&key))
+                .fetch_all_as(
+                    sqlx::query_as(AGENT_ROWS_QUERY)
+                        .bind(&key)
+                        .bind(&storage.agent_namespaces),
+                )
                 .await
                 .unwrap();
             assert_eq!(rows.len(), usize::from(present));
             let deleted = storage
                 .pool
                 .with_rw("test", "release_delete")
-                .execute(sqlx::query(DELETE_AGENT_ROWS_QUERY).bind(&key))
+                .execute(
+                    sqlx::query(DELETE_AGENT_ROWS_QUERY)
+                        .bind(&key)
+                        .bind(&storage.agent_namespaces),
+                )
                 .await
                 .unwrap();
             assert_eq!(deleted.rows_affected(), u64::from(present));
             storage
                 .pool
                 .with_rw("test", "cleanup_target")
-                .execute(sqlx::query("DELETE FROM index_storage WHERE key = ?;").bind(row_key))
+                .execute(
+                    sqlx::query("DELETE FROM index_storage WHERE namespace = ? AND key = ?;")
+                        .bind(namespace)
+                        .bind(row_key),
+                )
                 .await
                 .unwrap();
         }
+    }
+
+    #[test]
+    async fn manifest_presence_without_epoch_blocks_absence_and_is_cleaned_agent_wide() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let storage = sqlite_storage(
+            tempdir
+                .path()
+                .join("manifest-presence.db")
+                .to_string_lossy()
+                .into(),
+        )
+        .await;
+        let mut state = sealed_state(AgentMode::Durable);
+        state.manifests.clear();
+        let key = state.owned_agent_id.storage_key();
+        storage.pool.with_rw("test", "seed_presence").execute(sqlx::query(
+            "INSERT INTO index_storage (namespace, key, id, value) VALUES ('ephemeral-worker-b2-oplog-present', ?, 0, x'');",
+        ).bind(&key)).await.unwrap();
+        let claim = storage
+            .set_key_epoch(
+                "test",
+                "claim",
+                state.fence_namespace(),
+                &key,
+                ShardEpoch(5),
+                super::super::KeyEpochScope::Agent,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(claim.has_data);
+        for read in [
+            super::super::ObservedRead::Exists,
+            super::super::ObservedRead::Length,
+            super::super::ObservedRead::Range(0, 9),
+            super::super::ObservedRead::First,
+            super::super::ObservedRead::Last,
+            super::super::ObservedRead::LastId,
+            super::super::ObservedRead::Closest(1),
+        ] {
+            let sink = super::super::AgentObservationSink::new();
+            storage
+                .observed_read(
+                    "test",
+                    "embedded_presence",
+                    state.primary_namespace(),
+                    &key,
+                    read,
+                    &sink,
+                )
+                .await
+                .unwrap();
+            assert!(sink.first().unwrap().has_data);
+        }
+        assert!(
+            !storage
+                .remove_key_epoch_if_empty(
+                    "test",
+                    "keep_fence",
+                    state.fence_namespace(),
+                    &key,
+                    ShardEpoch(5)
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage
+                .unseal_agent(
+                    "test",
+                    "do_not_overwrite",
+                    &state,
+                    ShardEpoch(5),
+                    ShardEpoch(5),
+                    SystemTime::now() + Duration::from_secs(60),
+                    sealed_fingerprint()
+                )
+                .await
+                .unwrap(),
+            UnsealAgentResult::AlreadyPresent
+        );
+        assert_eq!(
+            storage
+                .release_agent("test", "release_presence", &state, ShardEpoch(5))
+                .await
+                .unwrap(),
+            ReleaseAgentResult::Released
+        );
+        assert!(
+            !storage
+                .observe_agent("test", "released", &state.owned_agent_id)
+                .await
+                .unwrap()
+                .has_data
+        );
+        assert_eq!(
+            storage.empty_database_epochs().await.unwrap(),
+            Some(Vec::new())
+        );
+        storage
+            .append(
+                "test",
+                "unfenced",
+                "entry",
+                state.manifest_namespace(2),
+                &key,
+                1,
+                vec![1],
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .delete_agent("test", "delete_unfenced", &state, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.empty_database_epochs().await.unwrap(),
+            Some(Vec::new())
+        );
     }
 
     #[test]
@@ -1606,6 +1993,7 @@ mod tests {
         )
         .await;
         let state = sealed_state(AgentMode::Durable);
+        claim_unseal_epoch(&storage, &state, 7).await;
         assert_eq!(
             storage
                 .unseal_agent(
@@ -1719,7 +2107,7 @@ mod tests {
         let extra = IndexedStorageNamespace::CompressedOpLog {
             owned_agent_id: state.owned_agent_id.clone(),
             agent_mode: AgentMode::Ephemeral,
-            level: 99,
+            level: 2,
         };
         storage
             .set_key_epoch(
@@ -1784,7 +2172,7 @@ mod tests {
         let extra_manifest = IndexedStorageNamespace::BlobOplogManifest {
             owned_agent_id: state.owned_agent_id.clone(),
             agent_mode: AgentMode::Ephemeral,
-            level: 99,
+            level: 2,
         };
         storage
             .append(
@@ -1893,7 +2281,7 @@ mod tests {
         let old_namespace = IndexedStorageNamespace::CompressedOpLog {
             owned_agent_id: state.owned_agent_id.clone(),
             agent_mode: AgentMode::Durable,
-            level: 99,
+            level: 2,
         };
         storage
             .set_key_epoch(
@@ -1908,6 +2296,7 @@ mod tests {
             .await
             .unwrap();
         let deadline = SystemTime::now() + Duration::from_secs(60);
+        claim_unseal_epoch(&storage, &state, 5).await;
         assert_eq!(
             storage
                 .unseal_agent(
@@ -2099,7 +2488,7 @@ mod tests {
                 "epoch",
                 state.fence_namespace(),
                 &key,
-                ShardEpoch(2),
+                ShardEpoch(5),
                 crate::storage::indexed::KeyEpochScope::Namespaces(&[]),
                 false,
             )
@@ -2133,7 +2522,7 @@ mod tests {
             Some(vec![(
                 SqliteIndexedStorage::namespace(state.fence_namespace()),
                 key,
-                2
+                5
             )])
         );
     }
@@ -2332,7 +2721,7 @@ mod tests {
         let storage =
             sqlite_storage(tempdir.path().join("presence.db").to_string_lossy().into()).await;
         let namespace = oplog_namespace("unrelated-owner");
-        let extra = sealed_state(AgentMode::Ephemeral).manifest_namespace(99);
+        let extra = sealed_state(AgentMode::Ephemeral).manifest_namespace(2);
         let key = "portable-test-key";
         assert!(
             !storage
@@ -2836,9 +3225,9 @@ mod tests {
                 storage
                     .append(
                         "test",
-                        "unconfigured_level",
+                        "configured_level",
                         "entry",
-                        state.manifest_namespace(99),
+                        state.manifest_namespace(2),
                         &key,
                         1,
                         vec![1],
@@ -2848,7 +3237,7 @@ mod tests {
                     .unwrap();
                 assert!(
                     lookup.observe_agent(agent).await.unwrap().has_data,
-                    "{backend}: unconfigured namespace"
+                    "{backend}: configured namespace without an epoch"
                 );
             }
         }
@@ -2860,7 +3249,7 @@ mod tests {
                 let state = sealed_state(AgentMode::Durable);
                 let key = state.owned_agent_id.storage_key();
                 let target = state.fence_namespace();
-                let other = state.manifest_namespace(99);
+                let other = state.manifest_namespace(2);
                 storage
                     .set_key_epoch(
                         "test",
@@ -3139,6 +3528,7 @@ mod tests {
             for (backend, storage) in backends(tempdir.path()).await.into_iter().rev() {
                 let state = sealed_state(AgentMode::Durable);
                 let key = state.owned_agent_id.storage_key();
+                claim_unseal_epoch(storage.as_ref(), &state, 5).await;
                 assert_eq!(
                     storage
                         .unseal_agent(

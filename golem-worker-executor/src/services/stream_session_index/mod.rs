@@ -233,6 +233,17 @@ impl OplogService for FrozenIndexSource {
     async fn lock_lifecycle(&self, _id: &golem_common::model::AgentId) -> OplogLifecycleGuard {
         panic!("frozen stream source has no lifecycle operations")
     }
+
+    async fn pin_reusable(
+        &self,
+        _lifecycle: &OplogLifecycleGuard,
+        _agent_id: &golem_common::model::AgentId,
+        _epoch: golem_common::model::ShardEpoch,
+    ) -> Option<crate::services::oplog::PinnedReusableOplog> {
+        // This read-only source owns no activation handle.
+        None
+    }
+
     fn set_stream_session_index(&self, _index: Arc<StreamSessionIndexService>) {
         panic!("frozen stream source cannot install an index")
     }
@@ -324,6 +335,44 @@ impl OplogService for FrozenIndexSource {
         Ok(self.oplog.retention())
     }
 
+    async fn get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.get_last_index(id, mode).await
+    }
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<OplogIndex, String> {
+        self.get_last_index(id, mode)
+            .await
+            .map_err(|error| error.to_string())
+    }
+    async fn read_source_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        start: OplogIndex,
+        count: u64,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<std::collections::BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.read_exact(id, mode, start, count).await
+    }
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<bool, String> {
+        self.exists(id, mode)
+            .await
+            .map_err(|error| error.to_string())
+    }
     async fn delete(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,

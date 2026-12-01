@@ -68,6 +68,10 @@ impl OplogArchive for InstrumentedOplogArchive {
         self.inner.length().await
     }
 
+    async fn length_observed(&self, observation: &AgentObservationSink) -> OplogArchiveResult<u64> {
+        self.inner.length_observed(observation).await
+    }
+
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {
         self.inner.get_last_index().await
     }
@@ -85,8 +89,13 @@ impl WrappedOplogArchive {
         owned_agent_id: OwnedAgentId,
         multi_layer_oplog_service: MultiLayerOplogService,
         entry_count_limit: u64,
-    ) -> Self {
-        let initial_entry_count = archive.length().await.unwrap_or_else(|error| {
+        observation: Option<&AgentObservationSink>,
+    ) -> OplogArchiveResult<Self> {
+        let length = match observation {
+            Some(observation) => Ok(archive.length_observed(observation).await?),
+            None => archive.length().await,
+        };
+        let initial_entry_count = length.unwrap_or_else(|error| {
             warn!(
                 layer,
                 error = %error,
@@ -94,7 +103,7 @@ impl WrappedOplogArchive {
             );
             0
         });
-        Self {
+        Ok(Self {
             layer,
             archive,
             entry_count: AtomicU64::new(initial_entry_count),
@@ -102,7 +111,7 @@ impl WrappedOplogArchive {
             owned_agent_id,
             multi_layer_oplog_service,
             entry_count_limit,
-        }
+        })
     }
 
     pub fn new_fresh(
@@ -194,6 +203,10 @@ impl OplogArchive for WrappedOplogArchive {
 
     async fn length(&self) -> OplogArchiveResult<u64> {
         self.archive.length().await
+    }
+
+    async fn length_observed(&self, observation: &AgentObservationSink) -> OplogArchiveResult<u64> {
+        self.archive.length_observed(observation).await
     }
 
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {

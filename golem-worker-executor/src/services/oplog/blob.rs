@@ -17,7 +17,8 @@ use crate::services::oplog::multilayer::{OplogArchive, OplogArchiveError, OplogA
 use crate::services::oplog::reader::{OplogReadError, OplogReadSource, verify_persisted_entries};
 use crate::services::oplog::{CompressedOplogChunk, OplogArchiveService, OplogError, OplogFence};
 use crate::storage::indexed::{
-    IndexedStorage, IndexedStorageMetaNamespace, IndexedStorageNamespace,
+    AgentObservationSink, EpochClaimToken, IndexedStorage, IndexedStorageMetaNamespace,
+    IndexedStorageNamespace, ReconciledEpochClaim,
 };
 use async_trait::async_trait;
 use desert_rust::BinaryCodec;
@@ -114,6 +115,83 @@ impl BlobOplogArchiveService {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl OplogArchiveService for BlobOplogArchiveService {
+    fn open_after_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: &ReconciledEpochClaim,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
+        let manifest = self
+            .manifest(id, mode)
+            .with_claim(claim)
+            .map_err(|error| OplogArchiveError::of_indexed(&error, error.to_string()))?;
+        Ok(Arc::new(BlobOplogArchive {
+            owned_agent_id: id.clone(),
+            agent_mode: mode,
+            fingerprint: Some(fingerprint),
+            blob_storage: self.blob_storage.clone(),
+            indexed_storage: self.indexed_storage.clone(),
+            level: self.level,
+            retry_config: self.retry_config.clone(),
+            manifest,
+            cache: Mutex::new(EvictingCacheMap::new()),
+        }))
+    }
+
+    async fn open_with_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        epoch: ShardEpoch,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<(Arc<dyn OplogArchive + Send + Sync>, Option<EpochClaimToken>)> {
+        let (manifest, claim) = FencedIndexedStream::opened_with_claim(
+            id.clone(),
+            BlobOplogArchive::manifest_namespace(id, mode, self.level),
+            MANIFEST_LABELS,
+            self.indexed_storage.clone(),
+            self.retry_config.clone(),
+            Some(epoch),
+        )
+        .await
+        .map_err(|error| {
+            OplogArchiveError::of_indexed(
+                &error,
+                format!(
+                    "failed to record the owning epoch of the blob oplog manifest of {id} at level {}: {error}",
+                    self.level
+                ),
+            )
+        })?;
+        Ok((
+            Arc::new(BlobOplogArchive {
+                owned_agent_id: id.clone(),
+                agent_mode: mode,
+                fingerprint: Some(fingerprint),
+                blob_storage: self.blob_storage.clone(),
+                indexed_storage: self.indexed_storage.clone(),
+                level: self.level,
+                retry_config: self.retry_config.clone(),
+                manifest,
+                cache: Mutex::new(EvictingCacheMap::new()),
+            }),
+            claim,
+        ))
+    }
+
+    async fn get_last_index_claimed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: EpochClaimToken,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<(OplogIndex, ReconciledEpochClaim)> {
+        self.manifest(id, mode)
+            .reconcile_claim(claim, observation)
+            .await
+    }
+
     async fn open(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -217,6 +295,49 @@ impl OplogArchiveService for BlobOplogArchiveService {
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<bool> {
         self.manifest(owned_agent_id, agent_mode).exists().await
+    }
+
+    async fn exists_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<bool> {
+        self.manifest(id, mode).exists_observed(observation).await
+    }
+
+    async fn get_last_index_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<OplogIndex> {
+        self.manifest(id, mode).last_id_observed(observation).await
+    }
+
+    async fn read_source_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        let archive = BlobOplogArchive::opened(
+            id.clone(),
+            mode,
+            self.blob_storage.clone(),
+            self.indexed_storage.clone(),
+            self.level,
+            self.retry_config.clone(),
+            None,
+            None,
+        )
+        .await
+        .map_err(|error| OplogReadError::of_archive(OplogReadSource::Archive(self.level), error))?;
+        archive
+            .read_source_with_observation(idx, n, Some(observation))
+            .await
     }
 
     async fn scan_for_type(
@@ -470,6 +591,7 @@ impl BlobOplogArchive {
         &self,
         beginning_of_range: OplogIndex,
         end_of_range: OplogIndex,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<Option<Vec<(OplogIndex, OplogEntry)>>, OplogReadError> {
         let source = OplogReadSource::Archive(self.level);
         let manifest_failure = |error: OplogArchiveError| {
@@ -485,7 +607,7 @@ impl BlobOplogArchive {
         };
         let Some((last_idx, chunk_ref)) = self
             .manifest
-            .closest::<BlobChunkRef>(end_of_range)
+            .closest_with_observation::<BlobChunkRef>(end_of_range, observation)
             .await
             .map_err(manifest_failure)?
         else {
@@ -498,7 +620,7 @@ impl BlobOplogArchive {
             // as the layer boundary; otherwise the storage is inconsistent.
             let still_listed = self
                 .manifest
-                .closest::<BlobChunkRef>(last_idx)
+                .closest_with_observation::<BlobChunkRef>(last_idx, observation)
                 .await
                 .map_err(manifest_failure)?
                 .is_some_and(|(idx, listed)| idx == last_idx && listed.object == chunk_ref.object);
@@ -565,15 +687,12 @@ impl BlobOplogArchive {
         verify_persisted_entries(OplogReadSource::Archive(self.level), sub_chunk, actual)
             .map_err(|error| error.to_string())
     }
-}
 
-#[async_trait]
-#[golem_async_trait::region_simple]
-impl OplogArchive for BlobOplogArchive {
-    async fn read_source(
+    async fn read_source_with_observation(
         &self,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
         if n == 0 {
             return Ok(BTreeMap::new());
@@ -603,7 +722,10 @@ impl OplogArchive for BlobOplogArchive {
 
             // we encountered an entry that is not in our cache. fetch the chunk that contains the entry and use as much as we can from it.
             // after the end of the chunk
-            if let Some(chunk) = self.fetch_and_cache_range(idx, last_idx).await? {
+            if let Some(chunk) = self
+                .fetch_and_cache_range(idx, last_idx, observation)
+                .await?
+            {
                 last_idx = last_idx.subtract(chunk.len() as u64);
                 for (index, entry) in chunk {
                     result.insert(index, entry);
@@ -616,6 +738,18 @@ impl OplogArchive for BlobOplogArchive {
         }
 
         Ok(result)
+    }
+}
+
+#[async_trait]
+#[golem_async_trait::region_simple]
+impl OplogArchive for BlobOplogArchive {
+    async fn read_source(
+        &self,
+        idx: OplogIndex,
+        n: u64,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        self.read_source_with_observation(idx, n, None).await
     }
 
     /// Stores each sub-chunk as an object, then lists it in the manifest as the owner of the
@@ -781,6 +915,10 @@ impl OplogArchive for BlobOplogArchive {
 
     async fn length(&self) -> OplogArchiveResult<u64> {
         self.manifest.length().await
+    }
+
+    async fn length_observed(&self, observation: &AgentObservationSink) -> OplogArchiveResult<u64> {
+        self.manifest.length_observed(observation).await
     }
 
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {

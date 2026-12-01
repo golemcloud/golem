@@ -14,7 +14,6 @@
 
 use golem_common::model::InvocationId;
 
-use crate::services::oplog::tests::ReadCountingIndexedStorage;
 use crate::services::oplog::{ArchiveWait, OplogService, PrimaryOplogService};
 use crate::services::promise::{PromiseService, PromiseServiceMock};
 use crate::services::scheduler::{
@@ -517,7 +516,8 @@ impl SchedulerWorkerAccess for FailingActivationWorkerAccess {
         _last_oplog_index: OplogIndex,
         _wait: ArchiveWait,
     ) -> Result<Option<bool>, WorkerExecutorError> {
-        unimplemented!()
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        Err(WorkerExecutorError::runtime("injected archive failure"))
     }
 
     async fn enqueue_exact_existing(
@@ -2331,30 +2331,15 @@ async fn failed_resume_is_not_acknowledged() {
 }
 
 #[test]
-async fn failed_archive_existence_check_is_not_acknowledged() {
+async fn failed_archive_is_not_acknowledged() {
     let storage = Arc::new(InMemorySchedulerStorage::new());
-    let oplog_storage = Arc::new(ReadCountingIndexedStorage::new());
-    let oplog_service: Arc<dyn OplogService> = Arc::new(
-        PrimaryOplogService::new(
-            oplog_storage.clone(),
-            Arc::new(InMemoryBlobStorage::new()),
-            1,
-            1,
-            1024,
-            32,
-            RetryConfig {
-                max_attempts: 1,
-                min_delay: Duration::ZERO,
-                max_delay: Duration::ZERO,
-                multiplier: 1.0,
-                max_jitter_factor: None,
-            },
-        )
-        .await,
-    );
-    let svc = create_scheduler_with_oplog(storage.clone(), oplog_service).await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let worker_access = Arc::new(FailingActivationWorkerAccess {
+        attempts: attempts.clone(),
+        promise_service: create_promise_service_mock(),
+    });
+    let svc = create_scheduler_with_worker_access(storage.clone(), worker_access).await;
     let owned_agent_id = OwnedAgentId::new(EnvironmentId::new(), &agent("archive-exists"));
-    oplog_storage.fail_next_exists();
 
     let schedule_id = svc
         .schedule(
@@ -2371,6 +2356,7 @@ async fn failed_archive_existence_check_is_not_acknowledged() {
 
     svc.process(jiff::Timestamp::now()).await.unwrap();
 
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
     let claimed = claim_all(&storage).await;
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].schedule_id, schedule_id);

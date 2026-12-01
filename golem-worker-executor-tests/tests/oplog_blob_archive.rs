@@ -331,12 +331,36 @@ async fn blob_archive_scan_for_type_filters_by_mode(
 /// A blob storage that counts the calls that read `inner`: reads of a blob or of its metadata,
 /// `exists`, and listings.
 #[derive(Debug)]
-struct ReadCounting<B> {
+pub struct ReadCounting<B> {
     inner: B,
     reads: AtomicUsize,
+    writes: AtomicUsize,
+    seal_lists: AtomicUsize,
 }
 
 impl<B> ReadCounting<B> {
+    pub fn new(inner: B) -> Self {
+        Self {
+            inner,
+            reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            seal_lists: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn calls(&self) -> [usize; 3] {
+        [
+            self.reads.load(Ordering::SeqCst),
+            self.writes.load(Ordering::SeqCst),
+            self.seal_lists.load(Ordering::SeqCst),
+        ]
+    }
+
+    fn write(&self) -> &B {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        &self.inner
+    }
+
     fn read(&self) -> &B {
         self.reads.fetch_add(1, Ordering::SeqCst);
         &self.inner
@@ -354,6 +378,9 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         start_after: Option<&NormalizedBlobPath<'_>>,
         max_keys: u32,
     ) -> anyhow::Result<Vec<golem_service_base::storage::blob::BlobPageEntry>> {
+        if matches!(&namespace, BlobStorageNamespace::SealRecords { .. }) {
+            self.seal_lists.fetch_add(1, Ordering::SeqCst);
+        }
         self.read()
             .list_page_at(
                 target_label,
@@ -375,7 +402,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         data: &[u8],
         timeout: std::time::Duration,
     ) -> anyhow::Result<PutIfAbsent> {
-        self.inner
+        self.write()
             .put_raw_if_absent_once_at(target_label, op_label, namespace, path, data, timeout)
             .await
     }
@@ -453,7 +480,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> anyhow::Result<()> {
-        self.inner
+        self.write()
             .put_raw_at(target_label, op_label, namespace, path, data)
             .await
     }
@@ -466,7 +493,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         path: &NormalizedBlobPath<'_>,
         data: &[u8],
     ) -> anyhow::Result<PutIfAbsent> {
-        self.inner
+        self.write()
             .put_raw_if_absent_at(target_label, op_label, namespace, path, data)
             .await
     }
@@ -478,7 +505,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<()> {
-        self.inner
+        self.write()
             .delete_at(target_label, op_label, namespace, path)
             .await
     }
@@ -490,7 +517,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         namespace: BlobStorageNamespace,
         paths: &[NormalizedBlobPath<'_>],
     ) -> anyhow::Result<()> {
-        self.inner
+        self.write()
             .delete_many_at(target_label, op_label, namespace, paths)
             .await
     }
@@ -502,7 +529,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<()> {
-        self.inner
+        self.write()
             .create_dir_at(target_label, op_label, namespace, path)
             .await
     }
@@ -514,6 +541,9 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        if matches!(&namespace, BlobStorageNamespace::SealRecords { .. }) {
+            self.seal_lists.fetch_add(1, Ordering::SeqCst);
+        }
         self.read()
             .list_dir_at(target_label, op_label, namespace, path)
             .await
@@ -526,6 +556,9 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Box<[ListedBlob]>> {
+        if matches!(&namespace, BlobStorageNamespace::SealRecords { .. }) {
+            self.seal_lists.fetch_add(1, Ordering::SeqCst);
+        }
         self.read()
             .list_blobs_below_at(target_label, op_label, namespace, path)
             .await
@@ -538,7 +571,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         namespace: BlobStorageNamespace,
         path: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<Option<u64>> {
-        self.inner
+        self.write()
             .delete_dir_at(target_label, op_label, namespace, path)
             .await
     }
@@ -564,7 +597,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
         to_namespace: BlobStorageNamespace,
         to: &NormalizedBlobPath<'_>,
     ) -> anyhow::Result<bool> {
-        self.inner
+        self.write()
             .copy_between_at(
                 target_label,
                 op_label,
@@ -585,10 +618,7 @@ impl<B: BlobStorageBackend> BlobStorageBackend for ReadCounting<B> {
 async fn an_unlisted_blob_object_is_never_read_on_s3() {
     // The test keeps the RustFS container of the storage until it ends.
     let s3 = new_s3_test();
-    let storage = Arc::new(ReadCounting {
-        inner: s3.s3_storage().await,
-        reads: AtomicUsize::new(0),
-    });
+    let storage = Arc::new(ReadCounting::new(s3.s3_storage().await));
     let owned_agent_id = crate::fresh_owned_agent_id();
     let environment_id = owned_agent_id.environment_id;
     let agent_id = owned_agent_id.agent_id;

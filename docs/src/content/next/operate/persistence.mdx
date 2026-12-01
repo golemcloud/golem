@@ -171,6 +171,8 @@ These options have the following meaning:
 
 While any indexed data row of an agent exists, indexed storage remains its authority. Blob chunks have an indexed manifest, and writes retain their shard epoch fence. An epoch row alone is a fence, not data presence.
 
+Reducing `indexed_storage_layers` or `blob_storage_layers` is unsupported. Removed layers are no longer readable. Agent-wide PostgreSQL and SQLite operations use the configured namespace list on the existing primary keys; they do not add an index to every append.
+
 Seal runs only after full archival, with no latched fence, when the resident generation is idle and can be evicted. Suspended agents can seal without being resumed. A start waiting for a permit or replaying cannot seal. The owner writes a conditional seal record containing the manifests, metadata, status, completed promises and rejected periodic snapshot indexes. It removes derived KV caches and the moved promise copies, then atomically releases every indexed data and epoch row of the agent.
 
 A sealed agent is read from its record and chunks. Metadata, listing, oplog inspection and search do not restore rows or refresh KV caches. Activating a durable agent schedules archival and restores its manifests, marker and fences in one transaction before opening it. The first invocation-result lookup can rebuild its index from the archive. An ephemeral agent is not activated again: response and duplicate reads stay frozen and write nothing. Deletion that must record a stream cascade is the sole exception; it unseals either mode without starting the guest, and claims deletion before releasing the lifecycle guards. Deletion without stream history stays on the frozen fast path.

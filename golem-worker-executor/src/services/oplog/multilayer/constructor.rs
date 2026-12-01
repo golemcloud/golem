@@ -199,20 +199,54 @@ impl OplogConstructor for CreateOplogConstructor {
                     close,
                     self.shard_epoch,
                     fingerprint,
+                    lifecycle
+                        .construction_observation()
+                        .map(|observation| observation.as_ref()),
                 )
                 .await
-                .map_err(WorkerExecutorError::from)
             }
             AgentMode::Ephemeral => {
                 lifecycle.assert_agent(&self.owned_agent_id.agent_id);
+                let mut first_opened = None;
+                let mut post_claim_first_index = None;
+                let mut reconciled_claims = Vec::new();
+                let observations = lifecycle
+                    .read_attempt()
+                    .map(|attempt| attempt.observation.clone())
+                    .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
+                if let Some(attempt) = lifecycle.read_attempt() {
+                    if self.initial_entry.is_some() && !attempt.is_absent() {
+                        if let Some(claim) = attempt.take_claim().await
+                            && let Some(seal) = self.service.seal_service()
+                        {
+                            seal.remove_inserted_claim(&self.owned_agent_id, claim)
+                                .await?;
+                        }
+                        return failed(close, super::super::OplogReadAttempt::invalidated());
+                    }
+                    first_opened = attempt
+                        .open_claimed_archive(
+                            self.service.lower.first().as_ref(),
+                            agent_mode,
+                            fingerprint,
+                        )
+                        .await
+                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                }
                 if self.initial_entry.is_none()
                     && let Some(seal) = self.service.seal_service()
                     && seal.enabled()
                 {
-                    let mut state = match lifecycle.read_attempt() {
+                    let state = match lifecycle.read_attempt() {
                         Some(attempt) => {
                             attempt.assert_id(&self.owned_agent_id);
-                            match attempt.record() {
+                            if !attempt.is_selected() || !attempt.observation.is_stable() {
+                                return failed(
+                                    close,
+                                    super::super::OplogReadAttempt::invalidated(),
+                                );
+                            }
+                            Some(match attempt.record() {
                                 Some(record) => super::super::seal::AgentSealState::Sealed(
                                     Box::new(record.clone()),
                                 ),
@@ -220,10 +254,11 @@ impl OplogConstructor for CreateOplogConstructor {
                                     super::super::seal::AgentSealState::Absent
                                 }
                                 None => super::super::seal::AgentSealState::Present,
-                            }
+                            })
                         }
+                        None if self.shard_epoch.is_some() => None,
                         None => match seal.state(&self.owned_agent_id).await {
-                            Ok(state) => state,
+                            Ok(state) => Some(state),
                             Err(error) => {
                                 return failed(
                                     close,
@@ -232,61 +267,14 @@ impl OplogConstructor for CreateOplogConstructor {
                             }
                         },
                     };
-                    // Frozen observations never claim. A resident owning open still claims
-                    // before reading any layer, and rechecks authority if release won the race.
-                    if matches!(state, super::super::seal::AgentSealState::Present)
-                        && let Some(epoch) = self.shard_epoch
-                    {
-                        let present = match seal.claim_ephemeral(&self.owned_agent_id, epoch).await
-                        {
-                            Ok(present) => present,
-                            // A stable present attempt still opens a fenced reader on refusal.
-                            // Without an attempt, a bare higher fence does not prove presence.
-                            Err(WorkerExecutorError::OplogFenced { .. }) => {
-                                lifecycle.read_attempt().is_some()
-                            }
-                            Err(error) => return failed(close, error),
-                        };
-                        if present && let Some(attempt) = lifecycle.read_attempt() {
-                            match seal
-                                .validate_read_attempt(&self.owned_agent_id, attempt)
-                                .await
-                            {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    return failed(
-                                        close,
-                                        super::super::OplogReadAttempt::invalidated(),
-                                    );
-                                }
-                                Err(error) => {
-                                    return failed(
-                                        close,
-                                        WorkerExecutorError::runtime(error.to_string()),
-                                    );
-                                }
-                            }
-                        }
-                        if !present {
-                            if lifecycle.read_attempt().is_some() {
-                                return failed(
-                                    close,
-                                    super::super::OplogReadAttempt::invalidated(),
-                                );
-                            }
-                            state = match seal.state(&self.owned_agent_id).await {
-                                Ok(state) => state,
-                                Err(error) => {
-                                    return failed(
-                                        close,
-                                        WorkerExecutorError::runtime(error.to_string()),
-                                    );
-                                }
-                            };
-                        }
-                    }
                     match state {
-                        super::super::seal::AgentSealState::Sealed(record) => {
+                        Some(super::super::seal::AgentSealState::Sealed(record)) => {
+                            if let Some(attempt) = lifecycle.read_attempt()
+                                && let Some(claim) = attempt.take_claim().await
+                            {
+                                seal.remove_inserted_claim(&self.owned_agent_id, claim)
+                                    .await?;
+                            }
                             return Ok(super::super::sealed_reader::SealedOplog::new(
                                 self.owned_agent_id,
                                 record,
@@ -296,17 +284,165 @@ impl OplogConstructor for CreateOplogConstructor {
                                 close,
                             ));
                         }
-                        super::super::seal::AgentSealState::Absent => {
+                        Some(super::super::seal::AgentSealState::Absent) => {
                             return failed(
                                 close,
                                 WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id),
                             );
                         }
-                        super::super::seal::AgentSealState::Present => {}
+                        Some(super::super::seal::AgentSealState::Present) | None => {}
+                    }
+                    if let Some(epoch) = self.shard_epoch.filter(|_| first_opened.is_none()) {
+                        let layer = self.service.lower.first();
+                        let (raw, claim) = match layer
+                            .open_with_claim(&self.owned_agent_id, agent_mode, epoch, fingerprint)
+                            .await
+                        {
+                            Ok(opened) => opened,
+                            Err(error) => {
+                                return failed(
+                                    close,
+                                    unreadable_archive(&self.owned_agent_id, 0, error).into(),
+                                );
+                            }
+                        };
+                        // The fresh sink retains the post-claim snapshot even when it differs
+                        // from acquisition's first observation. Both snapshots feed its latch.
+                        let post_claim = AgentObservationSink::new();
+                        let (index, reconciled) = match claim {
+                            Some(claim) => match layer
+                                .get_last_index_claimed(
+                                    &self.owned_agent_id,
+                                    agent_mode,
+                                    claim,
+                                    &post_claim,
+                                )
+                                .await
+                            {
+                                Ok((index, claim)) => (index, Some(claim)),
+                                Err(error) => {
+                                    return failed(
+                                        close,
+                                        unreadable_archive(&self.owned_agent_id, 0, error).into(),
+                                    );
+                                }
+                            },
+                            None if raw.fence().is_some() => match layer
+                                .get_last_index_observed(
+                                    &self.owned_agent_id,
+                                    agent_mode,
+                                    &post_claim,
+                                )
+                                .await
+                            {
+                                Ok(index) => (index, None),
+                                Err(error) => {
+                                    return failed(
+                                        close,
+                                        unreadable_archive(&self.owned_agent_id, 0, error).into(),
+                                    );
+                                }
+                            },
+                            None => {
+                                return failed(
+                                    close,
+                                    super::super::OplogReadAttempt::invalidated(),
+                                );
+                            }
+                        };
+                        let Some(current) = post_claim.first() else {
+                            return failed(close, super::super::OplogReadAttempt::invalidated());
+                        };
+                        observations.observe(current);
+                        if !current.has_data {
+                            // Release may have published a different head after acquisition.
+                            let record =
+                                seal.record_in_mode(&self.owned_agent_id, agent_mode).await;
+                            if let Some(claim) = reconciled {
+                                if let Err(error) = seal
+                                    .remove_inserted_claim(&self.owned_agent_id, claim)
+                                    .await
+                                {
+                                    return failed(close, error);
+                                }
+                            }
+                            let record = match record {
+                                Ok(record) => record,
+                                Err(error) => {
+                                    return failed(
+                                        close,
+                                        WorkerExecutorError::runtime(error.to_string()),
+                                    );
+                                }
+                            };
+                            let after_list = match seal.observe(&self.owned_agent_id).await {
+                                Ok(observation) => observation,
+                                Err(error) => {
+                                    return failed(
+                                        close,
+                                        WorkerExecutorError::runtime(error.to_string()),
+                                    );
+                                }
+                            };
+                            observations.observe(after_list);
+                            if after_list != current {
+                                return failed(
+                                    close,
+                                    super::super::OplogReadAttempt::invalidated(),
+                                );
+                            }
+                            if lifecycle.read_attempt().is_some() {
+                                return failed(
+                                    close,
+                                    super::super::OplogReadAttempt::invalidated(),
+                                );
+                            }
+                            return match record {
+                                Some(record) => Ok(super::super::sealed_reader::SealedOplog::new(
+                                    self.owned_agent_id,
+                                    record,
+                                    seal.blobs.clone(),
+                                    self.primary,
+                                    self.shard_epoch,
+                                    close,
+                                )),
+                                None => failed(
+                                    close,
+                                    WorkerExecutorError::worker_not_found(
+                                        self.owned_agent_id.agent_id,
+                                    ),
+                                ),
+                            };
+                        }
+                        if !observations.is_stable()
+                            || lifecycle
+                                .read_attempt()
+                                .is_some_and(|attempt| !attempt.is_present())
+                        {
+                            if let Some(claim) = reconciled {
+                                seal.remove_inserted_claim(&self.owned_agent_id, claim)
+                                    .await?;
+                            }
+                            return failed(close, super::super::OplogReadAttempt::invalidated());
+                        }
+                        reconciled_claims.extend(reconciled);
+                        post_claim_first_index = Some(index);
+                        first_opened = Some(raw);
                     }
                 }
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-
+                let prepared_creation = self.initial_entry.is_some()
+                    && lifecycle
+                        .read_attempt()
+                        .is_some_and(|attempt| attempt.is_creation());
+                let track_claims = !self.fresh
+                    && self.shard_epoch.is_some()
+                    && self
+                        .service
+                        .seal_service()
+                        .is_some_and(|seal| seal.enabled());
+                let mut layer_claims = Vec::new();
+                let construction = async {
                 let lower = EphemeralOplog::build_lower_layers(
                     &self.service.lower,
                     &self.owned_agent_id,
@@ -317,20 +453,87 @@ impl OplogConstructor for CreateOplogConstructor {
                     self.fresh,
                     self.shard_epoch,
                     fingerprint,
+                    first_opened,
+                    self.service
+                        .seal_service()
+                        .filter(|seal| seal.enabled())
+                        .map(|_| observations.as_ref()),
+                    track_claims.then_some(&mut layer_claims),
                 )
                 .await;
-                let lower = match lower {
-                    Ok(lower) => lower,
-                    Err(error) => return failed(close, error.into()),
-                };
+                let mut post_claim_primary_index = None;
+                if prepared_creation
+                    && let Some(seal) = self.service.seal_service()
+                {
+                    let post_claim = AgentObservationSink::new();
+                    let (observed, claims) = EpochClaimToken::reconcile_batch_observed_read(
+                        std::mem::take(&mut layer_claims),
+                        &self.owned_agent_id,
+                        &post_claim,
+                        async {
+                            let observed = seal.observe(&self.owned_agent_id).await?;
+                            post_claim.observe(observed);
+                            Ok::<_, OplogArchiveError>(observed)
+                        },
+                    ).await;
+                    reconciled_claims.extend(claims);
+                    observations.observe(observed.map_err(|error| WorkerExecutorError::runtime(error.to_string()))?);
+                } else if track_claims {
+                    // This is the primary probe of the existing stored-index read. The first
+                    // lower-layer probe already reconciled its owning claim above.
+                    let post_claim = AgentObservationSink::new();
+                    let (index, claims) = EpochClaimToken::reconcile_batch_observed_read(
+                        std::mem::take(&mut layer_claims),
+                        &self.owned_agent_id,
+                        &post_claim,
+                        self.service.primary.get_last_index_present(
+                            &self.owned_agent_id,
+                            agent_mode,
+                            &post_claim,
+                        ),
+                    ).await;
+                    reconciled_claims.extend(claims);
+                    if let Some(observed) = post_claim.first() {
+                        observations.observe(observed);
+                    }
+                    post_claim_primary_index = Some(index?);
+                }
+                let lower = lower.map_err(WorkerExecutorError::from)?;
 
                 // Read after the layers record the epoch, as the primary oplog reads its last index
                 // after its claim: an index a caller read before can be behind by whatever an
                 // older owner's writer appended in between, and this handle's first append would
                 // collide with it.
-                let stored_last_index = || {
-                    self.service
-                        .get_last_index_present(&self.owned_agent_id, agent_mode)
+                let stored_last_index = || async {
+                    if let Some(mut index) = post_claim_primary_index {
+                        if index == OplogIndex::NONE {
+                            if let Some(first) = post_claim_first_index {
+                                index = first;
+                            }
+                        }
+                        if index == OplogIndex::NONE {
+                            for (level, layer) in self.service.lower.iter().enumerate().skip(usize::from(post_claim_first_index.is_some())) {
+                                index = layer
+                                    .get_last_index_observed(
+                                        &self.owned_agent_id,
+                                        agent_mode,
+                                        &observations,
+                                    )
+                                    .await
+                                    .map_err(|error| {
+                                        unreadable_archive(&self.owned_agent_id, level, error)
+                                    })?;
+                                if index != OplogIndex::NONE {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(index)
+                    } else {
+                        self.service
+                            .get_last_index_present(&self.owned_agent_id, agent_mode, &observations)
+                            .await
+                    }
                 };
                 let last_oplog_index = match self.last_oplog_index {
                     None => stored_last_index().await,
@@ -347,8 +550,13 @@ impl OplogConstructor for CreateOplogConstructor {
                 };
                 let last_oplog_index = match last_oplog_index {
                     Ok(idx) => idx,
-                    Err(error) => return failed(close, error.into()),
+                    Err(error) => return Err(error.into()),
                 };
+                if (post_claim_first_index.is_some() || lifecycle.read_attempt().is_some())
+                    && !observations.is_stable()
+                {
+                    return Err(super::super::OplogReadAttempt::invalidated());
+                }
 
                 if let Some(initial_entry) = self.initial_entry {
                     // A refusal latches on the layer, and the ephemeral oplog built over it below
@@ -361,16 +569,40 @@ impl OplogConstructor for CreateOplogConstructor {
                         Ok(_) | Err(OplogError::Fenced(_)) => {}
                         // Nothing of the oplog is persisted, so the create can be tried again.
                         Err(error) => {
-                            return failed(
-                                close,
-                                WorkerExecutorError::runtime(format!(
+                            return Err(WorkerExecutorError::runtime(format!(
                                     "failed to persist the initial ephemeral oplog entry of {}: {error}",
                                     self.owned_agent_id
-                                )),
-                            );
+                                )));
                         }
                     }
                 }
+                Ok::<_, WorkerExecutorError>((lower, last_oplog_index))
+                }.await;
+                if track_claims
+                    && (construction.is_err()
+                        || construction.as_ref().is_ok_and(|(lower, _)| {
+                            lower.iter().any(|layer| layer.fence().is_some())
+                        }))
+                    && let Some(seal) = self.service.seal_service()
+                {
+                    if let Some(attempt) = lifecycle.read_attempt()
+                        && let Some(claim) = attempt.take_claim().await
+                    {
+                        reconciled_claims.push(claim);
+                    }
+                    for claim in reconciled_claims {
+                        if let Err(error) = seal
+                            .remove_inserted_claim(&self.owned_agent_id, claim)
+                            .await
+                        {
+                            return failed(close, error);
+                        }
+                    }
+                }
+                let (lower, last_oplog_index) = match construction {
+                    Ok(built) => built,
+                    Err(error) => return failed(close, error),
+                };
 
                 let transfer_fiber = new_transfer_fiber();
                 self.service

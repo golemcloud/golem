@@ -19,7 +19,8 @@ use crate::services::oplog::multilayer::{
 use crate::services::oplog::reader::{OplogReadError, OplogReadSource, verify_persisted_entries};
 use crate::services::oplog::{OplogError, OplogFence};
 use crate::storage::indexed::{
-    IndexedStorage, IndexedStorageMetaNamespace, IndexedStorageNamespace,
+    AgentObservationSink, EpochClaimToken, IndexedStorage, IndexedStorageMetaNamespace,
+    IndexedStorageNamespace, ReconciledEpochClaim,
 };
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -81,6 +82,58 @@ impl CompressedOplogArchiveService {
 #[async_trait]
 #[golem_async_trait::region_simple]
 impl OplogArchiveService for CompressedOplogArchiveService {
+    fn open_after_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: &ReconciledEpochClaim,
+        _fingerprint: golem_common::model::AgentFingerprint,
+    ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>> {
+        let stream = self
+            .stream(id, mode)
+            .with_claim(claim)
+            .map_err(|error| OplogArchiveError::of_indexed(&error, error.to_string()))?;
+        Ok(Arc::new(CompressedOplogArchive::with_stream(
+            id.clone(),
+            mode,
+            self.indexed_storage.clone(),
+            self.level,
+            self.retry_config.clone(),
+            stream,
+        )))
+    }
+
+    async fn open_with_claim(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        epoch: ShardEpoch,
+        _fingerprint: golem_common::model::AgentFingerprint,
+    ) -> OplogArchiveResult<(Arc<dyn OplogArchive + Send + Sync>, Option<EpochClaimToken>)> {
+        let (archive, claim) = CompressedOplogArchive::opened_with_claim(
+            id.clone(),
+            mode,
+            self.indexed_storage.clone(),
+            self.level,
+            self.retry_config.clone(),
+            Some(epoch),
+        )
+        .await?;
+        Ok((Arc::new(archive), claim))
+    }
+
+    async fn get_last_index_claimed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        claim: EpochClaimToken,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<(OplogIndex, ReconciledEpochClaim)> {
+        self.stream(id, mode)
+            .reconcile_claim(claim, observation)
+            .await
+    }
+
     async fn open(
         &self,
         owned_agent_id: &OwnedAgentId,
@@ -160,6 +213,43 @@ impl OplogArchiveService for CompressedOplogArchiveService {
         agent_mode: AgentMode,
     ) -> OplogArchiveResult<bool> {
         self.stream(owned_agent_id, agent_mode).exists().await
+    }
+
+    async fn exists_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<bool> {
+        self.stream(id, mode).exists_observed(observation).await
+    }
+
+    async fn get_last_index_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<OplogIndex> {
+        self.stream(id, mode).last_id_observed(observation).await
+    }
+
+    async fn read_source_observed(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        CompressedOplogArchive::new(
+            id.clone(),
+            mode,
+            self.indexed_storage.clone(),
+            self.level,
+            self.retry_config.clone(),
+        )
+        .read_source_with_observation(idx, n, Some(observation))
+        .await
     }
 
     async fn scan_for_type(
@@ -265,7 +355,27 @@ impl CompressedOplogArchive {
         retry_config: RetryConfig,
         shard_epoch: Option<ShardEpoch>,
     ) -> OplogArchiveResult<Self> {
-        let stream = FencedIndexedStream::opened(
+        Self::opened_with_claim(
+            owned_agent_id,
+            agent_mode,
+            indexed_storage,
+            level,
+            retry_config,
+            shard_epoch,
+        )
+        .await
+        .map(|(archive, _)| archive)
+    }
+
+    async fn opened_with_claim(
+        owned_agent_id: OwnedAgentId,
+        agent_mode: AgentMode,
+        indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
+        level: usize,
+        retry_config: RetryConfig,
+        shard_epoch: Option<ShardEpoch>,
+    ) -> OplogArchiveResult<(Self, Option<EpochClaimToken>)> {
+        let (stream, claim) = FencedIndexedStream::opened_with_claim(
             owned_agent_id.clone(),
             Self::namespace(owned_agent_id.clone(), agent_mode, level),
             LABELS,
@@ -282,13 +392,16 @@ impl CompressedOplogArchive {
                 ),
             )
         })?;
-        Ok(Self::with_stream(
-            owned_agent_id,
-            agent_mode,
-            indexed_storage,
-            level,
-            retry_config,
-            stream,
+        Ok((
+            Self::with_stream(
+                owned_agent_id,
+                agent_mode,
+                indexed_storage,
+                level,
+                retry_config,
+                stream,
+            ),
+            claim,
         ))
     }
 
@@ -330,11 +443,12 @@ impl CompressedOplogArchive {
         &self,
         beginning_of_range: OplogIndex,
         end_of_range: OplogIndex,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<Option<Vec<(OplogIndex, OplogEntry)>>, OplogReadError> {
         let source = OplogReadSource::Archive(self.level);
         let Some((last_idx_in_chunk, chunk)) = self
             .stream
-            .closest::<CompressedOplogChunk>(end_of_range)
+            .closest_with_observation::<CompressedOplogChunk>(end_of_range, observation)
             .await
             .map_err(|error| {
                 OplogReadError::of_archive(
@@ -371,18 +485,12 @@ impl CompressedOplogArchive {
 
         Ok(Some(collected))
     }
-}
 
-/// Currently only the background-transfer fiber calls `append` and `drop_prefix` on oplog archives,
-/// so here it is not protected by a lock. If this changes, we need to add a lock here, similar
-/// to the `PrimaryOplog` implementation.
-#[async_trait]
-#[golem_async_trait::region_simple]
-impl OplogArchive for CompressedOplogArchive {
-    async fn read_source(
+    async fn read_source_with_observation(
         &self,
         idx: OplogIndex,
         n: u64,
+        observation: Option<&AgentObservationSink>,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
         if n == 0 {
             return Ok(BTreeMap::new());
@@ -413,7 +521,10 @@ impl OplogArchive for CompressedOplogArchive {
 
             // we encountered an entry that is not in our cache. fetch the chunk that contains the entry and use as much as we can from it.
             // after the end of the chunk
-            if let Some(chunk) = self.fetch_and_cache_range(idx, last_idx).await? {
+            if let Some(chunk) = self
+                .fetch_and_cache_range(idx, last_idx, observation)
+                .await?
+            {
                 last_idx = last_idx.subtract(chunk.len() as u64);
                 for (index, entry) in chunk {
                     result.insert(index, entry);
@@ -426,6 +537,21 @@ impl OplogArchive for CompressedOplogArchive {
         }
 
         Ok(result)
+    }
+}
+
+/// Currently only the background-transfer fiber calls `append` and `drop_prefix` on oplog archives,
+/// so here it is not protected by a lock. If this changes, we need to add a lock here, similar
+/// to the `PrimaryOplog` implementation.
+#[async_trait]
+#[golem_async_trait::region_simple]
+impl OplogArchive for CompressedOplogArchive {
+    async fn read_source(
+        &self,
+        idx: OplogIndex,
+        n: u64,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError> {
+        self.read_source_with_observation(idx, n, None).await
     }
 
     async fn append(&self, chunk: &[(OplogIndex, OplogEntry)]) -> Result<u64, OplogError> {
@@ -530,6 +656,10 @@ impl OplogArchive for CompressedOplogArchive {
 
     async fn length(&self) -> OplogArchiveResult<u64> {
         self.stream.length().await
+    }
+
+    async fn length_observed(&self, observation: &AgentObservationSink) -> OplogArchiveResult<u64> {
+        self.stream.length_observed(observation).await
     }
 
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex> {

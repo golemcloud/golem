@@ -246,6 +246,7 @@ async fn pending_headers(
             &key,
             "get_for_quota_wait",
         ),
+        Some(mode),
     )
     .await?;
     let stored_key = executor

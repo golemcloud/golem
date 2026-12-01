@@ -1971,6 +1971,7 @@ async fn pre_create_single_flight_admits_each_caller_against_the_winner(
                         caller,
                         InvocationFreshnessDisposition::MayExist,
                         id.create(exclusive, key),
+                        Some(id.agent_mode),
                     )
                     .await
                 }
@@ -2240,6 +2241,7 @@ async fn exclusive_create_admission_checks_warm_and_cold_stored_identity(
                     callers::anonymous(),
                     InvocationFreshnessDisposition::MayExist,
                     id.create(exclusive, key),
+                    Some(id.agent_mode),
                 )
                 .await
             }
@@ -2429,6 +2431,7 @@ struct Target {
     id: OwnedAgentId,
     key: ParsedAgentKey,
     owner: NewOwner,
+    agent_mode: AgentMode,
 }
 
 impl std::ops::Deref for Target {
@@ -2465,11 +2468,17 @@ fn target(seed: &Worker<TestWorkerCtx>, name: &str) -> Target {
         id: crate::agent::keyed_agent_id(metadata.environment_id, &key),
         owner: NewOwner::keyed(metadata.component_id, key.clone()),
         key,
+        agent_mode: AgentMode::Durable,
     }
 }
 
 /// A new agent of `agent_type` without a key, with key parameter `name`.
-fn unkeyed_target(seed: &Worker<TestWorkerCtx>, agent_type: &str, name: &str) -> Target {
+fn unkeyed_target(
+    seed: &Worker<TestWorkerCtx>,
+    agent_type: &str,
+    name: &str,
+    agent_mode: AgentMode,
+) -> Target {
     let metadata = seed.get_initial_worker_metadata();
     let key = agent_key!(agent_type, name.to_string());
     Target {
@@ -2479,6 +2488,7 @@ fn unkeyed_target(seed: &Worker<TestWorkerCtx>, agent_type: &str, name: &str) ->
         ),
         owner: NewOwner::unkeyed(metadata.component_id, key.clone()),
         key,
+        agent_mode,
     }
 }
 
@@ -2497,6 +2507,7 @@ async fn acquire(
         callers::anonymous(),
         InvocationFreshnessDisposition::MayExist,
         target.invocation(),
+        Some(target.agent_mode),
     )
     .await
 }
@@ -2538,6 +2549,7 @@ async fn rejected_fresh_initializer_does_not_reject_its_valid_follower(
                         idempotency_key: None,
                         invocation: Some(Box::new(invocation)),
                     },
+                    Some(id.agent_mode),
                 )
                 .await
             }
@@ -2763,6 +2775,7 @@ async fn exclusive_retry_after_partial_construction_uses_the_persisted_identity(
                     callers::anonymous(),
                     InvocationFreshnessDisposition::MayExist,
                     id.create(true, key),
+                    Some(id.agent_mode),
                 )
                 .await
             }
@@ -2826,11 +2839,14 @@ async fn partial_creation_reloads_identity_and_original_initialization(
     let (executor, seed, faults, gate) =
         setup_with_metadata_gate(last_unique_id, deps, component).await?;
     let all = seed.all().clone();
-    for agent_type in ["Counter", "EphemeralCounter"] {
+    for (agent_type, agent_mode) in [
+        ("Counter", AgentMode::Durable),
+        ("EphemeralCounter", AgentMode::Ephemeral),
+    ] {
         let id = if agent_type == "Counter" {
             target(&seed, "partial-creation")
         } else {
-            unkeyed_target(&seed, agent_type, "partial-creation")
+            unkeyed_target(&seed, agent_type, "partial-creation", agent_mode)
         };
         gate.fail_next_metadata(WorkerExecutorError::runtime("before creation outage"));
         gate.release();
@@ -2880,6 +2896,7 @@ async fn partial_creation_reloads_identity_and_original_initialization(
             caller.clone(),
             InvocationFreshnessDisposition::MayExist,
             id.invocation(),
+            Some(id.agent_mode),
         )
         .await
         .err()
@@ -3008,6 +3025,7 @@ async fn restart_initializes_a_partially_created_agent_as_its_recorded_creator(
             creator.clone(),
             InvocationFreshnessDisposition::MayExist,
             id.invocation(),
+            Some(id.agent_mode),
         )
         .await
         .err()
@@ -3186,6 +3204,7 @@ async fn cancelled_creator_keeps_original_context_and_serializes_existing_only(
                 caller,
                 InvocationFreshnessDisposition::MayExist,
                 id.invocation(),
+                Some(id.agent_mode),
             )
             .await
         }

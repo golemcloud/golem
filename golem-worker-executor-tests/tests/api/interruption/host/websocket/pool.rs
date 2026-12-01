@@ -226,6 +226,7 @@ async fn pending_pool_acquire(
             &key,
             "connect_and_receive_first",
         ),
+        Some(mode),
     )
     .await?;
     let stored_key = executor

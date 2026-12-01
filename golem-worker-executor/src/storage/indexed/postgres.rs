@@ -64,21 +64,115 @@ pub struct PostgresIndexedStorage {
     pool: PostgresPool,
     drop_prefix_delete_batch_size: u64,
     semaphore: Option<Arc<Semaphore>>,
+    namespaces: Vec<String>,
 }
 
 impl PostgresIndexedStorage {
     const APPEND_MANY_CHUNK_SIZE: usize = 1024;
 
+    async fn observed_read(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        read: super::ObservedRead,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        use super::ObservedRead;
+        let _permit = self.acquire_permit().await;
+        let mut namespace = Self::namespace(namespace);
+        let (env, agent) = Self::key(&mut namespace, key)?;
+        let (start, end) = match read {
+            ObservedRead::Range(start, end) => (start, end),
+            ObservedRead::Closest(start) => (start, super::MAX_INDEXED_ID),
+            _ => (0, super::MAX_INDEXED_ID),
+        };
+        let start = Self::to_i64(start, "start_id")?;
+        let end = Self::to_i64(end, "end_id")?;
+        let payload = if matches!(read, ObservedRead::Exists | ObservedRead::LastId) {
+            "NULL::bytea"
+        } else {
+            "value"
+        };
+        let selection = if matches!(read, ObservedRead::Exists) {
+            "namespace IN ($3, $7)"
+        } else {
+            "namespace = $3"
+        };
+        let order = if matches!(read, ObservedRead::Last | ObservedRead::LastId) {
+            "DESC"
+        } else {
+            "ASC"
+        };
+        let limit = if matches!(read, ObservedRead::Range(..)) {
+            ""
+        } else {
+            "LIMIT 1"
+        };
+        let selected = if matches!(read, ObservedRead::Length) {
+            "SELECT COUNT(*) AS id, NULL::bytea AS value FROM index_storage WHERE env = $1 AND agent = $2 AND namespace = $3 AND id BETWEEN $4 AND $5".to_string()
+        } else {
+            format!(
+                "SELECT id, {payload} AS value FROM index_storage WHERE env = $1 AND agent = $2 AND {selection} AND id BETWEEN $4 AND $5 ORDER BY id {order} {limit}"
+            )
+        };
+        let sql = format!(
+            "WITH observation AS ({observation}), selected AS ({selected}) SELECT observation.*, selected.id, selected.value FROM observation LEFT JOIN selected ON true ORDER BY selected.id ASC",
+            observation = Self::OBSERVE_AGENT_QUERY
+                .trim_end_matches(';')
+                .replace("$3", "$6"),
+        );
+        type Row = (
+            bool,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Option<i64>,
+            Option<Vec<u8>>,
+        );
+        let query = sqlx::query_as(&sql)
+            .bind(env)
+            .bind(agent)
+            .bind(&namespace)
+            .bind(start)
+            .bind(end)
+            .bind(&self.namespaces);
+        let query = if matches!(read, ObservedRead::Exists) {
+            query.bind(format!("{namespace}-present"))
+        } else {
+            query
+        };
+        let rows: Vec<Row> = self
+            .pool
+            .with_ro(svc, api)
+            .fetch_all_as(query)
+            .await
+            .map_err(Self::classify_repo_error_general)?;
+        let mut result = Vec::new();
+        for (has_data, durable, ephemeral, id, value) in rows {
+            sink.observe(AgentDataObservation::from_raw(
+                has_data, durable, ephemeral,
+            )?);
+            if let Some(id) = id {
+                result.push((id as u64, value.unwrap_or_default()));
+            }
+        }
+        Ok(result)
+    }
+
     #[doc(hidden)]
-    pub const OBSERVE_AGENT_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2), (SELECT value FROM index_storage WHERE namespace = 'durable-worker-sealed-present' AND env = $1 AND agent = $2 AND id = 0), (SELECT value FROM index_storage WHERE namespace = 'ephemeral-worker-sealed-present' AND env = $1 AND agent = $2 AND id = 0);";
+    pub const OBSERVE_AGENT_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[])), (SELECT value FROM index_storage WHERE namespace = 'durable-worker-sealed-present' AND env = $1 AND agent = $2 AND id = 0), (SELECT value FROM index_storage WHERE namespace = 'ephemeral-worker-sealed-present' AND env = $1 AND agent = $2 AND id = 0);";
     #[doc(hidden)]
-    pub const AGENT_ROWS_QUERY: &str =
-        "SELECT namespace, id, value FROM index_storage WHERE env = $1 AND agent = $2;";
+    pub const AGENT_ROWS_QUERY: &str = "SELECT namespace, id, value FROM index_storage WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[]);";
     #[doc(hidden)]
     pub const DELETE_AGENT_ROWS_QUERY: &str =
-        "DELETE FROM index_storage WHERE env = $1 AND agent = $2;";
+        "DELETE FROM index_storage WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[]);";
 
-    pub async fn configured(config: &IndexedStoragePostgresConfig) -> Result<Self, String> {
+    pub async fn configured(
+        config: &IndexedStoragePostgresConfig,
+        indexed_storage_layers: usize,
+        blob_storage_layers: usize,
+    ) -> Result<Self, String> {
         if config.drop_prefix_delete_batch_size == 0 {
             return Err(
                 "Postgres indexed storage drop_prefix_delete_batch_size must be greater than 0"
@@ -111,14 +205,20 @@ impl PostgresIndexedStorage {
             pool,
             drop_prefix_delete_batch_size: config.drop_prefix_delete_batch_size,
             semaphore,
+            namespaces: super::agent_namespace_names(indexed_storage_layers, blob_storage_layers),
         })
     }
 
-    pub async fn new(pool: PostgresPool) -> Result<Self, String> {
+    pub async fn new(
+        pool: PostgresPool,
+        indexed_storage_layers: usize,
+        blob_storage_layers: usize,
+    ) -> Result<Self, String> {
         Ok(Self {
             pool,
             drop_prefix_delete_batch_size: 1024,
             semaphore: None,
+            namespaces: super::agent_namespace_names(indexed_storage_layers, blob_storage_layers),
         })
     }
 
@@ -127,59 +227,11 @@ impl PostgresIndexedStorage {
     }
 
     fn namespace(namespace: IndexedStorageNamespace) -> String {
-        match namespace {
-            IndexedStorageNamespace::SealedPresent { agent_mode, .. } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-sealed-present")
-            }
-            IndexedStorageNamespace::OpLog {
-                owned_agent_id: _,
-                agent_mode,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-oplog")
-            }
-            IndexedStorageNamespace::StagedOpLog {
-                owned_agent_id: _,
-                agent_mode,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-staged-oplog")
-            }
-            IndexedStorageNamespace::CompressedOpLog {
-                owned_agent_id: _,
-                agent_mode,
-                level,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-c{level}-oplog")
-            }
-            IndexedStorageNamespace::BlobOplogManifest {
-                owned_agent_id: _,
-                agent_mode,
-                level,
-            } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-b{level}-oplog")
-            }
-        }
+        super::indexed_namespace_name(namespace)
     }
 
     fn meta_namespace(namespace: IndexedStorageMetaNamespace) -> String {
-        match namespace {
-            IndexedStorageMetaNamespace::Oplog { agent_mode } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-oplog")
-            }
-            IndexedStorageMetaNamespace::CompressedOplog { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-c{level}-oplog")
-            }
-            IndexedStorageMetaNamespace::BlobOplogManifest { agent_mode, level } => {
-                let mode = super::agent_mode_prefix(agent_mode);
-                format!("{mode}-worker-b{level}-oplog")
-            }
-        }
+        super::indexed_meta_namespace_name(namespace)
     }
 
     fn key(_namespace: &mut String, key: &str) -> Result<(Uuid, Uuid), IndexedStorageError> {
@@ -387,11 +439,12 @@ impl PostgresIndexedStorage {
         tx: &mut PostgresLabelledTransaction,
         env: Uuid,
         agent: Uuid,
+        namespaces: &[String],
     ) -> Result<Vec<(String, i64)>, RepoError> {
         tx.fetch_all_as(
             sqlx::query_as(
-                "SELECT namespace, epoch FROM indexed_key_epoch WHERE env = $1 AND agent = $2 ORDER BY namespace FOR UPDATE;",
-            ).bind(env).bind(agent),
+                "SELECT namespace, epoch FROM indexed_key_epoch WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[]) ORDER BY namespace FOR UPDATE;",
+            ).bind(env).bind(agent).bind(namespaces),
         ).await
     }
 
@@ -436,6 +489,156 @@ impl IndexedStorage for PostgresIndexedStorage {
         true
     }
 
+    async fn exists_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<bool, IndexedStorageError> {
+        Ok(!self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::Exists, sink)
+            .await?
+            .is_empty())
+    }
+
+    async fn read_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start: u64,
+        end: u64,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.observed_read(
+            svc,
+            api,
+            namespace,
+            key,
+            super::ObservedRead::Range(start, end),
+            sink,
+        )
+        .await
+    }
+
+    async fn first_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        Ok(self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::First, sink)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn last_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        Ok(self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::Last, sink)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn last_id_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        Ok(self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::LastId, sink)
+            .await?
+            .into_iter()
+            .next()
+            .map(|pair| pair.0))
+    }
+
+    async fn closest_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        Ok(self
+            .observed_read(
+                svc,
+                api,
+                namespace,
+                key,
+                super::ObservedRead::Closest(id),
+                sink,
+            )
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn claim_key_epoch(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        new_epoch: ShardEpoch,
+    ) -> Result<super::EpochClaimToken, IndexedStorageError> {
+        let _permit = self.acquire_permit().await;
+        let mut db_namespace = Self::namespace(namespace.clone());
+        let (env, agent) = Self::key(&mut db_namespace, key)?;
+        let epoch = Self::to_i64(new_epoch.0, "epoch")?;
+        let result: Option<(bool,)> = self.pool.with_rw(svc, api).fetch_optional_as(sqlx::query_as(
+            "WITH agent_lock AS MATERIALIZED (SELECT pg_advisory_xact_lock($5, $6)), inserted AS (INSERT INTO indexed_key_epoch (namespace, env, agent, epoch) SELECT $1, $2, $3, $4 FROM agent_lock ON CONFLICT (namespace, env, agent) DO NOTHING RETURNING true AS inserted), updated AS (UPDATE indexed_key_epoch SET epoch = $4 FROM agent_lock WHERE namespace = $1 AND env = $2 AND agent = $3 AND epoch <= $4 AND NOT EXISTS (SELECT 1 FROM inserted) RETURNING false AS inserted) SELECT inserted FROM inserted UNION ALL SELECT inserted FROM updated"
+        ).bind(&db_namespace).bind(env).bind(agent).bind(epoch).bind(AGENT_LOCK_CLASS).bind(Self::agent_lock_key(env, agent))).await.map_err(Self::classify_repo_error_oplog_insert)?;
+        if let Some((inserted,)) = result {
+            return Ok(super::EpochClaimToken::new(
+                namespace, key, new_epoch, inserted,
+            ));
+        }
+        // A conflicting row may have committed after the claim statement took its snapshot.
+        let stored: Option<(i64,)> = self.pool.with_ro(svc, api).fetch_optional_as(sqlx::query_as(
+            "SELECT epoch FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3"
+        ).bind(db_namespace).bind(env).bind(agent)).await.map_err(Self::classify_repo_error_general)?;
+        if let Some((stored,)) = stored {
+            let actual = u64::try_from(stored).map(ShardEpoch).map_err(|_| {
+                IndexedStorageError::Other(Self::negative_epoch_message(stored, key))
+            })?;
+            if actual > new_epoch {
+                return Err(IndexedStorageError::Fenced {
+                    key: key.to_string(),
+                    expected: new_epoch,
+                    actual: Some(actual),
+                });
+            }
+        }
+        Err(IndexedStorageError::Transient(format!(
+            "Unresolved epoch claim for key {key}"
+        )))
+    }
+
     async fn observe_agent(
         &self,
         svc_name: &'static str,
@@ -450,7 +653,8 @@ impl IndexedStorage for PostgresIndexedStorage {
                     Self::OBSERVE_AGENT_QUERY,
                 )
                 .bind(owned_agent_id.environment_id.0)
-                .bind(owned_agent_id.agent_id.as_uuid()),
+                .bind(owned_agent_id.agent_id.as_uuid())
+                .bind(&self.namespaces),
             )
             .await
             .map_err(Self::classify_repo_error_general)
@@ -511,13 +715,14 @@ impl IndexedStorage for PostgresIndexedStorage {
         let mut fence = Self::namespace(state.fence_namespace());
         let (env, agent) = Self::key(&mut fence, &key)?;
         let expected = Self::manifest_rows(state)?;
+        let namespaces = self.namespaces.clone();
         self.pool.with_tx_err::<ReleaseAgentResult, FencedTxError, _>(svc_name, api_name, |tx| {
             async move {
                 Self::lock_agent(tx, env, agent).await?;
-                let epochs = Self::locked_agent_epochs(tx, env, agent).await?;
+                let epochs = Self::locked_agent_epochs(tx, env, agent, &namespaces).await?;
                 let rows: Vec<(String, i64, Vec<u8>)> = tx.fetch_all_as(
-                    sqlx::query_as("SELECT namespace, id, value FROM index_storage WHERE env = $1 AND agent = $2 ORDER BY namespace, id;")
-                        .bind(env).bind(agent)).await?;
+                    sqlx::query_as("SELECT namespace, id, value FROM index_storage WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[]) ORDER BY namespace, id;")
+                        .bind(env).bind(agent).bind(&namespaces)).await?;
                 if rows.is_empty() && epochs.is_empty() {
                     return Ok(ReleaseAgentResult::Released);
                 }
@@ -548,9 +753,9 @@ impl IndexedStorage for PostgresIndexedStorage {
                     return Ok(ReleaseAgentResult::NotReleased);
                 }
                 tx.execute(sqlx::query(Self::DELETE_AGENT_ROWS_QUERY)
-                    .bind(env).bind(agent)).await?;
-                tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2;")
-                    .bind(env).bind(agent)).await?;
+                    .bind(env).bind(agent).bind(&namespaces)).await?;
+                tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[]);")
+                    .bind(env).bind(agent).bind(&namespaces)).await?;
                 Ok(ReleaseAgentResult::Released)
             }.boxed()
         }).await.map_err(|err| err.into_indexed_storage_error(Self::classify_repo_error_general))
@@ -576,23 +781,24 @@ impl IndexedStorage for PostgresIndexedStorage {
         let key = state.owned_agent_id.storage_key();
         let mut fence = Self::namespace(state.fence_namespace());
         let (env, agent) = Self::key(&mut fence, &key)?;
+        let namespaces = self.namespaces.clone();
         self.pool.with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
             async move {
                 Self::lock_agent(tx, env, agent).await?;
-                let epochs = Self::locked_agent_epochs(tx, env, agent).await?;
+                let epochs = Self::locked_agent_epochs(tx, env, agent, &namespaces).await?;
                 if let Some(expected) = expected_epoch {
                     Self::check_agent_epochs(&epochs, &key, expected)?;
                     FencedTxError::check_record(&key, expected,
                         epochs.iter().find(|(namespace, _)| namespace == &fence).map(|(_, epoch)| *epoch),
                         Self::negative_epoch_message)?;
                 }
-                tx.execute(sqlx::query(Self::DELETE_AGENT_ROWS_QUERY).bind(env).bind(agent)).await?;
+                tx.execute(sqlx::query(Self::DELETE_AGENT_ROWS_QUERY).bind(env).bind(agent).bind(&namespaces)).await?;
                 if retain_epoch {
-                    tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2 AND namespace <> $3;")
-                        .bind(env).bind(agent).bind(fence)).await?;
+                    tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[]) AND namespace <> $4;")
+                        .bind(env).bind(agent).bind(&namespaces).bind(fence)).await?;
                 } else {
-                    tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2;")
-                        .bind(env).bind(agent)).await?;
+                    tx.execute(sqlx::query("DELETE FROM indexed_key_epoch WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[]);")
+                        .bind(env).bind(agent).bind(&namespaces)).await?;
                 }
                 Ok(())
             }.boxed()
@@ -625,21 +831,26 @@ impl IndexedStorage for PostgresIndexedStorage {
         let (env, agent) = Self::key(&mut primary, &key)?;
         let marker = Self::namespace(state.marker_namespace());
         let manifests = Self::manifest_rows(state)?;
+        let fence = Self::namespace(state.fence_namespace());
         let configured: Vec<String> = state
             .epoch_namespaces()
             .into_iter()
             .map(Self::namespace)
             .collect();
         let deadline: time::OffsetDateTime = valid_until.into();
+        let namespaces = self.namespaces.clone();
         let result = self.pool.with_tx_err::<UnsealAgentResult, UnsealTxError, _>(svc_name, api_name, |tx| {
             async move {
                 tx.execute(sqlx::query("SET LOCAL statement_timeout = '1s';")).await?;
                 Self::lock_agent(tx, env, agent).await?;
-                let epochs = Self::locked_agent_epochs(tx, env, agent).await?;
+                let epochs = Self::locked_agent_epochs(tx, env, agent, &namespaces).await?;
                 Self::check_agent_epochs(&epochs, &key, epoch)?;
+                let stored = epochs.iter().find(|(namespace, _)| namespace == &fence)
+                    .map(|(_, stored)| *stored);
+                FencedTxError::check_record(&key, epoch, stored, Self::negative_epoch_message)?;
                 let mut rows: Vec<(String, i64, Vec<u8>)> = tx.fetch_all_as(
                     sqlx::query_as(Self::AGENT_ROWS_QUERY)
-                        .bind(env).bind(agent)).await?;
+                        .bind(env).bind(agent).bind(&namespaces)).await?;
                 if !rows.is_empty() {
                     let mut expected_rows = manifests.clone();
                     expected_rows.push((format!("{primary}-present"), 0, Vec::new()));
@@ -717,13 +928,14 @@ impl IndexedStorage for PostgresIndexedStorage {
         let mut namespace = Self::namespace(namespace);
         let (env, agent) = Self::key(&mut namespace, key)?;
         let epoch = Self::to_i64(epoch.0, "epoch")?;
+        let namespaces = self.namespaces.clone();
         self.pool.with_tx(svc_name, api_name, |tx| {
             async move {
                 Self::lock_agent(tx, env, agent).await?;
-                Self::locked_agent_epochs(tx, env, agent).await?;
+                Self::locked_agent_epochs(tx, env, agent, &namespaces).await?;
                 let deleted = tx.execute(sqlx::query(
-                    "DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3 AND epoch = $4 AND NOT EXISTS (SELECT 1 FROM index_storage WHERE env = $2 AND agent = $3);",
-                ).bind(namespace).bind(env).bind(agent).bind(epoch)).await?;
+                    "DELETE FROM indexed_key_epoch WHERE namespace = $1 AND env = $2 AND agent = $3 AND epoch = $4 AND NOT EXISTS (SELECT 1 FROM index_storage WHERE env = $2 AND agent = $3 AND namespace = ANY($5::text[]));",
+                ).bind(namespace).bind(env).bind(agent).bind(epoch).bind(&namespaces)).await?;
                 Ok(deleted.rows_affected() != 0)
             }.boxed()
         }).await.map_err(Self::classify_repo_error_general)
@@ -1048,11 +1260,12 @@ impl IndexedStorage for PostgresIndexedStorage {
         }
         let agent_scope = matches!(scope, super::KeyEpochScope::Agent);
         let key = key.to_string();
+        let namespaces = self.namespaces.clone();
         self.pool.with_tx_err::<KeyEpochClaim, FencedTxError, _>(svc_name, api_name, |tx| {
             async move {
                 Self::lock_agent(tx, env, agent).await?;
                 if agent_scope {
-                    let epochs = Self::locked_agent_epochs(tx, env, agent).await?;
+                    let epochs = Self::locked_agent_epochs(tx, env, agent, &namespaces).await?;
                     Self::check_agent_epochs(&epochs, &key, new_epoch)?;
                 }
                 let stored = Self::stored_epoch(tx, &namespace, env, agent).await?;
@@ -1072,8 +1285,8 @@ impl IndexedStorage for PostgresIndexedStorage {
                 // the presence snapshot; unfenced writes and new claims hold the advisory lock.
                 let present = if agent_scope {
                     let (present,): (bool,) = tx.fetch_one_as(sqlx::query_as(
-                        "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2);",
-                    ).bind(env).bind(agent)).await?;
+                        "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[]));",
+                    ).bind(env).bind(agent).bind(&namespaces)).await?;
                     present
                 } else {
                     tx.fetch_all_as::<(String,), _>(sqlx::query_as(
@@ -1132,6 +1345,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         let mut namespace = Self::namespace(namespace);
         let (env, agent) = Self::key(&mut namespace, key)?;
         let key = key.to_string();
+        let namespaces = self.namespaces.clone();
         self.pool
             .with_tx_err::<(), FencedTxError, _>(svc_name, api_name, |tx| {
                 async move {
@@ -1149,7 +1363,7 @@ impl IndexedStorage for PostgresIndexedStorage {
                             // the read, matching claims and unseal without reversing lock order.
                             Self::lock_agent_key(tx, Self::agent_lock_key(env, agent)).await?;
                             stored = Self::stored_epoch(tx, &namespace, env, agent).await?;
-                            let epochs = Self::locked_agent_epochs(tx, env, agent).await?;
+                            let epochs = Self::locked_agent_epochs(tx, env, agent, &namespaces).await?;
                             Self::check_agent_epochs(&epochs, &key, expected)?;
                         }
                         // Neither a record nor entries: the key is already gone, most often taken
@@ -1292,6 +1506,7 @@ impl IndexedStorage for PostgresIndexedStorage {
         let (target_env, target_agent) = Self::key(&mut target_namespace, target_key)?;
         let _permit = self.acquire_permit().await;
         let target_key = target_key.to_string();
+        let namespaces = self.namespaces.clone();
         let result = self.pool.with_tx_err::<bool, FencedTxError, _>(svc_name, api_name, |tx| async move {
             Self::prepare_agent_transaction(tx).await?;
             let mut locks = vec![Self::agent_lock_key(source_env, source_agent), Self::agent_lock_key(target_env, target_agent)];
@@ -1303,13 +1518,13 @@ impl IndexedStorage for PostgresIndexedStorage {
             if let Some(expected) = expected_epoch {
                 // Lock every target epoch before the presence check: resident fenced writes
                 // hold their epoch row rather than the advisory lock.
-                let epochs = Self::locked_agent_epochs(tx, target_env, target_agent).await?;
+                let epochs = Self::locked_agent_epochs(tx, target_env, target_agent, &namespaces).await?;
                 FencedTxError::check_record(&target_key, expected,
                     epochs.iter().find(|(namespace, _)| namespace == &target_namespace).map(|(_, epoch)| *epoch),
                     Self::negative_epoch_message)?;
                 let (present,): (bool,) = tx.fetch_one_as(sqlx::query_as(
-                    "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2);"
-                ).bind(target_env).bind(target_agent)).await?;
+                    "SELECT EXISTS(SELECT 1 FROM index_storage WHERE env = $1 AND agent = $2 AND namespace = ANY($3::text[]));"
+                ).bind(target_env).bind(target_agent).bind(&namespaces)).await?;
                 if present { return Ok(false); }
             }
             let target_exists: (bool,) = tx.fetch_one_as(
@@ -1338,6 +1553,20 @@ impl IndexedStorage for PostgresIndexedStorage {
                 err.into_indexed_storage_error(Self::classify_repo_error_oplog_insert)
             }),
         }
+    }
+
+    async fn length_observed(
+        &self,
+        svc: &'static str,
+        api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<u64, IndexedStorageError> {
+        let rows = self
+            .observed_read(svc, api, namespace, key, super::ObservedRead::Length, sink)
+            .await?;
+        Ok(rows[0].0)
     }
 
     async fn length(

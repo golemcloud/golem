@@ -1096,10 +1096,11 @@ async fn cancelling_fork_during_source_copy_preserves_source_and_leaves_target_a
     let worker = executor.active_agent(&source).await.unwrap().primary();
     let oplog_service = worker.oplog_service();
     // Read the same database as start_with_local_resume, without going through oplog caches.
-    let indexed = SqliteIndexedStorage::configured(&derive_disjoint_sqlite_config(
-        &sqlite_storage_config(deps, &context),
-        "indexed",
-    ))
+    let indexed = SqliteIndexedStorage::configured(
+        &derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed"),
+        2,
+        1,
+    )
     .await?;
     let (copy_entered, release_copy) =
         executor.gate_next_oplog_read(&source.agent_id, OplogIndex::INITIAL);
@@ -1207,7 +1208,7 @@ async fn cancelling_fork_waiting_for_target_guard_leaves_retry_unblocked(
     let oplog_service = worker.oplog_service();
     let sqlite_config =
         derive_disjoint_sqlite_config(&sqlite_storage_config(deps, &context), "indexed");
-    let indexed = SqliteIndexedStorage::configured(&sqlite_config).await?;
+    let indexed = SqliteIndexedStorage::configured(&sqlite_config, 2, 1).await?;
     let pool = SqlitePool::configured(&sqlite_config).await?;
     let stage_rows = || async {
         pool.with_ro("test", "fork_stage_rows")

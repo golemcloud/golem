@@ -274,6 +274,7 @@ async fn pending_receive(
             &key,
             "udp_receive_wait_p3",
         ),
+        Some(mode),
     )
     .await?;
     let stored_key = executor

@@ -29,7 +29,10 @@ use crate::services::oplog::{
     ReservedRawStartBuilder, ScanPage, StagePublication, decode_scan_cursor, downcast_oplog,
     first_scan_cursor,
 };
-use crate::storage::indexed::{IndexedStorageError, IndexedStorageMetaNamespace};
+use crate::storage::indexed::{
+    AgentObservationSink, EpochClaimToken, IndexedStorageError, IndexedStorageMetaNamespace,
+    ReconciledEpochClaim,
+};
 use async_trait::async_trait;
 use futures::FutureExt;
 use golem_common::model::agent::AgentMode;
@@ -202,6 +205,32 @@ pub trait OplogArchiveService: Debug + Send + Sync {
         fingerprint: AgentFingerprint,
     ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>>;
 
+    /// Opens once and retains the completed owning claim for its post-commit reconcile read.
+    /// A refused claim returns a fenced archive and no token.
+    async fn open_with_claim(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        shard_epoch: ShardEpoch,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<(Arc<dyn OplogArchive + Send + Sync>, Option<EpochClaimToken>)>;
+
+    fn open_after_claim(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        claim: &ReconciledEpochClaim,
+        fingerprint: AgentFingerprint,
+    ) -> OplogArchiveResult<Arc<dyn OplogArchive + Send + Sync>>;
+
+    async fn get_last_index_claimed(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        claim: EpochClaimToken,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<(OplogIndex, ReconciledEpochClaim)>;
+
     /// Opens a new, known-empty archive without probing persistent storage. The epoch as for
     /// [`Self::open`].
     async fn open_fresh(
@@ -238,6 +267,29 @@ pub trait OplogArchiveService: Debug + Send + Sync {
         idx: OplogIndex,
         n: u64,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError>;
+
+    async fn read_source_observed(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, OplogReadError>;
+
+    async fn exists_observed(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<bool>;
+
+    async fn get_last_index_observed(
+        &self,
+        owned_agent_id: &OwnedAgentId,
+        agent_mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> OplogArchiveResult<OplogIndex>;
 
     /// Checks if an oplog archive exists for a worker
     async fn exists(
@@ -310,6 +362,9 @@ pub trait OplogArchive: Debug {
 
     /// Gets the total number of entries in this oplog archive
     async fn length(&self) -> OplogArchiveResult<u64>;
+
+    /// Counts entries and supplies the authority snapshot of that same read.
+    async fn length_observed(&self, observation: &AgentObservationSink) -> OplogArchiveResult<u64>;
 
     /// Gets the last index in this oplog archive
     async fn get_last_index(&self) -> OplogArchiveResult<OplogIndex>;

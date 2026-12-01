@@ -263,6 +263,7 @@ async fn pending_timed_receive(
             &key,
             "receive_with_timeout_test",
         ),
+        Some(mode),
     )
     .await?;
     let mut peer = Peer::start().await?;
@@ -687,6 +688,7 @@ async fn durable_websocket_timed_receive_timeout_before_quota_stop(
             idempotency_key: None,
             exclusive: false,
         },
+        Some(AgentMode::Durable),
     )
     .await?;
     let pool = worker.websocket_connection_pool();

@@ -18,7 +18,7 @@ use crate::model::ExecutionStatus;
 use crate::services::shutdown::join_or_park_at_runtime_shutdown;
 use crate::services::stream_session_index::StreamSessionIndexService;
 use crate::storage::indexed::{
-    IndexedStorage, IndexedStorageError, IndexedStorageNamespace, ScanResume,
+    AgentObservationSink, IndexedStorage, IndexedStorageError, IndexedStorageNamespace, ScanResume,
 };
 pub use crate::worker::tasks::WorkerTasks;
 use async_trait::async_trait;
@@ -97,11 +97,12 @@ mod scan;
 pub(crate) mod seal;
 pub(crate) mod sealed_reader;
 
-pub use seal::{OplogReadAttempt, SealService};
+pub use seal::{AcquisitionReadOwnership, OplogReadAttempt, SealService};
 
 #[derive(Clone, Copy)]
 pub enum OplogReadContext<'a> {
     Attempt(&'a OplogReadAttempt),
+    Observed(&'a AgentObservationSink),
     Opened(&'a dyn Oplog),
 }
 
@@ -114,6 +115,9 @@ impl OplogReadContext<'_> {
     ) -> Result<OplogIndex, UnreadableOplog> {
         match self {
             Self::Attempt(attempt) => attempt.get_last_index(service, id, mode).await,
+            Self::Observed(observation) => {
+                service.get_last_index_present(id, mode, observation).await
+            }
             Self::Opened(oplog) => Ok(oplog.current_oplog_index().await),
         }
     }
@@ -128,6 +132,11 @@ impl OplogReadContext<'_> {
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
         match self {
             Self::Attempt(attempt) => attempt.read_exact(service, id, mode, idx, n).await,
+            Self::Observed(observation) => {
+                service
+                    .read_exact_present(id, mode, idx, n, observation)
+                    .await
+            }
             Self::Opened(oplog) => oplog.read_exact(idx, n).await,
         }
     }
@@ -143,6 +152,7 @@ pub use extensions::{
 pub(crate) use open::OplogOpenPurpose;
 pub use open::{
     OpenOplogs, OplogCloseCompletion, OplogConstructor, OplogLifecycleGuard, OplogShutdownHandle,
+    PinnedReusableOplog,
 };
 pub use payload::{
     DurableStreamBatchBuilder, DurableStreamOplogRecord, IndexedReservedStartBuilder,
@@ -262,6 +272,15 @@ pub trait OplogService: Debug + Send + Sync {
     /// Locks cold lifecycle operations for the entire logical oplog stack.
     /// Wrappers delegate to their inner service; normal oplog operations do not take this lock.
     async fn lock_lifecycle(&self, agent_id: &AgentId) -> OplogLifecycleGuard;
+
+    /// Pins the cached activation handle, never a newly constructed handle. Wrappers must
+    /// delegate so they do not turn a reusable handle into an unnecessary ownership claim.
+    async fn pin_reusable(
+        &self,
+        lifecycle: &OplogLifecycleGuard,
+        agent_id: &AgentId,
+        epoch: ShardEpoch,
+    ) -> Option<PinnedReusableOplog>;
 
     /// Installs the shared index after the complete oplog layer stack has been constructed.
     /// Primary actors need the index, but reconstruction must read through the outer service so
@@ -451,9 +470,15 @@ pub trait OplogService: Debug + Send + Sync {
         &self,
         id: &OwnedAgentId,
         mode: AgentMode,
-    ) -> Result<OplogIndex, UnreadableOplog> {
-        self.get_last_index(id, mode).await
-    }
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, UnreadableOplog>;
+
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<OplogIndex, String>;
 
     async fn read_source_present(
         &self,
@@ -461,9 +486,15 @@ pub trait OplogService: Debug + Send + Sync {
         mode: AgentMode,
         idx: OplogIndex,
         n: u64,
-    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        self.read_source(id, mode, idx, n).await
-    }
+        observation: &AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog>;
+
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        observation: &AgentObservationSink,
+    ) -> Result<bool, String>;
 
     async fn read_exact_present(
         &self,
@@ -471,8 +502,11 @@ pub trait OplogService: Debug + Send + Sync {
         mode: AgentMode,
         idx: OplogIndex,
         n: u64,
+        observation: &AgentObservationSink,
     ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
-        let entries = self.read_source_present(id, mode, idx, n).await?;
+        let entries = self
+            .read_source_present(id, mode, idx, n, observation)
+            .await?;
         reader::exact_from_source(OplogReadSource::Other("selected present"), idx, n, entries)
             .map_err(|error| UnreadableOplog::new(&id.agent_id, error))
     }

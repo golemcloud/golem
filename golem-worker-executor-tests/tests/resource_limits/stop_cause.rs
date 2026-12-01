@@ -47,6 +47,7 @@ async fn deletion_cancels_initial_wait_without_acquiring_a_permit(
             idempotency_key: None,
             exclusive: false,
         },
+        Some(AgentMode::Durable),
     )
     .await?;
     Worker::start_if_needed(worker.clone()).await?;

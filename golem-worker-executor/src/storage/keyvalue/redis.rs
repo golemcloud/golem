@@ -572,6 +572,28 @@ impl KeyValueStorage for RedisKeyValueStorage {
             .map_err(KeyValueStorageError::from)
     }
 
+    async fn set_contains(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: KeyValueStorageNamespace,
+        key: &str,
+        value: &[u8],
+    ) -> Result<bool, KeyValueStorageError> {
+        record_redis_serialized_size(svc_name, entity_name, value.len());
+
+        let key = match Self::use_hash(&namespace) {
+            Some(ns) => format!("{ns}:{key}"),
+            None => key.to_string(),
+        };
+        self.redis
+            .with(svc_name, api_name)
+            .sismember(&key, value)
+            .await
+            .map_err(KeyValueStorageError::from)
+    }
+
     async fn members_of_set(
         &self,
         svc_name: &'static str,

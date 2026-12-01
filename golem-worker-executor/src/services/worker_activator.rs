@@ -98,6 +98,7 @@ pub trait WorkerActivator<Ctx: WorkerCtx>: Send + Sync {
         invocation_context: &InvocationContextStack,
         caller: Caller,
         create_intent: CreateIntent,
+        agent_mode: Option<AgentMode>,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError>;
 
     /// Gets or creates a worker and starts it
@@ -266,6 +267,7 @@ impl<Ctx: WorkerCtx> WorkerActivator<Ctx> for LazyWorkerActivator<Ctx> {
         invocation_context: &InvocationContextStack,
         caller: Caller,
         create_intent: CreateIntent,
+        agent_mode: Option<AgentMode>,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError> {
         let maybe_worker_activator = self
             .worker_activator
@@ -285,6 +287,7 @@ impl<Ctx: WorkerCtx> WorkerActivator<Ctx> for LazyWorkerActivator<Ctx> {
                         invocation_context,
                         caller,
                         create_intent,
+                        agent_mode,
                     )
                     .await
             }
@@ -575,6 +578,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
         invocation_context: &InvocationContextStack,
         caller: Caller,
         create_intent: CreateIntent,
+        agent_mode: Option<AgentMode>,
     ) -> Result<Arc<Worker<Ctx>>, WorkerExecutorError> {
         Worker::get_or_create_suspended_with_freshness(
             &self.all,
@@ -587,6 +591,7 @@ impl<Ctx: WorkerCtx, Svcs: HasAll<Ctx> + Send + Sync + 'static> WorkerActivator<
             caller,
             InvocationFreshnessDisposition::MayExist,
             create_intent,
+            agent_mode,
         )
         .await
     }

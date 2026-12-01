@@ -375,6 +375,25 @@ impl KeyValueStorage for InMemoryKeyValueStorage {
         Ok(())
     }
 
+    async fn set_contains(
+        &self,
+        _svc_name: &'static str,
+        _api_name: &'static str,
+        _entity_name: &'static str,
+        namespace: KeyValueStorageNamespace,
+        key: &str,
+        value: &[u8],
+    ) -> Result<bool, KeyValueStorageError> {
+        match self
+            .sets
+            .get_async(&Self::composite_key(&namespace, key))
+            .await
+        {
+            Some(entry) => Ok(entry.contains_async(value).await),
+            None => Ok(false),
+        }
+    }
+
     async fn members_of_set(
         &self,
         _svc_name: &'static str,

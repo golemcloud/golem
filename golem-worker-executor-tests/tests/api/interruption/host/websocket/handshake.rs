@@ -164,6 +164,7 @@ async fn pending_handshake(
             &key,
             "connect_and_receive_first",
         ),
+        Some(mode),
     )
     .await?;
     let pool = worker.websocket_connection_pool();

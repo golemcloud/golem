@@ -563,6 +563,7 @@ async fn completion_stop(
         callers::anonymous(),
         golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
         invocation_create_intent(&executor, component.id, &name, durable, &key, method),
+        Some(mode),
     )
     .await?;
     let input = if operation == Operation::Keyvalue {

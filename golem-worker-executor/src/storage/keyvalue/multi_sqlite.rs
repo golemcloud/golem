@@ -358,6 +358,21 @@ impl KeyValueStorage for MultiSqliteKeyValueStorage {
             .await
     }
 
+    async fn set_contains(
+        &self,
+        svc_name: &'static str,
+        api_name: &'static str,
+        entity_name: &'static str,
+        namespace: KeyValueStorageNamespace,
+        key: &str,
+        value: &[u8],
+    ) -> Result<bool, KeyValueStorageError> {
+        self.storage_by_namespace(&namespace)
+            .await?
+            .set_contains(svc_name, api_name, entity_name, namespace, key, value)
+            .await
+    }
+
     async fn members_of_set(
         &self,
         svc_name: &'static str,

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::storage::indexed::AgentObservationSink;
 
 /// Reads the stored entries in `[start..=end]` and decodes them.
 ///
@@ -39,6 +40,31 @@ pub(crate) async fn read_persisted_oplog_entries(
     })
     .await?;
 
+    decode_persisted_oplog_entries(entries).await
+}
+
+pub async fn read_persisted_oplog_entries_observed(
+    indexed_storage: Arc<dyn IndexedStorage + Send + Sync>,
+    retry_config: &RetryConfig,
+    namespace: IndexedStorageNamespace,
+    key: String,
+    start: u64,
+    end: u64,
+    observation: &AgentObservationSink,
+) -> Result<Vec<(u64, OplogEntry)>, OplogReadError> {
+    let entries = retry_primary_read(retry_config, "read", &key, || async {
+        indexed_storage
+            .with_entity("oplog", "read", "entry")
+            .read_raw_observed(namespace.clone(), &key, start, end, observation)
+            .await
+    })
+    .await?;
+    decode_persisted_oplog_entries(entries).await
+}
+
+async fn decode_persisted_oplog_entries(
+    entries: Vec<(u64, Vec<u8>)>,
+) -> Result<Vec<(u64, OplogEntry)>, OplogReadError> {
     join_or_park_at_runtime_shutdown(tokio::task::spawn_blocking(move || {
         entries
             .into_iter()

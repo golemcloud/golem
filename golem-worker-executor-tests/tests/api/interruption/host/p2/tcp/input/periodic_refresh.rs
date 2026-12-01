@@ -127,6 +127,7 @@ async fn periodic_refresh_stops_overage_tcp(
             &key,
             Operation::Read.method(),
         ),
+        Some(mode),
     )
     .await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

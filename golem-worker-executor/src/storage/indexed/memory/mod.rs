@@ -48,6 +48,67 @@ impl InMemoryIndexedStorage {
         Self::default()
     }
 
+    async fn observed_read(
+        &self,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        read: super::ObservedRead,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        use super::ObservedRead;
+        #[cfg(test)]
+        self.read_count.fetch_add(1, Ordering::Relaxed);
+        let state = self.state.lock().await;
+        let marker = |mode| {
+            state
+                .data
+                .get(&format!("{mode}/sealed-present/{key}"))
+                .and_then(|entries| entries.get(&0))
+                .cloned()
+        };
+        sink.observe(AgentDataObservation::from_raw(
+            state
+                .data
+                .keys()
+                .any(|stored| Self::belongs_to_agent(stored, key)),
+            marker("durable"),
+            marker("ephemeral"),
+        )?);
+        let entries = state.data.get(&Self::composite_key(namespace, key));
+        let pair = |(id, value): (&u64, &Vec<u8>)| (*id, value.clone());
+        Ok(match read {
+            ObservedRead::Exists => entries.map(|_| vec![(0, Vec::new())]).unwrap_or_default(),
+            ObservedRead::Length => vec![(
+                entries.map_or(0, |entries| entries.len() as u64),
+                Vec::new(),
+            )],
+            ObservedRead::Range(start, end) if start <= end => entries
+                .map(|entries| entries.range(start..=end).map(pair).collect())
+                .unwrap_or_default(),
+            ObservedRead::Range(..) => Vec::new(),
+            ObservedRead::First => entries
+                .and_then(|entries| entries.first_key_value())
+                .map(pair)
+                .into_iter()
+                .collect(),
+            ObservedRead::Last => entries
+                .and_then(|entries| entries.last_key_value())
+                .map(pair)
+                .into_iter()
+                .collect(),
+            ObservedRead::LastId => entries
+                .and_then(|entries| entries.last_key_value())
+                .map(|(id, _)| (*id, Vec::new()))
+                .into_iter()
+                .collect(),
+            ObservedRead::Closest(id) => entries
+                .and_then(|entries| entries.range(id..).next())
+                .map(pair)
+                .into_iter()
+                .collect(),
+        })
+    }
+
     fn check_epoch(
         state: &MemoryState,
         composite_key: &str,
@@ -184,6 +245,128 @@ impl InMemoryIndexedStorage {
 impl IndexedStorage for InMemoryIndexedStorage {
     fn supports_release(&self) -> bool {
         true
+    }
+
+    async fn exists_observed(
+        &self,
+        _svc: &'static str,
+        _api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<bool, IndexedStorageError> {
+        Ok(!self
+            .observed_read(namespace, key, super::ObservedRead::Exists, sink)
+            .await?
+            .is_empty())
+    }
+
+    async fn read_observed(
+        &self,
+        _svc: &'static str,
+        _api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        start: u64,
+        end: u64,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Vec<(u64, Vec<u8>)>, IndexedStorageError> {
+        self.observed_read(namespace, key, super::ObservedRead::Range(start, end), sink)
+            .await
+    }
+
+    async fn first_observed(
+        &self,
+        _svc: &'static str,
+        _api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        Ok(self
+            .observed_read(namespace, key, super::ObservedRead::First, sink)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn last_observed(
+        &self,
+        _svc: &'static str,
+        _api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        Ok(self
+            .observed_read(namespace, key, super::ObservedRead::Last, sink)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn last_id_observed(
+        &self,
+        _svc: &'static str,
+        _api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<u64>, IndexedStorageError> {
+        Ok(self
+            .observed_read(namespace, key, super::ObservedRead::LastId, sink)
+            .await?
+            .into_iter()
+            .next()
+            .map(|pair| pair.0))
+    }
+
+    async fn closest_observed(
+        &self,
+        _svc: &'static str,
+        _api: &'static str,
+        _entity: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        id: u64,
+        sink: &super::AgentObservationSink,
+    ) -> Result<Option<(u64, Vec<u8>)>, IndexedStorageError> {
+        Ok(self
+            .observed_read(namespace, key, super::ObservedRead::Closest(id), sink)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    async fn claim_key_epoch(
+        &self,
+        _svc: &'static str,
+        _api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        epoch: ShardEpoch,
+    ) -> Result<super::EpochClaimToken, IndexedStorageError> {
+        let mut state = self.state.lock().await;
+        let composite_key = Self::composite_key(namespace.clone(), key);
+        let stored = state.key_epochs.get(&composite_key).copied();
+        if stored.is_some_and(|stored| stored > epoch) {
+            return Err(IndexedStorageError::Fenced {
+                key: key.to_string(),
+                expected: epoch,
+                actual: stored,
+            });
+        }
+        state.key_epochs.insert(composite_key, epoch);
+        Ok(super::EpochClaimToken::new(
+            namespace,
+            key,
+            epoch,
+            stored.is_none(),
+        ))
     }
 
     async fn observe_agent(
@@ -388,6 +571,17 @@ impl IndexedStorage for InMemoryIndexedStorage {
             });
         }
         Self::check_agent_epochs(&state, &key, epoch)?;
+        let actual = state
+            .key_epochs
+            .get(&Self::composite_key(agent.fence_namespace(), &key))
+            .copied();
+        if actual != Some(epoch) {
+            return Err(IndexedStorageError::Fenced {
+                key,
+                expected: epoch,
+                actual,
+            });
+        }
         let mut restored: HashMap<_, BTreeMap<_, _>> = agent
             .manifests
             .iter()
@@ -734,6 +928,20 @@ impl IndexedStorage for InMemoryIndexedStorage {
         let entries = state.data.remove(&source).unwrap();
         state.data.insert(target, entries);
         Ok(true)
+    }
+
+    async fn length_observed(
+        &self,
+        _svc: &'static str,
+        _api: &'static str,
+        namespace: IndexedStorageNamespace,
+        key: &str,
+        sink: &super::AgentObservationSink,
+    ) -> Result<u64, IndexedStorageError> {
+        let rows = self
+            .observed_read(namespace, key, super::ObservedRead::Length, sink)
+            .await?;
+        Ok(rows[0].0)
     }
 
     async fn length(

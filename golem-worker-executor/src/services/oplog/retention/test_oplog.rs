@@ -633,6 +633,57 @@ impl OplogService for RecordingOplogService {
         self.open_oplogs.lock_lifecycle(agent_id).await
     }
 
+    async fn pin_reusable(
+        &self,
+        lifecycle: &OplogLifecycleGuard,
+        agent_id: &AgentId,
+        epoch: ShardEpoch,
+    ) -> Option<crate::services::oplog::PinnedReusableOplog> {
+        self.open_oplogs
+            .pin_reusable(lifecycle, agent_id, epoch)
+            .await
+    }
+
+    async fn get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<OplogIndex, UnreadableOplog> {
+        self.get_last_index(id, mode).await
+    }
+
+    async fn try_get_last_index_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<OplogIndex, String> {
+        self.try_get_last_index(id, mode)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn read_source_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        idx: OplogIndex,
+        n: u64,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<BTreeMap<OplogIndex, OplogEntry>, UnreadableOplog> {
+        self.read_source(id, mode, idx, n).await
+    }
+
+    async fn try_exists_present(
+        &self,
+        id: &OwnedAgentId,
+        mode: AgentMode,
+        _observation: &crate::storage::indexed::AgentObservationSink,
+    ) -> Result<bool, String> {
+        self.try_exists(id, mode).await
+    }
+
     fn set_stream_session_index(&self, index: Arc<StreamSessionIndexService>) {
         self.record("set_stream_session_index".to_string());
         *self.stream_session_index.lock().unwrap() = Some(index);

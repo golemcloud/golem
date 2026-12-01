@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::storage::indexed::AgentObservationSink;
 
 impl CreateOplogConstructor {
     #[allow(clippy::too_many_arguments)]
@@ -86,6 +87,7 @@ impl OplogConstructor for CreateOplogConstructor {
     ) -> Result<Arc<dyn Oplog>, WorkerExecutorError> {
         // Recorded before the oplog is usable, so an executor whose shard has moved is refused
         // at its very first write rather than after replaying the new owner's entries.
+        let mut post_claim_last_index = None;
         let fence = match (&self.epoch_record, self.shard_epoch) {
             (EpochRecord::Recorded(fence), _) => fence.clone(),
             (EpochRecord::Pending, Some(shard_epoch))
@@ -96,9 +98,52 @@ impl OplogConstructor for CreateOplogConstructor {
                         .is_some_and(|service| service.enabled()) =>
             {
                 let service = self.seal_service.as_ref().unwrap();
+                let mut held_claim = None;
                 let result = async {
-                    let claim = service.claim(&self.owned_agent_id, shard_epoch).await?;
-                    let present = claim.has_data;
+                    let prepared = match lifecycle.read_attempt() {
+                        Some(attempt) => attempt.take_claim().await,
+                        None => None,
+                    };
+                    let already_claimed = prepared.is_some();
+                    let observations = lifecycle
+                        .read_attempt()
+                        .map(|attempt| attempt.observation.clone())
+                        .unwrap_or_else(|| Arc::new(AgentObservationSink::new()));
+                    let api = self
+                        .indexed_storage
+                        .with_entity("oplog", "get_last_index", "entry");
+                    let last_id = if let Some(claim) = prepared {
+                        held_claim = Some(claim);
+                        api.last_id_observed(
+                            PrimaryOplogService::namespace(&self.owned_agent_id, self.agent_mode),
+                            &self.key,
+                            &observations,
+                        )
+                        .await
+                        .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                    } else {
+                        let claim = record_owning_epoch(
+                            &*self.indexed_storage,
+                            &self.retry_config,
+                            PrimaryOplogService::namespace(&self.owned_agent_id, self.agent_mode),
+                            &self.owned_agent_id.agent_id,
+                            &self.key,
+                            shard_epoch,
+                        )
+                        .await
+                        .map_err(OplogError::Fenced)?;
+                        let (last_id, claim) = claim
+                            .last_id_observed(&api, &observations)
+                            .await
+                            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?;
+                        held_claim = Some(claim);
+                        last_id
+                    };
+                    post_claim_last_index = Some(OplogIndex::from_u64(last_id.unwrap_or_default()));
+                    let present = observations
+                        .first()
+                        .ok_or_else(super::super::OplogReadAttempt::invalidated)?
+                        .has_data;
                     if let Some(attempt) = lifecycle.read_attempt() {
                         attempt.assert_id(&self.owned_agent_id);
                         if present != attempt.is_present()
@@ -113,48 +158,81 @@ impl OplogConstructor for CreateOplogConstructor {
                     }
                     if !present {
                         if lifecycle.open_purpose() == super::super::OplogOpenPurpose::Archive {
-                            if claim.change == crate::storage::indexed::KeyEpochChange::Inserted {
-                                service
-                                    .remove_claim(&self.owned_agent_id, shard_epoch)
-                                    .await?;
-                            }
                             return Err(WorkerExecutorError::worker_not_found(
                                 self.owned_agent_id.agent_id,
                             ));
                         }
-                        let record = service
-                            .record_in_mode(&self.owned_agent_id, self.agent_mode)
-                            .await
-                            .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
-                            .ok_or_else(|| {
-                                if lifecycle.read_attempt().is_some() {
-                                    super::super::OplogReadAttempt::invalidated()
-                                } else {
-                                    WorkerExecutorError::worker_not_found(
-                                        self.owned_agent_id.agent_id,
-                                    )
-                                }
-                            })?;
+                        let record = if already_claimed {
+                            lifecycle
+                                .read_attempt()
+                                .and_then(|attempt| attempt.record())
+                                .cloned()
+                                .map(Box::new)
+                        } else {
+                            service
+                                .record_in_mode(&self.owned_agent_id, self.agent_mode)
+                                .await
+                                .map_err(|error| WorkerExecutorError::runtime(error.to_string()))?
+                        }
+                        .ok_or_else(|| {
+                            if lifecycle.read_attempt().is_some() {
+                                super::super::OplogReadAttempt::invalidated()
+                            } else {
+                                WorkerExecutorError::worker_not_found(self.owned_agent_id.agent_id)
+                            }
+                        })?;
                         if let Some(attempt) = lifecycle.read_attempt()
                             && attempt
                                 .record()
-                                .is_none_or(|selected| selected.writer_nonce != record.writer_nonce)
+                                .is_none_or(|selected| selected != record.as_ref())
                         {
                             return Err(super::super::OplogReadAttempt::invalidated());
                         }
                         service
-                            .unseal_record(
+                            .restore_record(
                                 &self.owned_agent_id,
                                 shard_epoch,
                                 &record,
                                 lifecycle.open_purpose(),
                             )
                             .await?;
+                        // Unseal changes authority itself. Keep the acquisition's absent sink
+                        // intact and validate construction against the restored incarnation.
+                        let restored = Arc::new(AgentObservationSink::new());
+                        post_claim_last_index = Some(
+                            PrimaryOplogService::try_get_last_index_from_storage_with_observation(
+                                &*self.indexed_storage,
+                                &self.owned_agent_id,
+                                self.agent_mode,
+                                &self.retry_config,
+                                Some(&restored),
+                            )
+                            .await
+                            .map_err(|error| {
+                                UnreadableOplog::new(&self.owned_agent_id.agent_id, error)
+                            })?,
+                        );
+                        if !restored.is_stable()
+                            || !restored.first().is_some_and(|observation| {
+                                observation.has_data
+                                    && observation.durable_marker.is_some_and(|marker| {
+                                        marker.fingerprint == self.fingerprint
+                                    })
+                            })
+                        {
+                            return Err(super::super::OplogReadAttempt::invalidated());
+                        }
+                        lifecycle.set_construction_observation(restored);
                     }
                     Ok::<_, WorkerExecutorError>(())
                 }
                 .await;
                 if let Err(error) = result {
+                    if let Some(claim) = held_claim {
+                        service
+                            .remove_inserted_claim(&self.owned_agent_id, claim)
+                            .await?;
+                    }
                     close();
                     return Err(error);
                 }
@@ -204,12 +282,18 @@ impl OplogConstructor for CreateOplogConstructor {
         // between, and this handle's first append would collide with it. That index is merged
         // rather than replaced, because it may count entries this layer no longer holds, such as
         // ones already moved to an archive.
+        let stored_last_index = || async {
+            match post_claim_last_index {
+                Some(index) => Ok(index),
+                None => self.stored_last_index().await,
+            }
+        };
         let last_oplog_idx = match self.last_oplog_idx {
-            None => self.stored_last_index().await?,
+            None => stored_last_index().await?,
             Some(idx)
                 if self.reconcile_last_index && self.shard_epoch.is_some() && fence.is_none() =>
             {
-                OplogIndex::from_u64(idx.as_u64().max(self.stored_last_index().await?.as_u64()))
+                OplogIndex::from_u64(idx.as_u64().max(stored_last_index().await?.as_u64()))
             }
             Some(idx) => idx,
         };
