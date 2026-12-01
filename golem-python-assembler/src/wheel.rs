@@ -8,7 +8,7 @@
 //! blob. Nothing is regenerated or compiled when a check fails.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -188,6 +188,7 @@ async fn read_files(wheel: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
         .await
         .context("the wheel is not a ZIP archive")?;
     let mut files = BTreeMap::new();
+    let mut folded = HashSet::new();
     for index in 0..reader.file().entries().len() {
         let entry = &reader.file().entries()[index];
         if entry.dir()? {
@@ -209,18 +210,22 @@ async fn read_files(wheel: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
             .read_to_end_checked(&mut bytes)
             .await
             .with_context(|| format!("cannot read `{name}`"))?;
+        // Names that differ only in case extract to one file on
+        // case-insensitive file systems.
         ensure!(
-            files.insert(name.clone(), bytes).is_none(),
-            "the wheel contains `{name}` twice"
+            folded.insert(name.to_lowercase()),
+            "the wheel contains `{name}` twice, ignoring case"
         );
+        files.insert(name, bytes);
     }
     Ok(files)
 }
 
-/// A plain relative path: names such as `golem/./x.py` or `golem//x.py`
-/// would bypass the duplicate check and extract to the same file.
+/// A plain relative path on every host: names such as `golem/./x.py` or
+/// `golem//x.py` would bypass the duplicate check and extract to the same
+/// file, and a segment such as `C:` is a drive on Windows.
 fn is_safe(name: &str) -> bool {
-    !name.contains('\\')
+    !name.contains(['\\', ':'])
         && name
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
@@ -347,6 +352,8 @@ mod tests {
             "./golem",
             "golem/./x.py",
             "golem//x.py",
+            "golem/_prepared/C:/x",
+            "golem/_prepared/C:x",
         ] {
             assert!(!is_safe(unsafe_), "{unsafe_}");
         }
