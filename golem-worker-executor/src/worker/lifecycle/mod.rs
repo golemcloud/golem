@@ -1359,7 +1359,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// `requester` is who asked for the cancel; with one, each cancellation of the withdrawal
     /// names it. Internal cleanup passes none.
     pub async fn cancel_invocation(
-        &self,
+        self: &Arc<Self>,
         idempotency_key: InvocationId,
         requester: Option<&Caller>,
     ) -> Result<CancelInvocationOutcome, WorkerExecutorError> {
@@ -1412,12 +1412,13 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// request changes nothing, and the answer is `NotPending`. The answer is the same when the
     /// invocation's loop commits its end between this commit and the status read after it.
     async fn request_cancel(
-        &self,
+        self: &Arc<Self>,
         instance_guard: &tokio::sync::MutexGuard<'_, WorkerLifecycle>,
         status: &AgentStatusRecord,
         idempotency_key: InvocationId,
     ) -> Result<CancelInvocationOutcome, WorkerExecutorError> {
         if status.cancel_requests.contains_key(&idempotency_key) {
+            self.resume_for_cancel_delivery(status);
             return Ok(CancelInvocationOutcome::Requested);
         }
         self.add_and_commit_oplog_internal(
@@ -1426,16 +1427,36 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             None,
         )
         .await?;
-        let recorded = self
-            .get_repaired_status()
-            .await?
-            .cancel_requests
-            .contains_key(&idempotency_key);
-        Ok(if recorded {
-            CancelInvocationOutcome::Requested
-        } else {
-            CancelInvocationOutcome::NotPending
-        })
+        // Only a committed request reaches the guest. The status read after the commit decides
+        // which flags stay: the requests of invocations that settled since are dropped.
+        self.cancel_requests.request(idempotency_key);
+        let status = self.get_repaired_status().await?;
+        self.cancel_requests
+            .retain(|key| status.cancel_requests.contains_key(key));
+        if !status.cancel_requests.contains_key(&idempotency_key) {
+            return Ok(CancelInvocationOutcome::NotPending);
+        }
+        self.resume_for_cancel_delivery(&status);
+        Ok(CancelInvocationOutcome::Requested)
+    }
+
+    /// Resumes a suspended agent, so it can deliver a recorded cancel request. An agent that
+    /// was interrupted, failed or waits for a retry is left alone: it delivers the request when
+    /// it runs again. A running agent may be about to suspend, so its start is requested too:
+    /// the start request also makes the loop ignore a suspension requested before it, including
+    /// a resource-limit suspension, which then traps again at its retry.
+    fn resume_for_cancel_delivery(self: &Arc<Self>, status: &AgentStatusRecord) {
+        if status.never_live
+            || !matches!(status.status, AgentStatus::Suspended | AgentStatus::Running)
+        {
+            return;
+        }
+        let worker = self.clone();
+        self.tasks.spawn(async move {
+            if let Err(error) = Worker::start_if_needed(worker).await {
+                warn!(%error, "Failed to resume an agent to deliver a cancel request");
+            }
+        });
     }
 
     /// Removes a queued entry whose invocation already has a result, without reporting a cancel:

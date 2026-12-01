@@ -2076,6 +2076,11 @@ pub trait RpcBlockingCounter {
     fn create_promise(&self) -> PromiseId;
     /// Blocks on a previously created promise
     fn await_promise(&self, promise_id: PromiseId);
+    /// Awaits a previously created promise without blocking in an import, so the guest can
+    /// receive other inputs meanwhile
+    async fn await_promise_async(&self, promise_id: PromiseId);
+    /// Sleeps inside a synchronous host import
+    fn sleep_sync(&self, millis: u64);
     fn inc_after_promise(&mut self, promise_id: PromiseId) -> u64;
     /// Grows the linear memory by one page
     fn grow_memory(&self);
@@ -2109,6 +2114,14 @@ impl RpcBlockingCounter for RpcBlockingCounterImpl {
 
     fn await_promise(&self, promise_id: PromiseId) {
         golem_rust::blocking_await_promise(&promise_id);
+    }
+
+    async fn await_promise_async(&self, promise_id: PromiseId) {
+        golem_rust::await_promise(&promise_id).await;
+    }
+
+    fn sleep_sync(&self, millis: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(millis));
     }
 
     fn inc_after_promise(&mut self, promise_id: PromiseId) -> u64 {
