@@ -3016,6 +3016,7 @@ async fn an_oplog_page_with_an_end_needs_permission_only_up_to_its_end() {
             }),
             ClaimVisibility::Hidden,
             auth_ctx.clone(),
+            Surface::Rest,
         )
     };
 
