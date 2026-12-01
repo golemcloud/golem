@@ -60,17 +60,42 @@ let markersCompiled = 0;
 /**
  * Compile `schema` when it contains an SDK marker at any depth, else `undefined`.
  * A vendor validator cannot run a nested marker, so such a schema needs the codec.
- * A schema the walkers cannot compile also yields `undefined`.
+ * A schema without a marker that the walkers cannot compile also yields
+ * `undefined`. A schema with a marker must compile.
  */
 export function compileSchemaWithMarkers(schema: unknown): SchemaCodec | undefined {
-  const before = markersCompiled;
+  const markersBefore = markersCompiled;
   let codec: SchemaCodec;
   try {
     codec = compileSchema(schema);
-  } catch {
+  } catch (error) {
+    if (containsMarker(schema)) throw error;
     return undefined;
   }
-  return markersCompiled > before ? codec : undefined;
+  return markersCompiled > markersBefore ? codec : undefined;
+}
+
+/**
+ * Whether an SDK marker is reachable from `schema` through its own properties.
+ * It does not depend on the order in which a walker visits the fields.
+ */
+function containsMarker(schema: unknown): boolean {
+  const seen = new WeakSet<object>();
+  const pending: unknown[] = [schema];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (value === null || typeof value !== 'object' || seen.has(value)) continue;
+    seen.add(value);
+    if (isMarkerSchema(value)) return true;
+    for (const key of Object.keys(value)) {
+      try {
+        pending.push((value as Record<string, unknown>)[key]);
+      } catch {
+        // A throwing getter holds no marker that the walker could compile.
+      }
+    }
+  }
+  return false;
 }
 
 /**

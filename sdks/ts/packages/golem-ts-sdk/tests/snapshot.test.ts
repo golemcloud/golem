@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { defineAgent } from '../src/defineAgent';
 import { method } from '../src/method';
 import { AgentInitiatorRegistry } from '../src/internal/registry/agentInitiatorRegistry';
+import { AgentTypeRegistry } from '../src/internal/registry/agentTypeRegistry';
 import { schemaValueToWit, v } from '../src/internal/schema-model';
 import type { ResolvedAgent, SnapshotTransport } from '../src/internal/resolvedAgent';
 import type { SnapshotDatabases } from '../src/internal/databaseSnapshot';
@@ -365,6 +366,19 @@ describe('snapshot — typed state', () => {
         'snapshot state does not match its declared schema',
       );
     }
+  });
+
+  it('refuses at registration a state with a PrincipalRef and a field type the SDK cannot snapshot', () => {
+    const name = 'PrincipalSnapshotWithDate';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: { state: z.object({ at: z.date(), creator: s.principalRef() }) },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    });
+    expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+      expect.stringContaining("Zod schema of kind 'date' is not yet supported"),
+    ]);
   });
 
   it.each(['config', 'getId'])(
