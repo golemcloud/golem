@@ -1525,7 +1525,8 @@ fn guest_generation_emits_wasm_rpc_cargo_dependencies_and_api_shape() {
     assert!(cargo_toml.contains("export_golem_agentic"));
     assert!(cargo_toml.contains("jiff = \"1.0.1\""));
     assert!(
-        cargo_toml.contains("features = [\"export_golem_agentic\", \"macro\"]"),
+        cargo_toml
+            .contains("features = [\"export_golem_agentic\", \"macro\", \"serde_json_types\"]"),
         "{cargo_toml}"
     );
     assert!(cargo_toml.contains("url = \"2.5.7\""));
