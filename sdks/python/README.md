@@ -162,9 +162,10 @@ expected and the found values, when:
 The assembler does not pin one build of the prepared assets, just as the
 TypeScript SDK's build does not pin its prebuilt QuickJS runtime. Preparing the
 assets on another host gives other bytes, and the assembler accepts them.
-Incomplete assets fail when the assembler links or pre-initializes them:
-without the world bindings the SDK cannot import `wit`, and without a runtime
-library the link names the library that needs it.
+Incomplete assets can fail only when the assembler links or pre-initializes
+them. For example, without the world bindings the SDK cannot import `wit`, and
+without `libwasi-emulated-getpid.so` the link fails because `libpython3.14.so`
+needs it.
 
 It never regenerates assets or compiles CPython. The assembler then links the
 prepared assets with the SDK and an application and pre-initializes the
