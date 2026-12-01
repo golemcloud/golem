@@ -14,12 +14,16 @@
 
 //! The core initializer of a never-live fork's target revision (`agent-initializer`): the
 //! `key-value` variant of the component is a later revision whose initializer reads a key after
-//! the recorded environment read.
+//! the recorded environment read, and the `start-function` variant runs the initializer in the
+//! component's start function, at instantiation.
 
-use super::{Fixture, assert_stopped_for_good, assert_successes, marked_update, the_failure, tip};
+use super::{
+    Fixture, assert_only_update_entries, assert_stopped_for_good, assert_successes, entry_kinds,
+    marked_update, settled_update_outcomes, the_failure, tip,
+};
 use crate::Tracing;
 use golem_common::model::OplogIndex;
-use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::oplog::{PublicOplogEntry, UpdateFailureClass};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_worker_executor_test_utils::{
@@ -123,5 +127,56 @@ async fn a_failed_update_of_a_never_live_fork_starts_no_further_generation(
     );
     // One generation for each update: the failed one and the later successful one.
     assert_stopped_for_good(&executor, &queued, 2).await?;
+    Ok(())
+}
+
+/// A never-live fork cut after its `Create` only, updated to the `start-function` revision,
+/// whose core initializer reads the environment in the component's start function: the read
+/// reaches the end of the history at instantiation, while the initializer runs on the main
+/// cursor. The fork refuses it before the replay settles, so the update has exactly one outcome,
+/// a `NotReplayable` `FailedUpdate`, and no `SuccessfulUpdate`. The fork appends only the entries
+/// of the update, so the read is not executed, and it stops for good after one generation.
+#[test]
+#[timeout("4m")]
+async fn a_never_live_fork_whose_start_function_reaches_the_end_of_its_history_fails_its_update_once(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_initializer")] agent_initializer: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let Fixture {
+        executor,
+        component,
+        ..
+    } = Fixture::start(
+        last_unique_id,
+        deps,
+        agent_initializer,
+        TestExecutorOverrides::default(),
+    )
+    .await?;
+    let agent = agent_key!("Initialized", "start-function".to_string());
+    let source = executor.start_agent(&component.id, agent).await?;
+    let start_function = executor
+        .update_component(&component.id, "it_agent_initializer_start-function_release")
+        .await?
+        .revision;
+    let fork = executor
+        .fork_worker_never_live(&source, OplogIndex::from_u64(2))
+        .await?;
+    let before = tip(&executor, &fork).await?;
+    executor
+        .auto_update_worker(&fork, start_function, false)
+        .await?;
+    let outcomes = settled_update_outcomes(&executor, &fork, before).await?;
+    let failed = the_failure(&outcomes)?;
+    assert_eq!(
+        failed.failure_class,
+        UpdateFailureClass::NotReplayable,
+        "{failed:?}"
+    );
+    let oplog = executor.get_oplog(&fork, OplogIndex::INITIAL).await?;
+    assert_only_update_entries(&entry_kinds(&oplog, before));
+    assert_stopped_for_good(&executor, &fork, 1).await?;
     Ok(())
 }

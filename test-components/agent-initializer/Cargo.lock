@@ -543,6 +543,7 @@ dependencies = [
  "golem-rust",
  "serde",
  "serde_json",
+ "wit-bindgen 0.63.0",
 ]
 
 [[package]]
