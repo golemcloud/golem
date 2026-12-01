@@ -908,12 +908,15 @@ impl ThroughputBenchmark {
             method_name: &str,
             params: &(dyn Fn(usize) -> TypedSchemaValue + Send + Sync + 'static),
             length: usize,
-        ) {
+        ) -> BenchmarkResultValue {
             let result_futures = ids
                 .iter()
                 .map(move |agent_id| async move {
                     let user_clone = user.clone();
                     invoke_and_await_agent(
+                        &BenchmarkRecorder::new(),
+                        "",
+                        None,
                         &user_clone,
                         component,
                         agent_id,
@@ -924,7 +927,8 @@ impl ThroughputBenchmark {
                 })
                 .collect::<Vec<_>>();
 
-            let _ = result_futures.join().await;
+            futures::future::try_join_all(result_futures).await?;
+            Ok(())
         }
 
         warmup_agents(
@@ -936,7 +940,7 @@ impl ThroughputBenchmark {
             iteration.length,
         )
         .instrument(tracing::info_span!("warmup_rust_agents"))
-        .await;
+        .await?;
 
         warmup_agents(
             &iteration.user,
@@ -947,7 +951,7 @@ impl ThroughputBenchmark {
             iteration.length,
         )
         .instrument(tracing::info_span!("warmup_ts_agents"))
-        .await;
+        .await?;
 
         warmup_agents(
             &iteration.user,
@@ -958,7 +962,7 @@ impl ThroughputBenchmark {
             iteration.length,
         )
         .instrument(tracing::info_span!("warmup_rust_agents_http"))
-        .await;
+        .await?;
 
         warmup_agents(
             &iteration.user,
@@ -969,7 +973,7 @@ impl ThroughputBenchmark {
             iteration.length,
         )
         .instrument(tracing::info_span!("warmup_ts_agents_http"))
-        .await;
+        .await?;
 
         warmup_agents(
             &iteration.user,
@@ -984,7 +988,7 @@ impl ThroughputBenchmark {
             iteration.length,
         )
         .instrument(tracing::info_span!("warmup_ts_rpc_agents"))
-        .await;
+        .await?;
 
         warmup_agents(
             &iteration.user,
@@ -999,7 +1003,7 @@ impl ThroughputBenchmark {
             iteration.length,
         )
         .instrument(tracing::info_span!("warmup_rust_rpc_agents"))
-        .await;
+        .await?;
         self.ensure_rpc_routing(iteration).await
     }
 
@@ -1021,33 +1025,42 @@ impl ThroughputBenchmark {
             params: &(dyn Fn(usize) -> TypedSchemaValue + Send + Sync + 'static),
             prefix: &str,
             aggregate: bool,
-        ) {
+        ) -> BenchmarkResultValue {
             let result_futures = targets
                 .iter()
-                .map(move |target| {
+                .enumerate()
+                .map(move |(idx, target)| {
                     let user_clone = user.clone();
 
                     async move {
+                        let target_prefix = target.prefix(prefix, routing_table);
                         let mut results = vec![];
                         for _ in 0..call_count {
                             results.push(
                                 invoke_and_await_agent(
+                                    recorder,
+                                    &target_prefix,
+                                    (!aggregate).then_some(idx),
                                     &user_clone,
                                     target.component(),
                                     target.agent_id(),
                                     method_name,
                                     (params)(length),
                                 )
-                                .await,
+                                .await?,
                             )
                         }
-                        results
+                        Ok::<_, BenchmarkError>(results)
                     }
                 })
                 .collect::<Vec<_>>();
 
             let start = Instant::now();
-            let results = result_futures.join().await;
+            let results = result_futures
+                .join()
+                .await
+                .into_iter()
+                .collect::<BenchmarkResultValue<Vec<_>>>()?;
             let elapsed = start.elapsed();
             record_throughput(recorder, prefix, targets.len() * call_count, elapsed);
             if aggregate {
@@ -1057,19 +1070,7 @@ impl ThroughputBenchmark {
                     results.iter().map(Vec::len).sum::<usize>() as u64,
                 );
             }
-            for (idx, (results, target)) in results.iter().zip(targets).enumerate() {
-                let prefix = target.prefix(prefix, routing_table);
-                for result in results {
-                    if aggregate {
-                        for failure in &result.failures {
-                            recorder
-                                .failure(&format!("{prefix}invocation").into(), failure.clone());
-                        }
-                    } else {
-                        result.record(recorder, &prefix, idx.to_string().as_str());
-                    }
-                }
-            }
+            Ok(())
         }
 
         measure_agents(
@@ -1093,7 +1094,7 @@ impl ThroughputBenchmark {
             aggregate,
         )
         .instrument(tracing::info_span!("measure_rust_agents"))
-        .await;
+        .await?;
 
         measure_agents(
             &iteration.user,
@@ -1116,7 +1117,7 @@ impl ThroughputBenchmark {
             aggregate,
         )
         .instrument(tracing::info_span!("measure_ts_agents"))
-        .await;
+        .await?;
 
         // Resolve the base URL prefix and HTTP client for the code-first HTTP
         // API benchmark paths. The request-builder closures append the route
@@ -1146,6 +1147,7 @@ impl ThroughputBenchmark {
         async {
             let client = client.clone();
             let base = http_base_url.clone();
+            let recorder = &recorder;
             let result_futures = iteration
                 .rust_agent_ids_for_http
                 .iter()
@@ -1157,22 +1159,30 @@ impl ThroughputBenchmark {
                         let mut results = vec![];
                         for _ in 0..self.call_count {
                             results.push(
-                                invoke_and_await_http(client.clone(), || {
-                                    (self.rust_http_request)(&base, idx, iteration.length)
-                                })
-                                .await,
+                                invoke_and_await_http(
+                                    recorder,
+                                    "rust-agent-http-",
+                                    (!aggregate).then_some(idx),
+                                    client.clone(),
+                                    || (self.rust_http_request)(&base, idx, iteration.length),
+                                )
+                                .await?,
                             )
                         }
-                        results
+                        Ok::<_, BenchmarkError>(results)
                     }
                 })
                 .collect::<Vec<_>>();
 
             let start = Instant::now();
-            let results = result_futures.join().await;
+            let results = result_futures
+                .join()
+                .await
+                .into_iter()
+                .collect::<BenchmarkResultValue<Vec<_>>>()?;
             let elapsed = start.elapsed();
             record_throughput(
-                &recorder,
+                recorder,
                 "rust-agent-http-",
                 iteration.rust_agent_ids_for_http.len() * self.call_count,
                 elapsed,
@@ -1184,22 +1194,13 @@ impl ThroughputBenchmark {
                     results.iter().map(Vec::len).sum::<usize>() as u64,
                 );
             }
-            for (idx, results) in results.iter().enumerate() {
-                for result in results {
-                    if aggregate {
-                        for failure in &result.failures {
-                            recorder.failure(&"rust-agent-http-invocation".into(), failure.clone());
-                        }
-                    } else {
-                        result.record(&recorder, "rust-agent-http-", idx.to_string().as_str());
-                    }
-                }
-            }
+            Ok::<_, BenchmarkError>(())
         }
         .instrument(tracing::info_span!("measure_rust_agents_http"))
-        .await;
+        .await?;
 
         async {
+            let recorder = &recorder;
             let result_futures = iteration
                 .ts_agent_ids_for_http
                 .iter()
@@ -1211,22 +1212,30 @@ impl ThroughputBenchmark {
                         let mut results = vec![];
                         for _ in 0..self.call_count {
                             results.push(
-                                invoke_and_await_http(client.clone(), || {
-                                    (self.http_request)(&base, idx, iteration.length)
-                                })
-                                .await,
+                                invoke_and_await_http(
+                                    recorder,
+                                    "ts-agent-http-",
+                                    (!aggregate).then_some(idx),
+                                    client.clone(),
+                                    || (self.http_request)(&base, idx, iteration.length),
+                                )
+                                .await?,
                             )
                         }
-                        results
+                        Ok::<_, BenchmarkError>(results)
                     }
                 })
                 .collect::<Vec<_>>();
 
             let start = Instant::now();
-            let results = result_futures.join().await;
+            let results = result_futures
+                .join()
+                .await
+                .into_iter()
+                .collect::<BenchmarkResultValue<Vec<_>>>()?;
             let elapsed = start.elapsed();
             record_throughput(
-                &recorder,
+                recorder,
                 "ts-agent-http-",
                 iteration.ts_agent_ids_for_http.len() * self.call_count,
                 elapsed,
@@ -1238,20 +1247,10 @@ impl ThroughputBenchmark {
                     results.iter().map(Vec::len).sum::<usize>() as u64,
                 );
             }
-            for (idx, results) in results.iter().enumerate() {
-                for result in results {
-                    if aggregate {
-                        for failure in &result.failures {
-                            recorder.failure(&"ts-agent-http-invocation".into(), failure.clone());
-                        }
-                    } else {
-                        result.record(&recorder, "ts-agent-http-", idx.to_string().as_str());
-                    }
-                }
-            }
+            Ok::<_, BenchmarkError>(())
         }
         .instrument(tracing::info_span!("measure_ts_agents_http"))
-        .await;
+        .await?;
 
         measure_agents(
             &iteration.user,
@@ -1274,7 +1273,7 @@ impl ThroughputBenchmark {
             aggregate,
         )
         .instrument(tracing::info_span!("measure_ts_rpc"))
-        .await;
+        .await?;
 
         measure_agents(
             &iteration.user,
@@ -1297,7 +1296,7 @@ impl ThroughputBenchmark {
             aggregate,
         )
         .instrument(tracing::info_span!("measure_rust_rpc"))
-        .await;
+        .await?;
         self.ensure_rpc_routing(iteration).await
     }
 

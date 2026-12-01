@@ -233,7 +233,7 @@ async fn invoke_streaming_caller(
             "streaming benchmark exceeded its 10-minute deadline",
         )
     })?
-    .map_err(|error| BenchmarkError::new("stream-complete", error))?;
+    .map_err(|error| BenchmarkError::from_error("stream-complete", error))?;
     Ok(InvokeResult {
         accumulated_time: started.elapsed(),
         agent_id: Some(value.agent_id().clone()),

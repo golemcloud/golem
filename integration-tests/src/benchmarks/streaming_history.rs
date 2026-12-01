@@ -81,8 +81,8 @@ pub struct StreamingColdIteration {
     post_restart: StorageSnapshot,
 }
 
-fn benchmark_error(phase: &str, error: impl std::fmt::Display) -> BenchmarkError {
-    BenchmarkError::new(phase, error)
+fn benchmark_error(phase: &str, error: impl Into<anyhow::Error>) -> BenchmarkError {
+    BenchmarkError::from_error(phase, error.into())
 }
 
 fn spawned_only(mode: &TestMode, name: &str) -> BenchmarkResultValue {

@@ -14,6 +14,7 @@
 
 mod comparison;
 mod config;
+mod invocation_error;
 mod results;
 pub mod storage_metrics;
 #[cfg(test)]
@@ -26,6 +27,10 @@ pub use config::{
     DensityPromiseTopologyArg, DensityPromiseWaiterPresenceArg, DensityScenarioArg,
     DensityScheduleTargetPatternArg, DensityScheduleTargetResidencyArg, DensitySectionArg,
     DensitySharingArg, DensitySnapshottingArg, RunConfig,
+};
+pub use invocation_error::{
+    InvalidReason, InvocationErrorClass, classify_client_error, classify_invocation_error,
+    classify_public_error,
 };
 pub use results::{
     BenchmarkArtifact, BenchmarkArtifacts, BenchmarkResult, BenchmarkRunResult, BenchmarkRunner,
@@ -90,6 +95,25 @@ impl BenchmarkRecorder {
     pub fn failures(&self) -> HashMap<ResultKey, Vec<String>> {
         self.state.lock().unwrap().failures.clone()
     }
+
+    pub fn invalidate(&self, reason: InvalidReason) {
+        let mut state = self.state.lock().unwrap();
+        if !state.invalid_reasons.contains(&reason) {
+            state.invalid_reasons.push(reason);
+        }
+    }
+
+    pub fn invalid_reasons(&self) -> Vec<InvalidReason> {
+        self.state.lock().unwrap().invalid_reasons.clone()
+    }
+
+    pub fn record_error(&self, error: &BenchmarkError) {
+        if let Some(reason) = &error.invalid_reason {
+            self.invalidate(reason.clone());
+        } else {
+            self.failure(&error.phase, error.message.clone());
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -97,6 +121,7 @@ pub struct BenchmarkRecorderState {
     durations: HashMap<ResultKey, Vec<Duration>>,
     counts: HashMap<ResultKey, Vec<u64>>,
     failures: HashMap<ResultKey, Vec<String>>,
+    invalid_reasons: Vec<InvalidReason>,
 }
 
 impl Default for BenchmarkRecorderState {
@@ -111,6 +136,7 @@ impl BenchmarkRecorderState {
             durations: HashMap::new(),
             counts: HashMap::new(),
             failures: HashMap::new(),
+            invalid_reasons: Vec::new(),
         }
     }
 
@@ -131,6 +157,7 @@ impl BenchmarkRecorderState {
 pub struct BenchmarkError {
     pub phase: ResultKey,
     pub message: String,
+    pub invalid_reason: Option<InvalidReason>,
 }
 
 impl BenchmarkError {
@@ -138,6 +165,25 @@ impl BenchmarkError {
         Self {
             phase: ResultKey::primary(phase),
             message: message.to_string(),
+            invalid_reason: None,
+        }
+    }
+
+    pub fn invalid(phase: impl AsRef<str>, reason: InvalidReason) -> Self {
+        Self {
+            phase: ResultKey::primary(phase),
+            message: reason.to_string(),
+            invalid_reason: Some(reason),
+        }
+    }
+
+    pub fn from_error(phase: impl AsRef<str>, error: anyhow::Error) -> Self {
+        if let Some(error) = error.downcast_ref::<Self>() {
+            return error.clone();
+        }
+        match classify_client_error(&error, phase.as_ref()) {
+            InvocationErrorClass::Invalid(reason) => Self::invalid(phase, reason),
+            _ => Self::new(phase, error),
         }
     }
 }
@@ -196,7 +242,11 @@ async fn phase<T>(
     match result {
         Ok(value) => Some(value),
         Err(error) => {
-            recorder.failure(&error.phase, error.message);
+            if let Some(reason) = error.invalid_reason {
+                recorder.invalidate(reason);
+            } else {
+                recorder.failure(&error.phase, error.message);
+            }
             None
         }
     }

@@ -122,6 +122,28 @@ impl SessionCheckpoint {
     }
 
     fn record(&mut self, message: &PublicServerMessage) -> anyhow::Result<()> {
+        use golem_common::model::invocation_session_public::PublicStreamError;
+        use golem_test_framework::benchmark::{
+            InvocationErrorClass, classify_invocation_error, classify_public_error,
+        };
+        let class = match message {
+            PublicServerMessage::InvocationRejected { code, message, .. }
+            | PublicServerMessage::InvocationFinished {
+                outcome: PublicInvocationOutcome::Failure { code, message, .. },
+                ..
+            } => classify_public_error(*code, message, "invoke-agent-session"),
+            PublicServerMessage::StreamEnd {
+                outcome:
+                    PublicStreamOutcome::Failed {
+                        error: PublicStreamError::ResourceExhausted { message },
+                    },
+                ..
+            } => classify_invocation_error(None, Some(message), "invoke-agent-session"),
+            _ => InvocationErrorClass::Failure,
+        };
+        if let InvocationErrorClass::Invalid(reason) = class {
+            return Err(reason.into());
+        }
         let now = Instant::now();
         match message {
             PublicServerMessage::InvocationAccepted {
@@ -497,6 +519,29 @@ mod tests {
             session_token: "session".to_string(),
             version: INVOCATION_SESSION_VERSION,
         }
+    }
+
+    #[test_r::test]
+    fn public_auth_rejection_preserves_invalid_reason() {
+        use golem_common::model::invocation_session_public::PublicErrorCode;
+        use golem_test_framework::benchmark::{BenchmarkError, InvalidReason};
+        let mut checkpoint = SessionCheckpoint::default();
+        let message = PublicServerMessage::InvocationRejected {
+            attempt_id: Some(uuid::Uuid::new_v4()),
+            code: PublicErrorCode::Unauthorized,
+            message: "refused".into(),
+            retryable: false,
+            stderr: None,
+            version: INVOCATION_SESSION_VERSION,
+        };
+        let error = BenchmarkError::from_error("receive", checkpoint.record(&message).unwrap_err());
+        assert_eq!(
+            error.invalid_reason,
+            Some(InvalidReason::Authentication {
+                route: "invoke-agent-session".into(),
+                status: 403
+            })
+        );
     }
 
     // PROVISIONAL bug_finder reproducer — remove if the finding is rejected.

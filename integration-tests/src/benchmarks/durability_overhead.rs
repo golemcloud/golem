@@ -155,12 +155,15 @@ impl Benchmark for DurabilityOverhead {
             user: &TestUserContext<BenchmarkTestDependencies>,
             component: &ComponentDto,
             ids: &[ParsedAgentKey],
-        ) {
+        ) -> BenchmarkResultValue {
             let result_futures = ids
                 .iter()
                 .map(move |agent_id| async move {
                     let user_clone = user.clone();
                     invoke_and_await_agent(
+                        &BenchmarkRecorder::new(),
+                        "",
+                        None,
                         &user_clone,
                         component,
                         agent_id,
@@ -170,7 +173,8 @@ impl Benchmark for DurabilityOverhead {
                     .await
                 })
                 .collect::<Vec<_>>();
-            let _ = result_futures.join().await;
+            futures::future::try_join_all(result_futures).await?;
+            Ok(())
         }
 
         warmup_group(
@@ -179,7 +183,7 @@ impl Benchmark for DurabilityOverhead {
             &context.durable_persistent_agent_ids,
         )
         .instrument(tracing::info_span!("warmup_durable_persistent"))
-        .await;
+        .await?;
         Ok(())
     }
 
@@ -190,14 +194,19 @@ impl Benchmark for DurabilityOverhead {
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue {
         let length = self.config.length as u32;
+        let recorder = &recorder;
 
         async {
             let result_futures = context
                 .durable_persistent_agent_ids
                 .iter()
-                .map(move |agent_id| async move {
+                .enumerate()
+                .map(move |(idx, agent_id)| async move {
                     let user_clone = context.user.clone();
                     invoke_and_await_agent(
+                        recorder,
+                        "durable-persistent-",
+                        Some(idx),
                         &user_clone,
                         &context.component,
                         agent_id,
@@ -207,54 +216,64 @@ impl Benchmark for DurabilityOverhead {
                     .await
                 })
                 .collect::<Vec<_>>();
-            let results = result_futures.join().await;
-            for (idx, result) in results.iter().enumerate() {
-                result.record(&recorder, "durable-persistent-", idx.to_string().as_str());
-            }
+            result_futures
+                .join()
+                .await
+                .into_iter()
+                .collect::<BenchmarkResultValue<Vec<_>>>()?;
+            Ok::<_, golem_test_framework::benchmark::BenchmarkError>(())
         }
         .instrument(tracing::info_span!("measure_durable_persistent"))
-        .await;
+        .await?;
 
         async {
             let result_futures = context
                 .ephemeral_agent_ids
                 .iter()
-                .map(move |agent_id| async move {
+                .enumerate()
+                .map(move |(idx, agent_id)| async move {
                     let user_clone = context.user.clone();
-                    invoke_and_await_agent(
+                    let result = invoke_and_await_agent(
+                        recorder,
+                        "ephemeral-",
+                        Some(idx),
                         &user_clone,
                         &context.component,
                         agent_id,
                         "oplog_heavy",
                         data_value!(length, false),
                     )
-                    .await
+                    .await?;
+                    context.final_ephemeral_agent_ids.lock().unwrap().push(
+                        result
+                            .agent_id
+                            .clone()
+                            .expect("agent invocation must return its final agent ID"),
+                    );
+                    Ok::<_, golem_test_framework::benchmark::BenchmarkError>(result)
                 })
                 .collect::<Vec<_>>();
-            let results = result_futures.join().await;
-            *context.final_ephemeral_agent_ids.lock().unwrap() = results
-                .iter()
-                .map(|result| {
-                    result
-                        .agent_id
-                        .clone()
-                        .expect("agent invocation must return its final agent ID")
-                })
-                .collect();
-            for (idx, result) in results.iter().enumerate() {
-                result.record(&recorder, "ephemeral-", idx.to_string().as_str());
-            }
+            result_futures
+                .join()
+                .await
+                .into_iter()
+                .collect::<BenchmarkResultValue<Vec<_>>>()?;
+            Ok::<_, golem_test_framework::benchmark::BenchmarkError>(())
         }
         .instrument(tracing::info_span!("measure_ephemeral"))
-        .await;
+        .await?;
 
         async {
             let result_futures = context
                 .durable_persistent_commit_agent_ids
                 .iter()
-                .map(move |agent_id| async move {
+                .enumerate()
+                .map(move |(idx, agent_id)| async move {
                     let user_clone = context.user.clone();
                     invoke_and_await_agent(
+                        recorder,
+                        "durable-persistent-commit-",
+                        Some(idx),
                         &user_clone,
                         &context.component,
                         agent_id,
@@ -264,17 +283,15 @@ impl Benchmark for DurabilityOverhead {
                     .await
                 })
                 .collect::<Vec<_>>();
-            let results = result_futures.join().await;
-            for (idx, result) in results.iter().enumerate() {
-                result.record(
-                    &recorder,
-                    "durable-persistent-commit-",
-                    idx.to_string().as_str(),
-                );
-            }
+            result_futures
+                .join()
+                .await
+                .into_iter()
+                .collect::<BenchmarkResultValue<Vec<_>>>()?;
+            Ok::<_, golem_test_framework::benchmark::BenchmarkError>(())
         }
         .instrument(tracing::info_span!("measure_durable_persistent_commit"))
-        .await;
+        .await?;
         Ok(())
     }
 

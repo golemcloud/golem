@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::benchmark::config::RunConfig;
-use crate::benchmark::{BenchmarkPartition, BenchmarkRecorder, BenchmarkSuite};
+use crate::benchmark::{BenchmarkPartition, BenchmarkRecorder, BenchmarkSuite, InvalidReason};
 use colored::Colorize;
 use comfy_table::presets::NOTHING;
 use comfy_table::{Attribute, Cell, CellAlignment, ContentArrangement, Table};
@@ -427,6 +427,7 @@ pub struct BenchmarkResultView {
     description: String,
     results: HashMap<ResultKey, Vec<BenchmarkResultItemView>>,
     failures: Vec<FailureView>,
+    invalid_reasons: Vec<crate::benchmark::InvalidReason>,
 }
 
 impl BenchmarkResultView {
@@ -437,6 +438,9 @@ impl BenchmarkResultView {
 
 impl Display for BenchmarkResultView {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        for reason in &self.invalid_reasons {
+            writeln!(f, "INVALID: {reason}")?;
+        }
         if !self.failures.is_empty() {
             writeln!(
                 f,
@@ -860,7 +864,7 @@ pub struct BenchmarkSuiteResult {
 }
 
 /// Bump when the measurement lifecycle or common workload contract changes.
-pub const HARNESS_VERSION: u32 = 2;
+pub const HARNESS_VERSION: u32 = 3;
 
 fn deserialize_schema_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     let version = u32::deserialize(deserializer)?;
@@ -1320,6 +1324,11 @@ impl BenchmarkSuiteResult {
                 "iteration entry mismatch"
             );
             let run = &entry.results[0];
+            for reason in &run.invalid_reasons {
+                if !result.invalid_reasons.contains(reason) {
+                    result.invalid_reasons.push(reason.clone());
+                }
+            }
             ensure!(
                 run.run_config == result.run_config
                     && entry.iterations > 0
@@ -1393,6 +1402,19 @@ impl BenchmarkSuiteResult {
     /// suite. Non-zero means the run must not be read as a clean measurement.
     pub fn failure_count(&self) -> u64 {
         self.results.iter().map(|r| r.failure_count()).sum()
+    }
+
+    pub fn invalid_count(&self) -> usize {
+        self.results
+            .iter()
+            .map(|entry| {
+                entry
+                    .results
+                    .iter()
+                    .filter(|run| !run.invalid_reasons.is_empty())
+                    .count()
+            })
+            .sum()
     }
 
     pub fn view(&self) -> BenchmarkSuiteResultView {
@@ -1542,6 +1564,13 @@ impl BenchmarkResult {
         self.results.iter().map(|r| r.failure_count()).sum()
     }
 
+    pub fn invalid_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|run| !run.invalid_reasons.is_empty())
+            .count()
+    }
+
     pub fn view(&self) -> BenchmarkResultView {
         let show_cluster_size = self.runs.iter().map(|c| c.cluster_size).unique().count() > 1;
         let show_size = self.runs.iter().map(|c| c.size).unique().count() > 1;
@@ -1625,6 +1654,11 @@ impl BenchmarkResult {
             description: self.description.clone(),
             results,
             failures,
+            invalid_reasons: self
+                .results
+                .iter()
+                .flat_map(|run| run.invalid_reasons.clone())
+                .collect(),
         }
     }
 }
@@ -1632,6 +1666,8 @@ impl BenchmarkResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchmarkRunResult {
     pub run_config: RunConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_reasons: Vec<InvalidReason>,
     /// One record per requested iteration; lifecycle failures remain separate.
     pub iteration_results: Vec<IterationResult>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
@@ -1645,6 +1681,8 @@ pub struct BenchmarkRunResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IterationResult {
     pub index: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invalid_reasons: Vec<InvalidReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
     /// Durations in milliseconds, matching the aggregate duration encoding.
@@ -1657,6 +1695,7 @@ impl BenchmarkRunResult {
     pub fn new(run_config: RunConfig) -> Self {
         Self {
             run_config,
+            invalid_reasons: Vec::new(),
             iteration_results: Vec::new(),
             duration_results: HashMap::new(),
             count_results: HashMap::new(),
@@ -1688,6 +1727,11 @@ impl BenchmarkRunResult {
     }
 
     pub fn add(&mut self, record: BenchmarkRecorder) {
+        for reason in record.invalid_reasons() {
+            if !self.invalid_reasons.contains(&reason) {
+                self.invalid_reasons.push(reason);
+            }
+        }
         for (key, durations) in record.durations() {
             if durations.is_empty() {
                 continue;
@@ -1719,6 +1763,7 @@ impl BenchmarkRunResult {
     pub fn add_iteration(&mut self, index: usize, recorder: BenchmarkRecorder) {
         self.iteration_results.push(IterationResult {
             index,
+            invalid_reasons: recorder.invalid_reasons(),
             skipped: None,
             duration_samples: recorder
                 .durations()
@@ -1743,6 +1788,7 @@ impl BenchmarkRunResult {
         self.iteration_results
             .extend((0..iterations).map(|index| IterationResult {
                 index,
+                invalid_reasons: Vec::new(),
                 skipped: Some(reason.to_string()),
                 duration_samples: HashMap::new(),
                 count_samples: HashMap::new(),
@@ -2176,7 +2222,7 @@ mod tests {
         let environment = measurement_environment();
         assert_eq!(
             environment.series_key(HARNESS_VERSION, 3),
-            "9905faa1e871f7cab96a278f371b15b238f7e77b80c04664fb35c371db3e4a24"
+            "9bf68d593be4fe0ef70c350aead67806c9ff4aa414212de513feae815c8a8d9e"
         );
         let key = environment.series_key(1, 3);
         assert_eq!(key, environment.series_key(1, 3));
@@ -2319,6 +2365,12 @@ mod tests {
                             let recorder = BenchmarkRecorder::new();
                             if index == 1 {
                                 recorder.failure(&"invocation".into(), "failed middle iteration");
+                                if config.size == 7 {
+                                    recorder.invalidate(InvalidReason::Authentication {
+                                        route: "/anonymous".into(),
+                                        status: 401,
+                                    });
+                                }
                             } else {
                                 recorder.duration(
                                     &"invocation".into(),
@@ -2366,6 +2418,14 @@ mod tests {
         );
         assert_eq!(merged.artifacts.as_ref().unwrap().fixtures.len(), 4);
         assert_eq!(merged.failure_count(), 3);
+        assert_eq!(merged.invalid_count(), 1);
+        assert_eq!(
+            merged.results[0].results[0].iteration_results[1]
+                .invalid_reasons
+                .len(),
+            1
+        );
+        assert!(merged.results[0].results[1].invalid_reasons.is_empty());
         assert_ne!(
             merged.results[0]
                 .measurement_environment

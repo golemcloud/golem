@@ -529,6 +529,7 @@ fn agent_for_index<'a>(
 /// Classification of a single invocation attempt.
 struct AttemptOutcome {
     latency: Duration,
+    failure: Option<String>,
     /// True if the attempt failed with a connection-level error or client-side
     /// timeout, which the ceiling detector treats as the catastrophic
     /// connection-lost condition.
@@ -581,26 +582,18 @@ fn is_connection_error(err: &anyhow::Error) -> bool {
         || msg.contains("timed out")
 }
 
-/// Classifies an invocation error as an overloaded (HTTP 503) response: the
-/// executor accepted the connection but rejected the request because it cannot
-/// admit more work. A handful are tolerable; a sustained run is the
-/// catastrophic overloaded condition.
-fn is_overloaded_error(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:?}").to_lowercase();
-    msg.contains("status 503") || msg.contains("503 service unavailable")
-}
-
 /// Invokes one agent method, measuring wall-clock latency and classifying the
 /// outcome. Unlike the cloud-perf `invoke_and_await_agent` helper this does not
 /// retry — the ceiling detector, not a retry loop, decides when a cell is done.
 async fn timed_invoke(
+    recorder: &BenchmarkRecorder,
     user: &TestUserContext<BenchmarkTestDependencies>,
     component: &ComponentDto,
     agent_id: &ParsedAgentKey,
     method: &str,
     params: TypedSchemaValue,
     timeout: Duration,
-) -> AttemptOutcome {
+) -> anyhow::Result<AttemptOutcome> {
     let start = Instant::now();
     let result = tokio::time::timeout(
         timeout,
@@ -609,20 +602,31 @@ async fn timed_invoke(
     .await;
     let latency = start.elapsed();
 
-    match result {
+    let attempt = match result {
         Ok(Ok(_)) => AttemptOutcome {
             latency,
+            failure: None,
             connection_lost: false,
             overloaded: false,
         },
         Ok(Err(e)) => {
-            let overloaded = is_overloaded_error(&e);
+            let class = golem_test_framework::benchmark::classify_client_error(
+                &e,
+                &format!("{}/{method}", agent_id.agent_type),
+            );
+            if let golem_test_framework::benchmark::InvocationErrorClass::Invalid(reason) = class {
+                recorder.invalidate(reason.clone());
+                return Err(reason.into());
+            }
+            let overloaded =
+                class == golem_test_framework::benchmark::InvocationErrorClass::Overloaded;
             let connection_lost = !overloaded && is_connection_error(&e);
             if !connection_lost && !overloaded {
                 warn!("density: invocation error (non-connection): {e:?}");
             }
             AttemptOutcome {
                 latency,
+                failure: Some(e.to_string()),
                 connection_lost,
                 overloaded,
             }
@@ -633,9 +637,24 @@ async fn timed_invoke(
             // instead of counting the target as successfully resumed.
             AttemptOutcome {
                 latency: timeout,
+                failure: Some(format!("invocation timed out after {timeout:?}")),
                 connection_lost: true,
                 overloaded: false,
             }
+        }
+    };
+    attempt.record(recorder);
+    Ok(attempt)
+}
+
+impl AttemptOutcome {
+    fn record(&self, recorder: &BenchmarkRecorder) {
+        if let Some(failure) = &self.failure {
+            if !self.overloaded {
+                recorder.failure(&ResultKey::primary("invocation"), failure.clone());
+            }
+        } else {
+            recorder.duration(&ResultKey::secondary("completed-attempt"), self.latency);
         }
     }
 }
@@ -695,6 +714,7 @@ struct CellOutcome {
     /// (avg/min/max/p50/p90/p95/p99) so latency can be read per ramp step rather
     /// than collapsed across the whole cell.
     invoke_latencies: BTreeMap<u32, Vec<Duration>>,
+    recorder: BenchmarkRecorder,
     cold_invoke_latencies: BTreeMap<u32, Vec<Duration>>,
     warm_invoke_latencies: BTreeMap<u32, Vec<Duration>>,
     /// Scenario-4 resume/create latency samples (milliseconds).
@@ -717,6 +737,7 @@ impl Default for CellOutcome {
             max_requested_host_calls_reached: 0,
             cleanup_already_done: false,
             invoke_latencies: BTreeMap::new(),
+            recorder: BenchmarkRecorder::new(),
             cold_invoke_latencies: BTreeMap::new(),
             warm_invoke_latencies: BTreeMap::new(),
             resume_existing_ms: Vec::new(),
@@ -733,7 +754,7 @@ impl CellOutcome {
         config: &CellConfig,
         measurement_environment: golem_test_framework::benchmark::MeasurementEnvironment,
     ) -> BenchmarkResult {
-        let recorder = BenchmarkRecorder::new();
+        let recorder = self.recorder;
 
         // `null` ceilings (never crossed) are recorded as the max reached so the
         // result distinguishes "crossed at N" from "did not cross within bound".
@@ -933,24 +954,35 @@ pub async fn run_cell(
 
     let user = manifest.user_context(deps);
     let components = resolve_components(config, manifest, &user).await?;
-    wait_for_invocation_path(config, &user, &components, "cell-start").await?;
-
-    let mut outcome = match config.scenario {
-        Scenario::ResumeUnderSaturation => {
-            run_resume_cell(config, &user, &components, probe).await?
+    let mut outcome = CellOutcome::default();
+    let result = async {
+        wait_for_invocation_path(config, &user, &components, "cell-start").await?;
+        match config.scenario {
+            Scenario::ResumeUnderSaturation => {
+                run_resume_cell(config, &user, &components, probe, &mut outcome).await
+            }
+            _ => run_ramp_cell(config, &user, &components, probe, &mut outcome).await,
         }
-        _ => run_ramp_cell(config, &user, &components, probe).await?,
-    };
+    }
+    .await;
 
     if !outcome.cleanup_already_done
         && cleanup_cell_agents(config, &user, &components, &outcome).await == CleanupResult::Failed
     {
+        outcome
+            .recorder
+            .failure(&ResultKey::primary("cleanup"), "agent cleanup failed");
         outcome.terminated_reason = TerminatedReason::ConnectionLost;
         outcome.catastrophic_ceiling_agents = Some(outcome.max_agents_reached);
     }
 
     log_cell_summary(config, &outcome);
 
+    if let Err(error) = result {
+        outcome.recorder.record_error(
+            &golem_test_framework::benchmark::BenchmarkError::from_error("density-agent", error),
+        );
+    }
     Ok(outcome.into_benchmark_result(config, measurement_environment))
 }
 
@@ -1172,6 +1204,7 @@ enum LatencyPhase {
 }
 
 async fn invoke_agent_indices(
+    recorder: &BenchmarkRecorder,
     config: &CellConfig,
     user: &TestUserContext<BenchmarkTestDependencies>,
     components: &[ComponentDto],
@@ -1179,7 +1212,7 @@ async fn invoke_agent_indices(
     method: &'static str,
     params: TypedSchemaValue,
     timeout: Duration,
-) -> Vec<(u32, AttemptOutcome)> {
+) -> anyhow::Result<Vec<(u32, AttemptOutcome)>> {
     let concurrency = indices.len().max(1);
     let mut attempts: Vec<(u32, AttemptOutcome)> = futures::stream::iter(indices)
         .map(|index| {
@@ -1188,15 +1221,19 @@ async fn invoke_agent_indices(
             let component = component.clone();
             let params = params.clone();
             async move {
-                let outcome = timed_invoke(user, &component, &agent, method, params, timeout).await;
-                (index, outcome)
+                let outcome =
+                    timed_invoke(recorder, user, &component, &agent, method, params, timeout)
+                        .await?;
+                Ok((index, outcome))
             }
         })
         .buffer_unordered(concurrency)
-        .collect()
-        .await;
+        .collect::<Vec<anyhow::Result<_>>>()
+        .await
+        .into_iter()
+        .collect::<anyhow::Result<_>>()?;
     attempts.sort_by_key(|(index, _)| *index);
-    attempts
+    Ok(attempts)
 }
 
 async fn wait_for_invocation_path(
@@ -1232,6 +1269,14 @@ async fn wait_for_invocation_path(
                 return Ok(());
             }
             Ok(Err(err)) => {
+                if let golem_test_framework::benchmark::InvocationErrorClass::Invalid(reason) =
+                    golem_test_framework::benchmark::classify_client_error(
+                        &err,
+                        &format!("{}/increment", agent.agent_type),
+                    )
+                {
+                    return Err(reason.into());
+                }
                 warn!(
                     "Density-agent[{}]: invocation-path canary for {label} attempt {attempt} failed: {err:?}",
                     config.cell_name()
@@ -1257,6 +1302,7 @@ async fn wait_for_invocation_path(
 }
 
 async fn warm_resume_canary_agent(
+    recorder: &BenchmarkRecorder,
     config: &CellConfig,
     user: &TestUserContext<BenchmarkTestDependencies>,
     components: &[ComponentDto],
@@ -1265,6 +1311,7 @@ async fn warm_resume_canary_agent(
 ) -> anyhow::Result<()> {
     let canary_index = RESUME_CANARY_INDEX_OFFSET + target;
     let attempts = invoke_agent_indices(
+        recorder,
         config,
         user,
         components,
@@ -1273,17 +1320,18 @@ async fn warm_resume_canary_agent(
         data_value!(),
         timeout,
     )
-    .await;
+    .await?;
     let Some((_, attempt)) = attempts.into_iter().next() else {
         anyhow::bail!("resume canary warmup produced no attempt");
     };
-    if attempt.connection_lost || attempt.overloaded {
+    if attempt.failure.is_some() {
         anyhow::bail!("resume canary warmup failed before restart");
     }
     Ok(())
 }
 
 async fn wait_for_resume_canary_agent(
+    recorder: &BenchmarkRecorder,
     config: &CellConfig,
     user: &TestUserContext<BenchmarkTestDependencies>,
     components: &[ComponentDto],
@@ -1296,6 +1344,7 @@ async fn wait_for_resume_canary_agent(
     loop {
         attempt_no += 1;
         let attempts = invoke_agent_indices(
+            recorder,
             config,
             user,
             components,
@@ -1304,12 +1353,12 @@ async fn wait_for_resume_canary_agent(
             data_value!(),
             INVOCATION_PATH_CANARY_ATTEMPT_TIMEOUT,
         )
-        .await;
+        .await?;
         let Some((_, attempt)) = attempts.into_iter().next() else {
             anyhow::bail!("resume canary produced no attempt");
         };
 
-        if !attempt.connection_lost && !attempt.overloaded {
+        if attempt.failure.is_none() {
             info!(
                 "Density-agent[{}]: durable resume canary ready for target {target} after {attempt_no} attempt(s)",
                 config.cell_name()
@@ -1349,22 +1398,24 @@ fn record_attempts(
     attempts: &[AttemptOutcome],
 ) -> bool {
     for attempt in attempts {
-        match phase {
-            LatencyPhase::Invoke => outcome
-                .invoke_latencies
-                .entry(target)
-                .or_default()
-                .push(attempt.latency),
-            LatencyPhase::Cold => outcome
-                .cold_invoke_latencies
-                .entry(target)
-                .or_default()
-                .push(attempt.latency),
-            LatencyPhase::Warm => outcome
-                .warm_invoke_latencies
-                .entry(target)
-                .or_default()
-                .push(attempt.latency),
+        if attempt.failure.is_none() {
+            match phase {
+                LatencyPhase::Invoke => outcome
+                    .invoke_latencies
+                    .entry(target)
+                    .or_default()
+                    .push(attempt.latency),
+                LatencyPhase::Cold => outcome
+                    .cold_invoke_latencies
+                    .entry(target)
+                    .or_default()
+                    .push(attempt.latency),
+                LatencyPhase::Warm => outcome
+                    .warm_invoke_latencies
+                    .entry(target)
+                    .or_default()
+                    .push(attempt.latency),
+            }
         }
         let sample = Sample {
             latency: attempt.latency,
@@ -1398,10 +1449,10 @@ async fn run_ramp_cell(
     user: &TestUserContext<BenchmarkTestDependencies>,
     components: &[ComponentDto],
     probe: &ExecutorProbe,
-) -> anyhow::Result<CellOutcome> {
+    outcome: &mut CellOutcome,
+) -> anyhow::Result<()> {
     let ramp = config.ramp.clone();
     let mut detector = CeilingDetector::new();
-    let mut outcome = CellOutcome::default();
     let mut timeout = AdaptiveTimeout::new();
     'ramp: for &target in &ramp {
         info!(
@@ -1414,6 +1465,7 @@ async fn run_ramp_cell(
         match config.scenario {
             Scenario::CreateOnly => {
                 let creates = invoke_agent_indices(
+                    &outcome.recorder,
                     config,
                     user,
                     components,
@@ -1422,13 +1474,13 @@ async fn run_ramp_cell(
                     data_value!(),
                     timeout.current,
                 )
-                .await;
+                .await?;
                 let pod_restart_count = probe.pod_restart_count().await;
                 let attempt_refs: Vec<&AttemptOutcome> = creates.iter().map(|(_, a)| a).collect();
                 let connection_alive = batch_connection_alive(&attempt_refs);
                 let attempts: Vec<AttemptOutcome> = creates.into_iter().map(|(_, a)| a).collect();
                 if record_attempts(
-                    &mut outcome,
+                    outcome,
                     &mut detector,
                     &mut timeout,
                     LatencyPhase::Invoke,
@@ -1442,6 +1494,7 @@ async fn run_ramp_cell(
             }
             Scenario::ConcurrentActive => {
                 let cold = invoke_agent_indices(
+                    &outcome.recorder,
                     config,
                     user,
                     components,
@@ -1450,13 +1503,13 @@ async fn run_ramp_cell(
                     data_value!(),
                     timeout.current,
                 )
-                .await;
+                .await?;
                 let pod_restart_count = probe.pod_restart_count().await;
                 let attempt_refs: Vec<&AttemptOutcome> = cold.iter().map(|(_, a)| a).collect();
                 let connection_alive = batch_connection_alive(&attempt_refs);
                 let attempts: Vec<AttemptOutcome> = cold.into_iter().map(|(_, a)| a).collect();
                 if record_attempts(
-                    &mut outcome,
+                    outcome,
                     &mut detector,
                     &mut timeout,
                     LatencyPhase::Cold,
@@ -1470,6 +1523,7 @@ async fn run_ramp_cell(
 
                 for round_index in 1..=INVOKES_PER_AGENT_PER_STEP {
                     let warm = invoke_agent_indices(
+                        &outcome.recorder,
                         config,
                         user,
                         components,
@@ -1478,13 +1532,13 @@ async fn run_ramp_cell(
                         data_value!(),
                         timeout.current,
                     )
-                    .await;
+                    .await?;
                     let pod_restart_count = probe.pod_restart_count().await;
                     let attempt_refs: Vec<&AttemptOutcome> = warm.iter().map(|(_, a)| a).collect();
                     let connection_alive = batch_connection_alive(&attempt_refs);
                     let attempts: Vec<AttemptOutcome> = warm.into_iter().map(|(_, a)| a).collect();
                     if record_attempts(
-                        &mut outcome,
+                        outcome,
                         &mut detector,
                         &mut timeout,
                         LatencyPhase::Warm,
@@ -1520,6 +1574,7 @@ async fn run_ramp_cell(
                 let timeout_current = timeout.current;
                 let (busy, measured) = futures::join!(
                     invoke_agent_indices(
+                        &outcome.recorder,
                         config,
                         user,
                         components,
@@ -1529,6 +1584,7 @@ async fn run_ramp_cell(
                         timeout_current,
                     ),
                     invoke_agent_indices(
+                        &outcome.recorder,
                         config,
                         user,
                         components,
@@ -1538,6 +1594,7 @@ async fn run_ramp_cell(
                         timeout_current,
                     )
                 );
+                let (busy, measured) = (busy?, measured?);
                 let pod_restart_count = probe.pod_restart_count().await;
                 let attempt_refs: Vec<&AttemptOutcome> = busy
                     .iter()
@@ -1547,7 +1604,7 @@ async fn run_ramp_cell(
                 let connection_alive = batch_connection_alive(&attempt_refs);
                 let attempts: Vec<AttemptOutcome> = measured.into_iter().map(|(_, a)| a).collect();
                 if record_attempts(
-                    &mut outcome,
+                    outcome,
                     &mut detector,
                     &mut timeout,
                     LatencyPhase::Cold,
@@ -1563,6 +1620,7 @@ async fn run_ramp_cell(
                     let timeout_current = timeout.current;
                     let (busy, measured) = futures::join!(
                         invoke_agent_indices(
+                            &outcome.recorder,
                             config,
                             user,
                             components,
@@ -1572,6 +1630,7 @@ async fn run_ramp_cell(
                             timeout_current,
                         ),
                         invoke_agent_indices(
+                            &outcome.recorder,
                             config,
                             user,
                             components,
@@ -1581,6 +1640,7 @@ async fn run_ramp_cell(
                             timeout_current,
                         )
                     );
+                    let (busy, measured) = (busy?, measured?);
                     let pod_restart_count = probe.pod_restart_count().await;
                     let attempt_refs: Vec<&AttemptOutcome> = busy
                         .iter()
@@ -1591,7 +1651,7 @@ async fn run_ramp_cell(
                     let attempts: Vec<AttemptOutcome> =
                         measured.into_iter().map(|(_, a)| a).collect();
                     if record_attempts(
-                        &mut outcome,
+                        outcome,
                         &mut detector,
                         &mut timeout,
                         LatencyPhase::Warm,
@@ -1635,7 +1695,7 @@ async fn run_ramp_cell(
         outcome.cleanup_already_done = true;
     }
 
-    Ok(outcome)
+    Ok(())
 }
 
 /// Applies a ceiling event to the cell outcome and the adaptive timeout.
@@ -1739,11 +1799,11 @@ async fn run_resume_cell(
     user: &TestUserContext<BenchmarkTestDependencies>,
     components: &[ComponentDto],
     probe: &ExecutorProbe,
-) -> anyhow::Result<CellOutcome> {
+    outcome: &mut CellOutcome,
+) -> anyhow::Result<()> {
     let prefill = config
         .prefill_n
         .ok_or_else(|| anyhow::anyhow!("resume-under-saturation cell missing prefill_n"))?;
-    let mut outcome = CellOutcome::default();
     let mut detector = CeilingDetector::new();
     let mut timeout = AdaptiveTimeout::new();
     let ramp = config.ramp.clone();
@@ -1758,6 +1818,7 @@ async fn run_resume_cell(
             config.cell_name(),
         );
         let timeout_current = timeout.current;
+        let recorder = &outcome.recorder;
         let warmups: Vec<(u32, Vec<AttemptOutcome>)> = futures::stream::iter(0..prefill)
             .map(|index| {
                 let (component, agent) = agent_for_index(config, index, components)
@@ -1770,6 +1831,7 @@ async fn run_resume_cell(
                     for chunk in chunks {
                         attempts.push(
                             timed_invoke(
+                                recorder,
                                 user,
                                 &component,
                                 &agent,
@@ -1777,15 +1839,17 @@ async fn run_resume_cell(
                                 data_value!(chunk),
                                 timeout_current,
                             )
-                            .await,
+                            .await?,
                         );
                     }
-                    (index, attempts)
+                    Ok((index, attempts))
                 }
             })
             .buffer_unordered(RESUME_WARMUP_CONCURRENCY)
-            .collect()
-            .await;
+            .collect::<Vec<anyhow::Result<_>>>()
+            .await
+            .into_iter()
+            .collect::<anyhow::Result<_>>()?;
 
         let warmup_attempts: Vec<&AttemptOutcome> = warmups
             .iter()
@@ -1829,6 +1893,7 @@ async fn run_resume_cell(
         }
 
         warm_resume_canary_agent(
+            &outcome.recorder,
             config,
             user,
             components,
@@ -1839,8 +1904,14 @@ async fn run_resume_cell(
 
         probe.restart_executor().await?;
         probe.restart_worker_service().await?;
-        wait_for_resume_canary_agent(config, user, components, requested_host_calls_per_agent)
-            .await?;
+        wait_for_resume_canary_agent(
+            &outcome.recorder,
+            config,
+            user,
+            components,
+            requested_host_calls_per_agent,
+        )
+        .await?;
 
         let mut snapshot_event_capture = if config.snapshotting {
             start_snapshot_event_capture(config, user, components, 0).await
@@ -1856,6 +1927,7 @@ async fn run_resume_cell(
             if let Some(snapshot_event_capture) = snapshot_event_capture.take() {
                 let (resumed_batch, snapshot_recovery_event_seen) = tokio::join!(
                     invoke_agent_indices(
+                        &outcome.recorder,
                         config,
                         user,
                         components,
@@ -1876,6 +1948,7 @@ async fn run_resume_cell(
             } else {
                 (
                     invoke_agent_indices(
+                        &outcome.recorder,
                         config,
                         user,
                         components,
@@ -1889,6 +1962,7 @@ async fn run_resume_cell(
                 )
             };
 
+        let resumed_batch = resumed_batch?;
         if config.snapshotting && !snapshot_recovery_event_seen {
             warn!(
                 "Density-agent[{}]: snapshot recovery event not observed during resume; waiting {:?} before cleanup and checking stream history again",
@@ -1913,14 +1987,16 @@ async fn run_resume_cell(
         let attempt_refs: Vec<&AttemptOutcome> = resumed_batch.iter().map(|(_, a)| a).collect();
         let connection_alive = batch_connection_alive(&attempt_refs);
         for (_, resume) in &resumed_batch {
-            outcome
-                .resume_existing_ms
-                .push(resume.latency.as_secs_f64() * 1000.0);
-            outcome
-                .invoke_latencies
-                .entry(observed_oplog_entries_coord)
-                .or_default()
-                .push(resume.latency);
+            if resume.failure.is_none() {
+                outcome
+                    .resume_existing_ms
+                    .push(resume.latency.as_secs_f64() * 1000.0);
+                outcome
+                    .invoke_latencies
+                    .entry(observed_oplog_entries_coord)
+                    .or_default()
+                    .push(resume.latency);
+            }
             let sample = Sample {
                 latency: resume.latency,
                 coord: SampleCoord::Agents(observed_oplog_entries_coord),
@@ -1932,7 +2008,7 @@ async fn run_resume_cell(
                 snapshot: CrossAxisSnapshot::default(),
             };
             for event in detector.observe(&sample) {
-                handle_event(event, &mut outcome, &mut timeout);
+                handle_event(event, outcome, &mut timeout);
             }
             if detector.is_terminal() {
                 break 'ramp;
@@ -1963,7 +2039,7 @@ async fn run_resume_cell(
         outcome.cleanup_already_done = true;
     }
 
-    Ok(outcome)
+    Ok(())
 }
 
 type SnapshotEventCapture = (UnboundedReceiver<Option<LogEvent>>, Option<Sender<()>>);
@@ -2178,6 +2254,74 @@ async fn assert_sampled_resume_snapshots_present(
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    fn failed_attempt_is_not_a_fast_successful_latency_sample() {
+        let mut outcome = CellOutcome::default();
+        let mut detector = CeilingDetector::new();
+        let mut timeout = AdaptiveTimeout::new();
+        let attempts = [
+            AttemptOutcome {
+                latency: Duration::from_millis(1),
+                failure: Some("guest failure".into()),
+                connection_lost: false,
+                overloaded: false,
+            },
+            AttemptOutcome {
+                latency: Duration::from_millis(2),
+                failure: Some("overloaded".into()),
+                connection_lost: false,
+                overloaded: true,
+            },
+            AttemptOutcome {
+                latency: Duration::from_millis(29),
+                failure: None,
+                connection_lost: false,
+                overloaded: false,
+            },
+        ];
+        for attempt in &attempts {
+            attempt.record(&outcome.recorder);
+        }
+        record_attempts(
+            &mut outcome,
+            &mut detector,
+            &mut timeout,
+            LatencyPhase::Invoke,
+            7,
+            0,
+            true,
+            &attempts,
+        );
+        let config = CellConfig {
+            scenario: Scenario::CreateOnly,
+            mode: AgentMode::Durable,
+            sharing: ComponentSharing::Shared,
+            snapshotting: false,
+            active_fraction: None,
+            prefill_n: None,
+            ramp: vec![7],
+        };
+        let record = outcome.into_benchmark_result(
+            &config,
+            golem_test_framework::benchmark::MeasurementEnvironment {
+                runner_id: "fixture".into(),
+                hardware_fingerprint: "fixture".into(),
+                storage_profile: "fixture".into(),
+                sockets_enabled: false,
+            },
+        );
+        assert_eq!(record.failure_count(), 1);
+        assert_eq!(record.invalid_count(), 0);
+        let samples: Vec<_> = record.results[0].iteration_results[0]
+            .duration_samples
+            .values()
+            .flatten()
+            .copied()
+            .collect();
+        assert!(!samples.is_empty());
+        assert!(samples.iter().all(|sample| *sample == 29.0));
+    }
 
     #[test]
     fn load_count_respects_fraction() {

@@ -134,6 +134,7 @@ impl McpClient {
             None => request,
         };
         let response = request.send().await?;
+        let status_error = response.error_for_status_ref().err();
         let status = response.status();
         let session_id = response
             .headers()
@@ -142,6 +143,11 @@ impl McpClient {
             .map(Box::from);
         let body = response.text().await?;
         if !status.is_success() {
+            if let Some(error) = status_error {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "MCP HTTP request failed with status {status}: {body}"
+                )));
+            }
             anyhow::bail!("MCP HTTP request failed with status {status}: {body}");
         }
         Ok(McpResponse {
