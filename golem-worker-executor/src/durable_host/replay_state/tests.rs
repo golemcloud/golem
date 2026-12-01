@@ -19709,6 +19709,84 @@ async fn a_claim_with_an_invocation_id_does_not_pass_a_cancel_delivery_marker() 
 
 #[test]
 #[test_r::timeout("30s")]
+async fn a_recorded_cancel_delivery_holds_the_cursor_until_the_guest_receives_it() {
+    let rs = replay_state_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+        cancel_delivered(replayed_invocation_id(), None),
+        remove_retry_policy(),
+    ])
+    .await;
+    start_open_invocation(&rs).await;
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), Some(OplogIndex::from_u64(2))),
+        None,
+        "a body Store has no marker of its own"
+    );
+    let marker = rs
+        .cancel_delivery_marker(replayed_invocation_id(), None)
+        .expect("the primary Store's marker is scanned");
+    assert_eq!(marker, OplogIndex::from_u64(3));
+    let barrier = rs
+        .await_cancel_delivery(replayed_invocation_id(), None, marker)
+        .await
+        .unwrap();
+    let mut positional = Box::pin(rs.get_oplog_entry(None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut positional)
+            .await
+            .is_err(),
+        "no later entry replays before the guest received the request"
+    );
+    barrier.acknowledge();
+    let (index, entry) = tokio::time::timeout(Duration::from_secs(2), positional)
+        .await
+        .expect("the acknowledged delivery releases the cursor")
+        .unwrap();
+    assert_eq!(index, OplogIndex::from_u64(4));
+    assert!(matches!(entry, OplogEntry::RemoveRetryPolicy { .. }));
+}
+
+#[test]
+#[test_r::timeout("30s")]
+async fn a_live_cancel_delivery_marker_survives_a_shrink_and_regrow_of_the_replay_target() {
+    let (rs, oplog) = replay_state_and_oplog_over(vec![
+        OplogEntry::recovery_succeeded(),
+        unpinned_invocation_started(),
+    ])
+    .await;
+    let marker = oplog
+        .add(cancel_delivered(replayed_invocation_id(), None))
+        .await
+        .unwrap();
+    rs.record_cancel_delivery(replayed_invocation_id(), None, marker);
+
+    // Growing over the marker this Store recorded live finds it at the same index.
+    rs.set_replay_target(marker).await.unwrap();
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), None),
+        Some(marker)
+    );
+    rs.set_replay_target(OplogIndex::from_u64(2)).await.unwrap();
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), None),
+        None,
+        "a marker beyond the target is hidden"
+    );
+    rs.set_replay_target(marker).await.unwrap();
+    assert_eq!(
+        rs.cancel_delivery_marker(replayed_invocation_id(), None),
+        Some(marker)
+    );
+
+    // A marker of the same delivery at another index is oplog corruption.
+    rs.set_replay_target(OplogIndex::from_u64(2)).await.unwrap();
+    rs.record_cancel_delivery(replayed_invocation_id(), None, OplogIndex::from_u64(9));
+    assert!(rs.set_replay_target(marker).await.is_err());
+}
+
+#[test]
+#[test_r::timeout("30s")]
 async fn two_cancel_delivery_markers_for_one_store_are_oplog_corruption() {
     let oplog = Arc::new(InMemoryOplog::new());
     for entry in [

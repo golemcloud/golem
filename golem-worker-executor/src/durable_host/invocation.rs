@@ -346,6 +346,21 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                 .await?;
         }
+        // A marker of a delivery woken now reserves its place before the settlement.
+        if let Some(delivery) = self
+            .state
+            .invocations
+            .loop_entry_mut()
+            .cancel_delivery
+            .take()
+        {
+            match Arc::try_unwrap(delivery) {
+                Ok(delivery) => {
+                    delivery.cancel().await;
+                }
+                Err(_) => debug_assert!(false, "only the open entry holds its cancel delivery"),
+            }
+        }
         let worker = self.public_state.worker();
         worker
             .oplog()
@@ -844,7 +859,28 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
 
 impl<Ctx: WorkerCtx> InvocationManagement for DurableWorkerCtx<Ctx> {
     async fn set_current_idempotency_key(&mut self, key: golem_common::model::InvocationId) {
-        self.state.set_current_idempotency_key(key)
+        self.state.set_current_idempotency_key(key);
+        if matches!(
+            self.state.store_replay_state,
+            replay_to_live::StoreReplayState::Primary
+        ) && let Some(runtime) = self.runtime_suspension.clone()
+            && self
+                .state
+                .invocations
+                .loop_entry_mut()
+                .cancel_delivery
+                .is_none()
+        {
+            let delivery = cancel_delivery::CancelDelivery {
+                invocation_id: key,
+                requests: self.public_state.worker().cancel_requests().clone(),
+                replay_state: self.state.replay_state.clone(),
+                oplog: self.state.oplog.clone(),
+                runtime,
+            }
+            .spawn();
+            self.state.invocations.loop_entry_mut().cancel_delivery = Some(Arc::new(delivery));
+        }
     }
 
     async fn get_current_idempotency_key(&self) -> Option<golem_common::model::InvocationId> {

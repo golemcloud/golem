@@ -41,6 +41,7 @@ use golem_common::model::oplog::{OplogEntry, OplogIndex};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use wasmtime_wasi::runtime::AbortOnDropJoinHandle;
 
 /// The authority of one invocation: its scope card and the effective surface derived from
 /// the agent's wallet and that card, with the cache state that says whether the surface is
@@ -492,6 +493,9 @@ pub struct InvocationExecutionState {
     /// invocation loop ends it. The beginning of another invocation does not close the entry of
     /// an invocation in flight.
     in_flight: bool,
+    /// The task that delivers the invocation's cancel request to the Store. Closing the entry
+    /// drops it.
+    pub(super) cancel_delivery: Option<Arc<AbortOnDropJoinHandle<()>>>,
 }
 
 impl InvocationExecutionState {
@@ -543,6 +547,7 @@ impl Default for InvocationExecutionState {
             import_ordinals: ImportOrdinals::default(),
             streams: InvocationStreams::default(),
             in_flight: false,
+            cancel_delivery: None,
         }
     }
 }
@@ -618,6 +623,7 @@ impl Invocations {
             entry.authority.rebind_scope();
             entry.replayed_terminal = None;
             entry.streams = InvocationStreams::default();
+            entry.cancel_delivery = None;
         }
         self.entries.insert(key, entry);
     }
@@ -635,6 +641,7 @@ impl Invocations {
         if let Some(mut entry) = self.entries.remove(&key) {
             entry.tail_work.close();
             entry.in_flight = false;
+            entry.cancel_delivery = None;
             let agent_level = self
                 .entries
                 .get_mut(&InvocationKey::AgentLevel)

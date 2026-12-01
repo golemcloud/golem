@@ -1234,6 +1234,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .invocation_loops()
             .register_owner_oplog(oplog.clone());
 
+        let cancel_requests = Arc::new(cancel_requests::CancelRequests::seeded(
+            current_status.load().cancel_requests.keys().copied(),
+        ));
+
         let worker = ResolvedWorkerData {
             parsed_agent_id: owner_context.agent().cloned(),
             owner_context,
@@ -1262,6 +1266,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             startup_attempt: StartupAttemptTracker::default(),
             linear_memory_grant: StdMutex::new(None),
             interrupt_signal: Arc::default(),
+            cancel_requests,
             interrupt_establishment_tail: StdMutex::new(InterruptEstablishment::ready()),
             release_scope: StdMutex::default(),
             monthly_window: StdMutex::new(None),

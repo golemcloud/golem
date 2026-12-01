@@ -731,6 +731,7 @@ inherit_test_dep!(
 test_r::tag_suite!(fenced_outcome, group5);
 test_r::tag_suite!(p2_ready, group5);
 
+mod cancellation;
 mod card_transfers;
 mod component_owner;
 mod create_deletion_admission;
