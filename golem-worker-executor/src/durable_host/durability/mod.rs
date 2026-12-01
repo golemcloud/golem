@@ -48,7 +48,7 @@ pub use errors::{
 };
 pub(crate) use interrupt::InterruptSources;
 pub(crate) use invocation_id::{
-    GuestImportIdentity, GuestImportNumbering, ImportNumbering, UnidentifiedReason,
+    GuestImportIdentity, GuestImportNumbering, ImportNumbering, ImportOrdinals, UnidentifiedReason,
 };
 pub use retry::{
     AsyncRetryDecision, DurableExecutionState, InFunctionRetryController, InFunctionRetryHost,

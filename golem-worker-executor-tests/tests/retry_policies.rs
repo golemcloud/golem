@@ -72,10 +72,28 @@ async fn set_retry_policy_is_persisted_to_oplog(
     assert!(has_it);
 
     let oplog = executor.get_oplog(&agent_id, OplogIndex::INITIAL).await?;
-    let has_set = oplog
+    let (set_index, set) = oplog
         .iter()
-        .any(|e| matches!(&e.entry, PublicOplogEntry::SetRetryPolicy(_)));
-    assert!(has_set, "Expected SetRetryPolicy oplog entry");
+        .find_map(|e| match &e.entry {
+            PublicOplogEntry::SetRetryPolicy(set) => Some((e.oplog_index, set)),
+            _ => None,
+        })
+        .expect("Expected SetRetryPolicy oplog entry");
+    // The change names the guest call that made it, under the invocation that called
+    // `set_simple_count_retry_policy`.
+    let calling_invocation = oplog
+        .iter()
+        .filter(|e| {
+            e.oplog_index < set_index
+                && matches!(&e.entry, PublicOplogEntry::AgentInvocationStarted(_))
+        })
+        .map(|e| e.oplog_index)
+        .next_back();
+    assert_eq!(
+        set.invocation_id.map(|id| id.anchor),
+        calling_invocation,
+        "SetRetryPolicy must record the invocation id of its guest call"
+    );
 
     let result = executor
         .invoke_and_await_agent(

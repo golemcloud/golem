@@ -527,7 +527,7 @@ fn placeholders_are_kept_or_resolved_for_one_principal() {
         .narrow_for(&Pair::new("https://login.acme.example", "alice"), &w)
         .unwrap();
     assert_eq!(
-        person.recipient.to_string(),
+        person.recipient().to_string(),
         PERSON,
         "a person keeps the exact pair"
     );

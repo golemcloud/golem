@@ -143,7 +143,13 @@ impl ExecutorProjectionStreams {
                     .dropped_call_event_sender()
                     .expect("dropped-call event sender is always available"),
                 durable_receives: Some(sender),
-                body_trap: Some(ctx.schema_producers.projection_trap()),
+                body_trap: Some(
+                    ctx.state
+                        .invocation_state()
+                        .streams()
+                        .producers()
+                        .projection_trap(),
+                ),
             }
         }))
     }
@@ -601,7 +607,7 @@ impl<T: WorkerCtx, Ctx: WorkerCtx> HostSchemaValueStreamWithStore<T> for CoreTyp
                     .runtime_suspension
                     .as_ref()
                     .map(|runtime| runtime.source());
-                let producer = access.get().schema_producers.register();
+                let producer = access.get().register_schema_producer();
                 let (consumer, stream) = accounted_output_stream_pair(
                     capacity,
                     runtime_teardown,

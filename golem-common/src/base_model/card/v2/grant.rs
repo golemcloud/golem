@@ -37,7 +37,7 @@ use std::fmt::{Display, Formatter};
 pub struct Grant {
     class: Class,
     owner: OwnerPattern,
-    pub recipient: Recipient,
+    recipient: Recipient,
     verb: Option<Verb>,
     resource: ResourcePattern,
     /// Issuance records the current fingerprint of every agent named by ID in the owner or
@@ -62,6 +62,9 @@ impl Grant {
             });
         }
         owner.validate_for_class(class, verb)?;
+        if recipient == Recipient::Set(Vec::new()) {
+            return Err(ParseError::InvalidRecipient("[]".into()));
+        }
         let text = resource.to_string();
         if contains_placeholder(&text) {
             return Err(ParseError::PlaceholderInResource);
@@ -88,6 +91,10 @@ impl Grant {
 
     pub fn owner(&self) -> &OwnerPattern {
         &self.owner
+    }
+
+    pub fn recipient(&self) -> &Recipient {
+        &self.recipient
     }
 
     /// `None` is the wildcard verb, not a second list of class verbs.
