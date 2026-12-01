@@ -570,13 +570,12 @@ pub trait StreamingRpcTarget {
         gate: PromiseId,
     ) -> Result<u64, String>;
     /// Polls an awaited `inc_by(1)` call on `RpcCounter` once, drops it, and returns a declared
-    /// error. The stream input makes the method record its result after its background work
-    /// drained.
+    /// error. The stream in its declared result makes the method record its result after its
+    /// background work drained.
     async fn drop_awaited_call_then_return_error(
         &self,
-        input: AgentStream<u32>,
         counter_name: String,
-    ) -> Result<u64, String>;
+    ) -> Result<AgentStream<u32>, String>;
     fn produce_drop_probe(&mut self, gate: PromiseId) -> AgentStream<u32>;
     async fn consume_before_timer(&mut self, input: AgentStream<u32>) -> Vec<u32>;
     async fn consume_bytes_before_timer(&mut self, input: AgentStream<u8>) -> Vec<u8>;
@@ -770,10 +769,8 @@ impl StreamingRpcTarget for StreamingRpcTargetImpl {
 
     async fn drop_awaited_call_then_return_error(
         &self,
-        input: AgentStream<u32>,
         counter_name: String,
-    ) -> Result<u64, String> {
-        drop(input);
+    ) -> Result<AgentStream<u32>, String> {
         let rpc = WasmRpc::upsert("RpcCounter", encode_single_parameter(counter_name))
             .expect("failed to create the RPC client");
         let mut call = Box::pin(rpc.invoke_and_await(
@@ -1537,10 +1534,13 @@ impl StreamingRpcCaller for StreamingRpcCallerImpl {
     }
 
     async fn call_drop_awaited_call_then_return_error(&self, counter_name: String) -> String {
-        StreamingRpcTargetClient::upsert(self.name.clone())
-            .drop_awaited_call_then_return_error(agent_stream(Vec::new()), counter_name)
+        match StreamingRpcTargetClient::upsert(self.name.clone())
+            .drop_awaited_call_then_return_error(counter_name)
             .await
-            .expect_err("the target method fails")
+        {
+            Ok(_) => panic!("the target method fails"),
+            Err(error) => error,
+        }
     }
 
     async fn transfer_input_after_timer(&self) -> Vec<u32> {

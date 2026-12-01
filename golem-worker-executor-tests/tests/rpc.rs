@@ -13709,8 +13709,8 @@ async fn dropping_a_pending_trigger_closes_its_span(
     Ok(())
 }
 
-/// A method that records its result after its background work drained, here because it takes a
-/// stream input, records the `Cancelled` of an awaited call it dropped before its
+/// A method that records its result after its background work drained, here because its declared
+/// result contains a stream, records the `Cancelled` of an awaited call it dropped before its
 /// `AgentInvocationFinished`, and the `Cancelled` closes the call's span.
 #[test]
 #[timeout("2 minutes")]
