@@ -56,6 +56,7 @@ use wasmtime_wasi::IoView;
 
 mod drop;
 pub mod ignite;
+pub mod lane;
 pub mod mysql;
 pub mod postgres;
 pub mod serialized;
