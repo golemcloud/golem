@@ -26,7 +26,10 @@ use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::invocation_context::InvocationContextStack;
 use golem_common::model::json::NormalizedJsonValue;
 use golem_common::model::oplog::payload::types::{SerializableToolError, SerializableToolRpcError};
-use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentEntityKind, PublicOplogEntry, PublicOplogEntryAttribution,
+    PublicOplogEntryWithIndex,
+};
 use golem_common::model::tool::{
     CompiledToolBinding, HostToolId, RegisteredTool, SecretKeyScope, ToolBindingOwner,
     ToolDeploymentState, ToolFilesystemAccess, ToolName, ToolProvisionConfig, ToolSource,
@@ -41,7 +44,7 @@ use golem_common::{
     data_value,
     model::{
         AgentFingerprint, AgentId, AgentInvocationOutput, AgentInvocationResult, IdempotencyKey,
-        OwnedAgentId, RetryConfig,
+        InvocationId, OwnedAgentId, RetryConfig,
     },
 };
 use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -1637,6 +1640,21 @@ pub(super) fn set_filesystem_access(
     }
 }
 
+/// Sets the filesystem access of the binding of `tool_name` to `access`, for every owner of
+/// `deployment`. Panics when an owner has no binding of `tool_name`.
+pub(super) fn set_tool_filesystem_access(
+    deployment: &mut ToolDeploymentState,
+    tool_name: &str,
+    access: ToolFilesystemAccess,
+) {
+    for bindings in deployment.tool_bindings.values_mut() {
+        bindings
+            .get_mut(&ToolName::try_from(tool_name).unwrap())
+            .unwrap()
+            .filesystem_access = access;
+    }
+}
+
 /// Adds the registered tools and the tool bindings of `other` to `into`. An entry of `other`
 /// replaces an entry of `into` with the same key.
 pub(super) fn merge_deployment(into: &mut ToolDeploymentState, other: ToolDeploymentState) {
@@ -1703,4 +1721,56 @@ pub(super) async fn report_active_on_timeout<T>(
             anyhow::bail!("{what} timed out; active metadata: {active:#?}")
         }
     }
+}
+
+/// The oplog index of the `AgentInvocationFinished` of `invocation`.
+pub(super) fn after_return_finished(
+    oplog: &[PublicOplogEntryWithIndex],
+    invocation: &InvocationId,
+) -> Option<OplogIndex> {
+    oplog.iter().find_map(|entry| match &entry.entry {
+        PublicOplogEntry::AgentInvocationFinished(finished)
+            if finished.invocation_id == *invocation =>
+        {
+            Some(entry.oplog_index)
+        }
+        _ => None,
+    })
+}
+
+/// The oplog indexes of the `AgentInvocationSettled` entries of `invocation`.
+pub(super) fn after_return_settled(
+    oplog: &[PublicOplogEntryWithIndex],
+    invocation: &InvocationId,
+) -> Vec<OplogIndex> {
+    oplog
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::AgentInvocationSettled(settled)
+                    if settled.invocation_id == *invocation
+            )
+        })
+        .map(|entry| entry.oplog_index)
+        .collect()
+}
+
+/// The `Start`s of the tool entity invocations in `oplog`.
+pub(super) fn after_return_tool_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
+    oplog
+        .iter()
+        .filter(|entry| {
+            matches!(
+                &entry.entry,
+                PublicOplogEntry::Start(parameters)
+                    if parameters.function_name == "golem::entity::invoke"
+            ) && matches!(
+                &entry.attribution,
+                PublicOplogEntryAttribution::Entity(entity)
+                    if entity.invocation.entity.kind == PublicAgentEntityKind::Tool
+            )
+        })
+        .map(|entry| entry.oplog_index)
+        .collect()
 }

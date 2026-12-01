@@ -125,8 +125,7 @@ use support::{
     ReorderedToolActivationService, assert_tool_error, filesystem_cursor_none,
     filesystem_optional_line, filesystem_tool_input, incomplete_starts_before, invoke_cli_tool,
     invoke_filesystem_tool, invoke_filesystem_tool_success, native_deployment_state,
-    rust_provider_deployment, start_native_order_http_server, start_with_agent_sockets,
-    wait_for_promise_checkpoint_to_await,
+    rust_provider_deployment, start_native_order_http_server, wait_for_promise_checkpoint_to_await,
 };
 use test_r::{inherit_test_dep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
@@ -263,53 +262,3 @@ inherit_test_dep!(
     #[tagged_as("large_dynamic_memory")]
     PrecompiledComponent
 );
-
-fn after_return_finished(
-    oplog: &[PublicOplogEntryWithIndex],
-    invocation: &golem_common::model::InvocationId,
-) -> Option<OplogIndex> {
-    oplog.iter().find_map(|entry| match &entry.entry {
-        PublicOplogEntry::AgentInvocationFinished(finished)
-            if finished.invocation_id == *invocation =>
-        {
-            Some(entry.oplog_index)
-        }
-        _ => None,
-    })
-}
-
-fn after_return_settled(
-    oplog: &[PublicOplogEntryWithIndex],
-    invocation: &golem_common::model::InvocationId,
-) -> Vec<OplogIndex> {
-    oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationSettled(settled)
-                    if settled.invocation_id == *invocation
-            )
-        })
-        .map(|entry| entry.oplog_index)
-        .collect()
-}
-
-/// The `Start`s of the tool entity invocations in `oplog`.
-fn after_return_tool_starts(oplog: &[PublicOplogEntryWithIndex]) -> Vec<OplogIndex> {
-    oplog
-        .iter()
-        .filter(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::Start(parameters)
-                    if parameters.function_name == "golem::entity::invoke"
-            ) && matches!(
-                &entry.attribution,
-                PublicOplogEntryAttribution::Entity(entity)
-                    if entity.invocation.entity.kind == PublicAgentEntityKind::Tool
-            )
-        })
-        .map(|entry| entry.oplog_index)
-        .collect()
-}

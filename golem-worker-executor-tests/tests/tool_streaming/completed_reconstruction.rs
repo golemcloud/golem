@@ -19,10 +19,10 @@
 use super::support::{
     ATTACHMENT_PRESSURE_TEST_PERMIT, CALLER_AGENT_TYPE, ELECTION_PENDING_WINDOW, ENTITY_INVOKE_FN,
     IDEMPOTENCY_KEY_FN, RESTART_CALL_TIMEOUT, RustProviderFixture, StreamEvidence,
-    TOOL_OUTPUT_WRITE_FN, assert_evidence, assert_no_active_tool_work,
-    assert_no_transient_stream_identity, configure_attachment_pool, fast_retry, is_start_of,
-    provider_and_caller_env, reach_awaiting_promise, wait_for_active_tool_operations,
-    wait_for_completed_entity_terminal,
+    TOOL_OUTPUT_WRITE_FN, after_return_finished, after_return_settled, after_return_tool_starts,
+    assert_evidence, assert_no_active_tool_work, assert_no_transient_stream_identity,
+    configure_attachment_pool, fast_retry, is_start_of, provider_and_caller_env,
+    reach_awaiting_promise, wait_for_active_tool_operations, wait_for_completed_entity_terminal,
 };
 use super::*;
 use crate::active_agents::{ComponentLoadGate, GatedComponentService};
