@@ -289,6 +289,171 @@ async fn every_control_records_its_requester_before_its_effect_across_a_restart(
     Ok(())
 }
 
+/// A fork between a `Control` and its effect, and a fork at a `Revert`, recovers, and every effect
+/// in the copied oplog has its record before it.
+#[test]
+#[tracing::instrument]
+#[timeout("6m")]
+async fn a_fork_at_each_record_boundary_recovers_with_every_effect_after_its_record(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_counters")] agent_counters: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = crate::fork::start_with_local_resume(deps, &context, false).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_counters)
+        .store()
+        .await?;
+    let agent = agent_key!("Counter", "fork-records");
+    let worker_id = executor.start_agent(&component.id, agent.clone()).await?;
+    let as_alice = executor.as_requester(alice());
+    let as_bob = executor.as_requester(bob());
+
+    // Count 1, then a call that counts 2 while bob cancels a queued call.
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+    let call = start_long_call(&executor, &component, &agent, &worker_id, 3_000).await?;
+    let queued_key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(&component, &agent, &queued_key, "increment", data_value!())
+        .await?;
+    let queued = executor
+        .external_invocation_key(&worker_id.agent_id, &queued_key, "increment")
+        .await?;
+    assert!(as_bob.cancel_invocation(&worker_id, &queued).await?);
+    assert_eq!(call.await??, 2);
+
+    // A call that counts 3, interrupted by alice and finished after bob's resume.
+    let call = start_long_call(&executor, &component, &agent, &worker_id, 3_000).await?;
+    as_alice.interrupt(&worker_id).await?;
+    assert!(call.await?.is_err());
+    as_bob.resume(&worker_id, false).await?;
+    executor
+        .wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(30))
+        .await?;
+    assert_eq!(count(&executor, &component, &agent).await?, 3);
+
+    // Alice reverts a fourth increment.
+    executor
+        .invoke_and_await_agent(&component, &agent, "increment", data_value!())
+        .await?;
+    as_alice
+        .revert(
+            &worker_id,
+            RevertWorkerTarget::RevertLastInvocations(
+                golem_common::model::agent::RevertLastInvocations {
+                    number_of_invocations: 1,
+                },
+            ),
+        )
+        .await?;
+
+    let oplog = executor.stored_oplog(&worker_id.agent_id).await;
+    let records = controls(&oplog);
+    let record_of = |is_action: fn(&ControlAction) -> bool| {
+        records
+            .iter()
+            .find(|(_, _, action)| is_action(action))
+            .map(|(position, _, _)| *position)
+            .expect("a record")
+    };
+    let cancel = record_of(|action| matches!(action, ControlAction::CancelInvocation(_)));
+    let interrupt = record_of(is_interrupt);
+    assert!(
+        matches!(
+            &oplog[cancel + 1],
+            OplogEntry::CancelPendingInvocation { .. }
+        ),
+        "the cancel's effect follows its record"
+    );
+    assert!(
+        positions(&oplog, |entry| matches!(
+            entry,
+            OplogEntry::Interrupted { .. }
+        ))
+        .iter()
+        .any(|effect| *effect > interrupt),
+        "the interrupt's effect follows its record"
+    );
+    let revert = positions(&oplog, |entry| matches!(entry, OplogEntry::Revert { .. }))[0];
+
+    // The running call finishes in each fork, and a fork cancels the calls that are still queued
+    // at its cut: the fork at the cancel's record counts 2, the others 3.
+    for (name, position, expected) in [
+        ("cancel", cancel, 2),
+        ("interrupt", interrupt, 3),
+        ("revert", revert, 3),
+    ] {
+        let fork = executor
+            .fork_worker(&worker_id, OplogIndex::from_u64(position as u64 + 1))
+            .await?;
+        let counted = crate::agent::invoke_and_await_agent_by_id(
+            &executor,
+            &component,
+            &fork,
+            None,
+            "count",
+            data_value!(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the fork at the {name} does not recover: {error:?}"))
+        .into_typed::<u32>()?;
+        assert_eq!(counted, expected, "the fork at the {name}");
+
+        let forked = executor.stored_oplog(&fork.agent_id).await;
+        let copied = &forked[..=position];
+        assert_eq!(
+            std::mem::discriminant(&copied[position]),
+            std::mem::discriminant(&oplog[position]),
+            "the fork at the {name} copies the oplog up to the cut"
+        );
+        let copied_records = controls(copied);
+        for (effect, is_action) in [
+            (
+                positions(copied, |entry| {
+                    matches!(entry, OplogEntry::Interrupted { .. })
+                }),
+                is_interrupt as fn(&ControlAction) -> bool,
+            ),
+            (
+                positions(copied, |entry| {
+                    matches!(entry, OplogEntry::CancelPendingInvocation { .. })
+                }),
+                |action: &ControlAction| matches!(action, ControlAction::CancelInvocation(_)),
+            ),
+        ] {
+            for effect in effect {
+                assert!(
+                    copied_records
+                        .iter()
+                        .any(|(index, _, action)| *index < effect && is_action(action)),
+                    "the fork at the {name}: the effect at {effect} has no record before it"
+                );
+            }
+        }
+        let copied_reverts = copied
+            .iter()
+            .filter_map(|entry| match entry {
+                OplogEntry::Revert { requester, .. } => Some((**requester).clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            copied_reverts,
+            if name == "revert" {
+                vec![alice()]
+            } else {
+                vec![]
+            },
+            "the fork at the {name}"
+        );
+    }
+    Ok(())
+}
+
 /// Refused and ignored controls write no record.
 #[test]
 #[tracing::instrument]
