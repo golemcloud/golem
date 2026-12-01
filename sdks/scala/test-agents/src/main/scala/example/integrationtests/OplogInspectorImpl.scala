@@ -110,7 +110,6 @@ final class OplogInspectorImpl(@unused private val name: String) extends OplogIn
       case OplogApi.OplogEntry.Error(p)   =>
         s"ERROR @ $ts kind=${p.kind} '${p.error}' retryFrom=${p.retryFrom}"
       case OplogApi.OplogEntry.RecoverySucceeded(t)      => s"RECOVERY_SUCCEEDED @ ${t.seconds}s"
-      case OplogApi.OplogEntry.Jump(p)                   => s"JUMP @ $ts range=[${p.jump.start},${p.jump.end}]"
       case OplogApi.OplogEntry.Interrupted(t)            => s"INTERRUPTED @ ${t.seconds}s"
       case OplogApi.OplogEntry.Exited(t)                 => s"EXITED @ ${t.seconds}s"
       case OplogApi.OplogEntry.SetRetryPolicy(p)         => s"SET_RETRY_POLICY @ $ts name=${p.name}"

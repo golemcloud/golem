@@ -3695,13 +3695,19 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
     let (executor, worker, faults) = setup(last_unique_id, deps, component).await?;
     let key = golem_common::model::InvocationId(uuid::Uuid::new_v4());
     let context = InvocationContextStack::fresh();
-    // Make the actor-owned invocation prefix fall inside the later Jump, forcing checkpoint
-    // fallback while leaving the invocation's completion itself in retained history.
+    // Drop the prefix at the cached status index to force checkpoint fallback. Keep the
+    // invocation's start and finish in the retained history.
     let invalidated_prefix = worker
         .add_and_commit_oplog(OplogEntry::grow_memory(1))
         .await?;
     worker
-        .add_and_commit_oplog(OplogEntry::AgentInvocationStarted {
+        .add_to_oplog(OplogEntry::revert(OplogRegion {
+            start: invalidated_prefix,
+            end: invalidated_prefix,
+        }))
+        .await?;
+    worker
+        .add_to_oplog(OplogEntry::AgentInvocationStarted {
             timestamp: Timestamp::now_utc(),
             invocation_id: key,
             operation: Box::new(InvocationRequestOperation::AgentMethod {
@@ -3725,18 +3731,6 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
                 scope_card_id: None,
             }),
         })
-        .await?;
-    worker
-        .add_and_commit_oplog(OplogEntry::grow_memory(37))
-        .await?;
-    worker
-        .add_to_oplog(OplogEntry::jump(
-            None,
-            OplogRegion {
-                start: invalidated_prefix,
-                end: invalidated_prefix.next(),
-            },
-        ))
         .await?;
     let result = AgentInvocationResult::AgentMethod {
         output: data_value!(7u32).value().clone(),
@@ -3832,7 +3826,7 @@ async fn pending_failure_waits_for_completion_projection_without_blocking_succes
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]
-async fn jump_projection_finishes_without_its_producer(
+async fn revert_projection_finishes_without_its_producer(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
@@ -3894,15 +3888,12 @@ async fn jump_projection_finishes_without_its_producer(
             })
             .await?;
         worker.add_to_oplog(OplogEntry::grow_memory(23)).await?;
-        let jump_index = worker.oplog().current_oplog_index().await.next();
+        let revert_index = worker.oplog().current_oplog_index().await.next();
         worker
-            .add_to_oplog(OplogEntry::jump(
-                None,
-                OplogRegion {
-                    start: discarded,
-                    end: jump_index,
-                },
-            ))
+            .add_to_oplog(OplogEntry::revert(OplogRegion {
+                start: discarded,
+                end: revert_index.previous(),
+            }))
             .await?;
         // The checkpoint lookup is inside actor-owned reconstruction, after the commit receipt.
         let repair = faults.pause_next("read_cached_status");
@@ -3938,7 +3929,7 @@ async fn jump_projection_finishes_without_its_producer(
         assert!(!status.is_finished(), "status read bypassed reconstruction");
         repair.release();
         let status = tokio::time::timeout(Duration::from_secs(20), status).await??;
-        assert_eq!(status.oplog_idx, jump_index);
+        assert_eq!(status.oplog_idx, revert_index);
         assert_eq!(
             status.total_linear_memory_size,
             before.total_linear_memory_size
@@ -3955,7 +3946,7 @@ async fn jump_projection_finishes_without_its_producer(
                 .get_last_index(&owned, AgentMode::Durable)
                 .await
                 .unwrap(),
-            jump_index
+            revert_index
         );
         worker
             .commit_oplog_and_update_state(CommitLevel::Always)
@@ -3981,7 +3972,7 @@ async fn jump_projection_finishes_without_its_producer(
 #[test]
 #[timeout("4m")]
 #[tracing::instrument]
-async fn failure_handler_status_read_follows_concurrent_jump(
+async fn failure_handler_status_read_follows_concurrent_revert(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_counters")] component: &PrecompiledComponent,
@@ -4009,7 +4000,7 @@ async fn failure_handler_status_read_follows_concurrent_jump(
         .component_dep(&context.default_environment_id, component)
         .store()
         .await?;
-    let name = agent_key!("FailingCounter", "failure-status-jump");
+    let name = agent_key!("FailingCounter", "failure-status-revert");
     let id = executor.start_agent(&component.id, name.clone()).await?;
     executor
         .invoke_and_await_agent(&component, &name, "add", data_value!(5u64))
@@ -4031,23 +4022,20 @@ async fn failure_handler_status_read_follows_concurrent_jump(
                 worker.oplog().read(error_index).await.unwrap(),
                 OplogEntry::Error { .. }
             ));
-            let jump_index = worker
-                .add_to_oplog(OplogEntry::jump(
-                    None,
-                    OplogRegion {
-                        start: error_index,
-                        end: error_index.next(),
-                    },
-                ))
+            let revert_index = worker
+                .add_to_oplog(OplogEntry::revert(OplogRegion {
+                    start: error_index,
+                    end: error_index,
+                }))
                 .await?;
             // Polling enqueues this commit while the failure handler is still waiting on its
-            // prior commit. Thus the Jump is ahead of the handler's second FIFO status read.
-            let mut jump = Box::pin(worker.commit_oplog_and_update_state(CommitLevel::Always));
-            assert!(poll!(jump.as_mut()).is_pending());
+            // prior commit. Thus the Revert is ahead of the handler's second FIFO status read.
+            let mut revert = Box::pin(worker.commit_oplog_and_update_state(CommitLevel::Always));
+            assert!(poll!(revert.as_mut()).is_pending());
             failure_fold.release();
-            jump.await?;
+            revert.await?;
             let status = worker.get_last_known_status().await;
-            assert_eq!(status.oplog_idx, jump_index);
+            assert_eq!(status.oplog_idx, revert_index);
             assert!(status.skipped_regions.is_in_deleted_region(error_index));
             Ok::<_, anyhow::Error>(())
         }

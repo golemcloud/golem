@@ -790,8 +790,8 @@ pub(crate) async fn skipped_regions_at(
     Ok(skipped_regions(&entries))
 }
 
-/// The entries from `first` to the horizon of `reader` that the region fold reads: the jumps,
-/// the reverts and the update entries, and the manual update invocations when
+/// The entries from `first` to the horizon of `reader` that the region fold reads: the reverts,
+/// the update entries, and the manual update invocations when
 /// `manual_admissions` is true.
 pub(super) async fn read_region_entries(
     reader: &StatusOplogReader<'_>,
@@ -811,8 +811,7 @@ pub(super) async fn read_region_entries(
         regions.extend(entries.into_iter().filter(|(_, entry)| {
             matches!(
                 entry,
-                OplogEntry::Jump { .. }
-                    | OplogEntry::Revert { .. }
+                OplogEntry::Revert { .. }
                     | OplogEntry::PendingUpdate { .. }
                     | OplogEntry::SuccessfulUpdate { .. }
                     | OplogEntry::FailedUpdate { .. }

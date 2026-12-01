@@ -39,7 +39,7 @@ use crate::model::oplog::public_oplog_entry::{
     CardTransferStartedParams, CardTransferredParams, CommittedRemoteTransactionParams,
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
-    InterruptedParams, JumpParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
+    InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
     PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
     RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
     SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
@@ -1892,20 +1892,6 @@ fn agent_invocation_settled_is_a_hint_and_roundtrips() {
         panic!("expected non-Create projection");
     };
     assert_eq!(raw, entry);
-}
-
-#[test]
-fn jump_serialization_poem_serde_equivalence() {
-    let entry = PublicOplogEntry::Jump(JumpParams {
-        timestamp: Timestamp::now_utc().rounded(),
-        jump: OplogRegion {
-            start: OplogIndex::from_u64(1),
-            end: OplogIndex::from_u64(2),
-        },
-    });
-    let serialized = entry.to_json_string();
-    let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();
-    assert_eq!(entry, deserialized);
 }
 
 #[test]
@@ -3956,14 +3942,10 @@ mod scope_projection {
             ),
             (
                 12,
-                OplogEntry::Jump {
-                    timestamp: Timestamp::now_utc(),
-                    entity_parent_start_index: None,
-                    jump: OplogRegion {
-                        start: idx(11),
-                        end: idx(12),
-                    },
-                },
+                OplogEntry::revert(OplogRegion {
+                    start: idx(11),
+                    end: idx(11),
+                }),
             ),
             (
                 13,

@@ -298,7 +298,6 @@ fn without_installation_parameters(mut entry: PublicOplogEntry) -> PublicOplogEn
         | PublicOplogEntry::GrowMemory(_)
         | PublicOplogEntry::HostStreamFrame(_)
         | PublicOplogEntry::Interrupted(_)
-        | PublicOplogEntry::Jump(_)
         | PublicOplogEntry::Log(_)
         | PublicOplogEntry::MemorySizeReconciled(_)
         | PublicOplogEntry::PendingAgentInvocation(_)

@@ -100,8 +100,8 @@ pub(super) fn connect_start(
             }
             PublicOplogEntry::Cancelled(_)
             | PublicOplogEntry::CompletionDiscarded(_)
-            | PublicOplogEntry::Jump(_) => {
-                anyhow::bail!("no fabricated terminal or replay jump: {entry:?}")
+            | PublicOplogEntry::Revert(_) => {
+                anyhow::bail!("no fabricated terminal or revert: {entry:?}")
             }
             _ => {}
         }

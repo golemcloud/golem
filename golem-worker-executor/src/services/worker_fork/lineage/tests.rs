@@ -268,15 +268,11 @@ async fn revert_marker_requires_adjacent_matching_revert() {
 }
 
 #[test]
-async fn bare_revert_and_guest_jump_remain_valid_lineage_history() {
+async fn bare_revert_remains_valid_lineage_history() {
     let identity = owner("source");
     let fingerprint = AgentFingerprint(uuid::Uuid::from_u128(37));
     let fixture = ServiceFixture::new(&identity, fingerprint).await;
-    fixture
-        .oplog
-        .add(OplogEntry::jump(None, OplogRegion::from_range(2..=2)))
-        .await
-        .unwrap();
+    fixture.oplog.add(OplogEntry::grow_memory(1)).await.unwrap();
     fixture
         .oplog
         .add(OplogEntry::revert(OplogRegion::from_range(2..=2)))
