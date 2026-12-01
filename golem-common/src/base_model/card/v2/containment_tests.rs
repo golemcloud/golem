@@ -161,7 +161,7 @@ impl World {
     }
 
     /// The canonical ID of the promise that agent `n` created at oplog index `index`.
-    fn promise(&self, n: usize, index: u64) -> String {
+    pub(super) fn promise(&self, n: usize, index: u64) -> String {
         PromiseId {
             agent_id: self.agents[n].id,
             fingerprint: self.agents[n].fingerprint,
@@ -514,6 +514,26 @@ fn placeholders_are_kept_or_resolved_for_one_principal() {
         format!("filesystem({s}) @ {s} : read : /data/**")
     );
     assert!(grant.contains(&narrowed, &w));
+    for (text, pair, owner) in [
+        (source, w.agent_pair(0), s.clone()),
+        (
+            "filesystem(?env) @ * : read : /data/**",
+            w.agent_pair(1),
+            "/acme/customer-1/-/shop/prod".to_string(),
+        ),
+        (
+            "principal-secret({ self }) @ * : hold : tokens.*",
+            w.tool_pair(SHOP_STAGING, "pdf"),
+            "/acme/customer-1/-/shop/staging/pdf".to_string(),
+        ),
+    ] {
+        let narrowed = w.grant(text).narrow_for(&pair, &w).unwrap();
+        assert_eq!(narrowed.owner().to_string(), owner);
+        let json = serde_json::to_string(&narrowed).unwrap();
+        assert_eq!(serde_json::from_str::<Grant>(&json).unwrap(), narrowed);
+        let bytes = desert_rust::serialize_to_byte_vec(&narrowed).unwrap();
+        assert_eq!(desert_rust::deserialize::<Grant>(&bytes).unwrap(), narrowed);
+    }
     assert!(matches!(
         grant.narrow_for(&w.account_pair(0), &w),
         Err(ContainmentError::PlaceholderHasNoValue)

@@ -968,13 +968,15 @@ fn decoders_enforce_the_catalog() {
 fn agent_and_tool_resources_are_validated_for_each_verb() {
     use crate::base_model::authority::Class;
     for class in [Class::Agent, Class::Tool] {
-        for verb in class.verbs() {
+        let names = class.verbs().into_iter().map(|verb| verb.name());
+        for verb in names.chain(["*"]) {
             let selects = matches!(
-                (class, verb.name()),
+                (class, verb),
                 (Class::Agent, "invoke" | "create") | (Class::Tool, "invoke")
             );
-            for (resource, ok) in [("*", true), ("render", selects), ("", !selects)] {
-                let text = format!("{}(?env) @ * : {} : {resource}", class.name(), verb.name());
+            let named = verb != "*";
+            for (resource, ok) in [("*", true), ("render", selects), ("", named && !selects)] {
+                let text = format!("{}(?env) @ * : {verb} : {resource}", class.name());
                 let text = text.trim_end();
                 match text.parse::<Grant>() {
                     Ok(grant) => {
@@ -1010,5 +1012,52 @@ fn grant_new_refuses_an_empty_recipient_set() {
     for recipient in [Recipient::Any, "?agent".parse().unwrap()] {
         let grant = grant(recipient.clone()).unwrap();
         assert_eq!(grant.recipient(), &recipient);
+    }
+}
+
+#[test]
+fn grants_from_new_decode_or_new_refuses() {
+    use crate::base_model::authority::{
+        CardVerb, Class, EntityIdText, InvocationVerb, ToolVerb, Verb,
+    };
+    let invocation = "01890a5d-ac96-774b-bcce-b302099a8057";
+    for (class, owner, verb, valid) in [
+        (
+            Class::Card,
+            OwnerPattern::Entity(EntityIdText("wh_0123".into())),
+            Some(Verb::Card(CardVerb::Inspect)),
+            false,
+        ),
+        (
+            Class::Invocation,
+            OwnerPattern::Entity(EntityIdText("not-an-invocation".into())),
+            Some(Verb::Invocation(InvocationVerb::Read)),
+            false,
+        ),
+        (Class::Tool, OwnerPattern::ToolField(vec![]), None, false),
+        (
+            Class::Invocation,
+            OwnerPattern::Entity(EntityIdText(invocation.into())),
+            Some(Verb::Invocation(InvocationVerb::Read)),
+            true,
+        ),
+        (
+            Class::Tool,
+            OwnerPattern::ToolField(vec!["tools".into(), "search".into()]),
+            Some(Verb::Tool(ToolVerb::Invoke)),
+            true,
+        ),
+    ] {
+        let label = format!("{class:?} {owner:?}");
+        match Grant::new(class, owner, Recipient::Any, verb, ResourcePattern::Any) {
+            Ok(grant) => {
+                assert!(valid, "{label}");
+                assert_json_and_binary_round_trip(&grant);
+            }
+            Err(error) => assert!(
+                !valid && matches!(error, ParseError::InvalidOwner(_)),
+                "{label}: {error}"
+            ),
+        }
     }
 }

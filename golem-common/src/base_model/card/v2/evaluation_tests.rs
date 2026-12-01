@@ -17,7 +17,7 @@ use super::*;
 use crate::base_model::account::AccountId;
 use crate::base_model::account_path::AccountPath;
 use crate::base_model::agent::AgentTypeName;
-use crate::base_model::authority::{CardTokenId, Class, SessionRef, Verb};
+use crate::base_model::authority::{CardTokenId, Class, EntityIdText, SessionRef, Verb};
 use crate::base_model::caller::{GolemSubject, Pair};
 use crate::base_model::card::{
     CanonicalToolFlag, CanonicalToolPattern, NetworkResourcePattern, ToolIdentifier,
@@ -1174,6 +1174,115 @@ fn revoke_reaches_the_named_card_and_its_descendants() {
         decide(&named_text, "revoke", &id(504)),
         Err(Refusal::Error(EvaluationError::Observation(_)))
     ));
+}
+
+#[test]
+fn each_target_kind_becomes_an_exact_owner_that_its_grant_covers() {
+    let w = world();
+    let me = w.account_pair(0);
+    let invocation = Uuid::from_u128(0x1_0000_0000_0000_4000_8000_0000_0001).to_string();
+    let promise = w.promise(0, 12);
+    let card_id = CardId::Stored(Uuid::from_u128(900)).to_string();
+    let entity = |id: &str| PartTarget::Entity(EntityIdText(id.into()));
+    let cases = [
+        (
+            "account(/) @ * : view-installation :".to_string(),
+            Class::Account,
+            "view-installation",
+            PartTarget::Account(AccountPath::root()),
+            "",
+        ),
+        (
+            "secret(/acme/customer-1/-/shop/prod) @ * : reveal : *".to_string(),
+            Class::Secret,
+            "reveal",
+            PartTarget::Environment(w.place(SHOP_PROD)),
+            "api.key",
+        ),
+        (
+            format!("agent({}) @ * : invoke : *", w.id(1)),
+            Class::Agent,
+            "invoke",
+            w.agent_target(1),
+            "answer",
+        ),
+        (
+            "tool(/acme/customer-1/-/shop/prod/git) @ * : invoke : *".to_string(),
+            Class::Tool,
+            "invoke",
+            PartTarget::Tool {
+                environment: w.place(SHOP_PROD),
+                tool_name: ToolName::try_from("git").unwrap(),
+            },
+            "status",
+        ),
+        (
+            format!("invocation({invocation}) @ * : read :"),
+            Class::Invocation,
+            "read",
+            entity(&invocation),
+            "",
+        ),
+        (
+            format!("promise({promise}) @ * : send :"),
+            Class::Promise,
+            "send",
+            entity(&promise),
+            "",
+        ),
+        (
+            "webhook(wh-1) @ * : send :".to_string(),
+            Class::Webhook,
+            "send",
+            entity("wh-1"),
+            "",
+        ),
+        (
+            "artifact(art-1) @ * : read :".to_string(),
+            Class::Artifact,
+            "read",
+            entity("art-1"),
+            "",
+        ),
+        (
+            "package(pkg-1) @ * : read :".to_string(),
+            Class::Package,
+            "read",
+            entity("pkg-1"),
+            "",
+        ),
+        (
+            format!("card({card_id}) @ * : inspect : {card_id}"),
+            Class::Card,
+            "inspect",
+            entity(&card_id),
+            card_id.as_str(),
+        ),
+    ];
+    for (grant, class, name, target, requested) in cases {
+        let card = w.card(1, &[&grant], &[]);
+        let part = [Part {
+            verb: verb(class, name),
+            target,
+            resource: resource(class, requested),
+        }];
+        let facts = Facts::of(&w);
+        assert!(
+            matches!(
+                run(
+                    &w,
+                    &facts,
+                    Some(&me),
+                    &[wallet(&card)],
+                    &[],
+                    &part,
+                    request(None)
+                ),
+                Evaluation::Allow(_)
+            ),
+            "{grant}"
+        );
+    }
 }
 
 #[test]
