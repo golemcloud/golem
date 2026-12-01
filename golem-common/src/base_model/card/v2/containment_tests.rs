@@ -21,7 +21,7 @@ use crate::base_model::authority::{Class, EntityIdText};
 use crate::base_model::caller::{GolemSubject, Pair};
 use crate::base_model::environment::{EnvironmentId, EnvironmentName};
 use crate::base_model::tool::ToolName;
-use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
+use crate::base_model::{AgentFingerprint, AgentId, OplogIndex, PromiseId, Timestamp};
 use proptest::prelude::*;
 use std::time::Duration;
 use test_r::test;
@@ -43,7 +43,7 @@ struct World {
     accounts: Vec<(AccountId, &'static str)>,
     environments: Vec<(EnvironmentId, &'static str, &'static str, &'static str)>,
     agents: Vec<Agent>,
-    entities: Vec<(Class, &'static str, EntityOwner)>,
+    entities: Vec<(Class, String, EntityOwner)>,
 }
 
 impl Directory for World {
@@ -105,7 +105,7 @@ fn world() -> World {
         application: ApplicationName(application.into()),
         environment: EnvironmentName(environment.into()),
     };
-    World {
+    let mut world = World {
         accounts: vec![
             (AccountId(Uuid::from_u128(1)), "/acme/customer-1"),
             (AccountId(Uuid::from_u128(2)), "/acme/ci"),
@@ -138,24 +138,36 @@ fn world() -> World {
             agent(4, BILLING_PROD, "Worker"),
             agent(5, TEAM_SHOP_PROD, "Support"),
         ],
-        entities: vec![
-            (
-                Class::Card,
-                "promise-123",
-                EntityOwner::Environment(place("/acme/customer-1", "shop", "prod")),
-            ),
-            (
-                Class::Card,
-                "promise-456",
-                EntityOwner::Environment(place("/acme/customer-1", "billing", "prod")),
-            ),
-        ],
-    }
+        entities: vec![],
+    };
+    world.entities = vec![
+        (
+            Class::Card,
+            world.promise(0, 12),
+            EntityOwner::Environment(place("/acme/customer-1", "shop", "prod")),
+        ),
+        (
+            Class::Card,
+            world.promise(3, 45),
+            EntityOwner::Environment(place("/acme/customer-1", "billing", "prod")),
+        ),
+    ];
+    world
 }
 
 impl World {
     fn id(&self, n: usize) -> String {
         self.agents[n].id.to_string()
+    }
+
+    /// The canonical ID of the promise that agent `n` created at oplog index `index`.
+    fn promise(&self, n: usize, index: u64) -> String {
+        PromiseId {
+            agent_id: self.agents[n].id,
+            fingerprint: self.agents[n].fingerprint,
+            oplog_idx: OplogIndex::from_u64(index),
+        }
+        .to_string()
     }
 
     fn agent_pair(&self, n: usize) -> Pair {
@@ -883,19 +895,23 @@ fn secret_classes_stay_separate() {
 fn entity_owners_follow_their_owner() {
     let w = world();
     let s = w.id(0);
+    let shop = w.promise(0, 12);
+    let billing = w.promise(3, 45);
+    let unknown = w.promise(1, 78);
     let install =
         |owner: &str, recipient: &str| format!("card({owner}) @ {recipient} : install : *");
-    assert!(w.contains(&install("?env", "*"), &install("promise-123", &s)));
-    assert!(!w.contains(&install("?env", "*"), &install("promise-456", &s)));
-    assert!(!w.contains(&install("?env", "*"), &install("promise-789", &s)));
+    assert!(w.contains(&install("?env", "*"), &install(&shop, &s)));
+    assert!(!w.contains(&install("?env", "*"), &install(&billing, &s)));
+    assert!(!w.contains(&install("?env", "*"), &install(&unknown, &s)));
     assert!(w.contains(
         &install("/acme/customer-1/-/shop/prod", "*"),
-        &install("promise-123", "*")
+        &install(&shop, "*")
     ));
-    assert!(w.contains(&install("/acme/**", "*"), &install("promise-456", "*")));
-    assert!(!w.contains(&install("/acme/ci", "*"), &install("promise-123", "*")));
-    assert!(w.contains(&install("promise-123", "*"), &install("promise-123", &s)));
-    assert!(!w.contains(&install("promise-123", "*"), &install("?env", &s)));
+    assert!(w.contains(&install("/acme/**", "*"), &install(&billing, "*")));
+    assert!(!w.contains(&install("/acme/ci", "*"), &install(&shop, "*")));
+    assert!(w.contains(&install(&shop, "*"), &install(&shop, &s)));
+    assert!(!w.contains(&install(&shop, "*"), &install(&billing, &s)));
+    assert!(!w.contains(&install(&shop, "*"), &install("?env", &s)));
 }
 
 /// The generated cases use the filesystem class over five agents. The oracle below decides
