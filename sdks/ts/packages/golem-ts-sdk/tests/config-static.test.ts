@@ -176,6 +176,78 @@ describe('static config', () => {
   it.each([
     [
       'Zod',
+      () => {
+        const Node: z.ZodType = z.lazy(() =>
+          z.object({ count: s.u32(), label: z.string().min(3), children: z.array(Node) }),
+        );
+        return Node;
+      },
+    ],
+    [
+      'Zod 3',
+      () => {
+        const Node: z3.ZodType = z3.lazy(() =>
+          z3.object({ count: s.u32() as any, label: z3.string().min(3), children: z3.array(Node) }),
+        );
+        return Node;
+      },
+    ],
+    [
+      'Valibot',
+      () => {
+        const Node: any = valibot.lazy(() =>
+          valibot.object({
+            count: s.u32(),
+            label: valibot.pipe(valibot.string(), valibot.minLength(3)),
+            children: valibot.array(Node),
+          }),
+        );
+        return Node;
+      },
+    ],
+  ] as const)('%s validates recursive defaults containing SDK markers', (_, schema) => {
+    const Node = schema();
+    const child = { count: 2, label: 'child', children: [] };
+    const data = { count: 1, label: 'root', children: [child] };
+    const [declaration] = compileConfig({ node: s.default(Node, data) });
+    expect(declaration.codec.fromValue(declaration.defaultValue!)).toEqual(data);
+    expect(() =>
+      compileConfig({
+        node: s.default(Node, { ...data, children: [{ ...child, label: 'x' }] }),
+      }),
+    ).toThrow(/Invalid static config default/);
+  });
+
+  it('retains inner and lazy-wrapper Valibot checks on static defaults', () => {
+    let calls = 0;
+    const scalar = valibot.pipe(
+      valibot.lazy(() => valibot.string()),
+      valibot.check(() => ++calls === 1),
+    );
+    const [scalarDeclaration] = compileConfig({ value: s.default(scalar, 'ready') });
+    expect(scalarDeclaration.codec.fromValue(scalarDeclaration.defaultValue!)).toBe('ready');
+
+    const schema = valibot.pipe(
+      valibot.lazy(() =>
+        valibot.pipe(
+          valibot.object({ count: s.u32() }),
+          valibot.check((value) => value.count < 20),
+        ),
+      ),
+      valibot.check((value) => value.count > 10),
+    );
+    const [declaration] = compileConfig({ value: s.default(schema, { count: 11 }) });
+    expect(declaration.codec.fromValue(declaration.defaultValue!)).toEqual({ count: 11 });
+    for (const count of [1, 21]) {
+      expect(() => compileConfig({ value: s.default(schema, { count }) })).toThrow(
+        /Invalid static config default/,
+      );
+    }
+  });
+
+  it.each([
+    [
+      'Zod',
       () =>
         z.discriminatedUnion('delivery_kind', [
           z.object({ delivery_kind: z.literal('mail'), address: z.string() }),

@@ -186,7 +186,15 @@ const valibotWalker: SchemaWalker = (schema, recurse, context): SchemaCodec => {
     // object and closes to a `ref`. The getter ignores its input for recursive
     // definitions, so we pass `undefined`.
     if (typeof getter !== 'function') throw new Error('Valibot lazy schema has no getter thunk');
-    return recurse(getter(undefined));
+    const codec = recurse(getter(undefined));
+    if (!validateContainer || !codec.validateConfigContainer) return codec;
+    return {
+      ...codec,
+      validateConfigContainer: (value) => {
+        codec.validateConfigContainer!(value);
+        validateContainer(value);
+      },
+    };
   }
 
   if (OPTIONAL.has(kind)) {

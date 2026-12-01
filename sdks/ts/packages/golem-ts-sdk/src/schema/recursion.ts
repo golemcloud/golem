@@ -152,6 +152,7 @@ function makeRefCodec(typeId: TypeId, getFinal: () => SchemaCodec | undefined): 
   };
   return {
     graph: { defs: new Map(), root: t.ref(typeId) },
+    resolveRef: resolve,
     toValue: (value) => resolve().toValue(value),
     fromValue: (sv) => resolve().fromValue(sv),
   };

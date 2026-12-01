@@ -90,6 +90,8 @@ export interface SchemaCodec {
   readonly invocationDirect?: DirectSchemaCodec;
   /** Source validator retained for metadata literals whose constraints are not representable in WIT. */
   readonly sourceSchema?: StandardSchemaV1;
+  /** Late-bound target of a recursive reference, available after compilation. */
+  readonly resolveRef?: () => SchemaCodec;
   /** Native container checks, without parsing structural children that may be SDK markers. */
   readonly validateConfigContainer?: (value: unknown) => void;
   /** Portable canonical JSON default, exported as metadata, never applied by the codec. */
@@ -737,6 +739,7 @@ function freezeCodec(
   if (seenCodecs.has(codec)) return;
   seenCodecs.add(codec);
 
+  if (codec.resolveRef) freezeCodec(codec.resolveRef(), seenCodecs, seenGraphValues);
   freezeSchemaValue(codec.graph, seenGraphValues);
   if (codec.tupleItems) {
     codec.tupleItems.forEach((item) => freezeCodec(item, seenCodecs, seenGraphValues));

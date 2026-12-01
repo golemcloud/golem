@@ -218,7 +218,9 @@ function buildLeafDeclaration(
 }
 
 function validateConfigDefault(codec: SchemaCodec, value: SchemaValue): void {
-  if (value.tag === 'option' && codec.optionInner) {
+  if (codec.resolveRef) {
+    validateConfigDefault(codec.resolveRef(), value);
+  } else if (value.tag === 'option' && codec.optionInner) {
     if (value.value) validateConfigDefault(codec.optionInner, value.value);
   } else if (value.tag === 'record' && codec.fields) {
     codec.fields.forEach((field, index) => validateConfigDefault(field.codec, value.fields[index]));
