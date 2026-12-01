@@ -40,18 +40,16 @@
 //! Fire delay is `observed - scheduled`. The driver sets the due time, and
 //! the target agent stamps the fire. On the faulted executor, both the due
 //! check and the stamp use the skewed clock. This can hide the delay that
-//! the skew adds, even though the report still shows other delays.
+//! the skew adds. The scenario's separate `ScheduleFireReport` can show delay
+//! at recovery: actions still pending at clock correction can fire with a
+//! corrected stamp.
 //!
-//! The report checks the clock offset and can show delay at recovery:
-//!
-//! * **The oplog probe.** Each [`ClockProbe`] subtracts the driver's time before
-//!   the call from the executor's oplog timestamp. This estimates the offset
-//!   relative to the driver and includes the elapsed time before the stamp.
-//!   The report uses readable fault-window probes. It subtracts the control
-//!   median from the faulted median and compares the difference with the
-//!   configured offset and tolerance. It uses zero for a missing control median.
-//! * **The recovery edge.** Actions still pending at clock correction can
-//!   fire with a corrected stamp, which can expose the delay.
+//! [`SkewReport`] checks the measured clock offset and reports quota latency.
+//! It uses readable fault-window probes. Without a faulted median it reports
+//! [`SkewViolation::ClockNeverMoved`] without comparing offsets. Otherwise it
+//! subtracts the control median, or zero if that median is missing, from the
+//! faulted median and checks the difference against the configured offset and
+//! tolerance.
 //!
 //! ## What the two findings mean, and which of them fails a run
 //!
@@ -421,13 +419,12 @@ fn findings(report: &SkewReport) -> Vec<SkewFinding> {
 
 /// Takes one clock reading against a quota agent.
 ///
-/// Reads the agent's last oplog index, notes the driver's clock, invokes the
-/// agent's `count` method, then reads the first new oplog entry's timestamp.
-/// Subtracts the driver's reading from the executor's timestamp. The result
-/// estimates the offset relative to the driver and includes the elapsed time
-/// before the stamp. The report uses readable fault-window probes. It subtracts
-/// the control median from the faulted median and compares the difference with
-/// the configured offset and tolerance. It uses zero for a missing control median.
+/// Saves the agent's last oplog index, samples the driver's clock as `asked_at`,
+/// and invokes `count`. It then reads from the saved index plus one. If the
+/// first returned entry has a readable timestamp, the probe subtracts `asked_at`
+/// from it; otherwise there is no offset. The first entry can come from the
+/// concurrent workload rather than `count`, and its stamp can precede `asked_at`
+/// even if the clocks agree.
 ///
 /// `count` rather than `reserve_and_increment` on purpose. The probe must not
 /// appear in the operation history, and a reservation that did would leave the
