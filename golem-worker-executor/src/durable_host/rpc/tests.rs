@@ -192,7 +192,7 @@ async fn dropping_rpc_task_revokes_wait_before_task_cleanup() {
 
     let owner = OwnerSuspension::new();
     let (store, _, _timer) = blocked_timer(&owner, Instant::now() + Duration::from_secs(30));
-    let activity = store.rpc_activity(Duration::ZERO, Duration::from_secs(5));
+    let activity = store.rpc_activity(Duration::ZERO, Duration::from_secs(5), None);
     let revoker = activity.revoker();
     let remote = revoker.clone();
     // Retain the coordinated future independently to delay background task cleanup.

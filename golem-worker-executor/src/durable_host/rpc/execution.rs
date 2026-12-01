@@ -422,6 +422,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
     initial_freshness_disposition: InvocationFreshnessDisposition,
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
+    wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
 ) -> RpcTask {
     let retry_params = {
         ctx.state.enrich_retry_properties(&mut retry_properties);
@@ -445,6 +446,7 @@ pub fn spawn_invoke_and_await_task<Ctx: WorkerCtx>(
         runtime.rpc_activity(
             ctx.state.config.suspend.rpc_suspend_after,
             ctx.state.config.suspend.rpc_poll_after,
+            wake_target,
         )
     });
     spawn_rpc_task_with_retry(
@@ -539,6 +541,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
     span_id: &SpanId,
     scope_card: Option<ScopeCard>,
     auth_ctx: AuthCtx,
+    wake_target: Option<crate::worker::suspension::RpcWaitTarget>,
 ) -> RpcTask {
     let rpc = ctx.rpc();
     let created_by = ctx.created_by();
@@ -549,6 +552,7 @@ pub fn spawn_streaming_invoke_and_await_task<Ctx: WorkerCtx>(
         runtime.rpc_activity(
             ctx.state.config.suspend.rpc_suspend_after,
             ctx.state.config.suspend.rpc_poll_after,
+            wake_target,
         )
     });
     let revoker = activity.as_ref().map(|activity| activity.revoker());
