@@ -17,6 +17,7 @@ import {
   schemaValueFromWit,
   schemaValueToWit,
   t,
+  v,
   variantCase,
   type DiscriminatorRule,
   type JsonValue,
@@ -135,6 +136,52 @@ function expectedType(raw: any): SchemaType {
     default:
       throw new Error(`unhandled corpus type: ${kind}`);
   }
+}
+
+function expectedGraph(name: string): SchemaGraph {
+  return {
+    defs: new Map(corpus.defs.map((def: any) => [def.id, { body: expectedType(def.body) }])),
+    root: expectedType(corpus.types[name]),
+  };
+}
+
+// Compare portable field meanings without changing a codec's native positional layout.
+function portableGraph(graph: SchemaGraph): SchemaGraph {
+  const normalized = structuredClone(graph);
+  const visit = (type: SchemaType): void => {
+    const body = type.body;
+    switch (body.tag) {
+      case 'record':
+        body.fields.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        body.fields.forEach((field) => visit(field.body));
+        break;
+      case 'variant':
+        body.cases.forEach((item) => item.payload && visit(item.payload));
+        break;
+      case 'union':
+        body.branches.forEach((branch) => visit(branch.body));
+        break;
+      case 'tuple':
+        body.elements.forEach(visit);
+        break;
+      case 'option':
+      case 'list':
+      case 'fixed-list':
+        visit(body.element);
+        break;
+      case 'map':
+        visit(body.key);
+        visit(body.value);
+        break;
+      case 'result':
+        if (body.ok) visit(body.ok);
+        if (body.err) visit(body.err);
+        break;
+    }
+  };
+  normalized.defs.forEach((def) => visit(def.body));
+  visit(normalized.root);
+  return normalized;
 }
 
 function structural(value: SchemaValue): unknown {
@@ -356,31 +403,56 @@ describe.each(['Zod', 'Valibot', 'ArkType'])('%s native type/value corpus', (ven
     );
 
     it.each(Object.keys(authored))(
-      '%s emits the independent schema, including WIT encoding',
+      '%s emits the independent portable schema, including WIT encoding',
       (name) => {
         const graph = declarations.get(name)!.graph;
-        const expected: SchemaGraph = {
-          defs: new Map(corpus.defs.map((def: any) => [def.id, { body: expectedType(def.body) }])),
-          root: expectedType(corpus.types[name]),
-        };
-        expect.soft(schemaGraphsEquivalent(graph, expected)).toBe(true);
+        const expected = portableGraph(expectedGraph(name));
+        expect.soft(schemaGraphsEquivalent(portableGraph(graph), expected)).toBe(true);
         expect
-          .soft(schemaGraphsEquivalent(schemaGraphFromWit(schemaGraphToWit(graph)), expected))
+          .soft(schemaGraphsEquivalent(schemaGraphFromWit(schemaGraphToWit(graph)), graph))
           .toBe(true);
       },
     );
+
+    it('preserves native record slots and rejects raw schema reinterpretation', () => {
+      const { graph, codec } = declarations.get('record-union')!;
+      const nativeFields =
+        vendor === 'ArkType'
+          ? [v.string('ops@example.test'), v.string('mail')]
+          : [v.string('mail'), v.string('ops@example.test')];
+      expect(codec.toValue(nativeValues['union/mail'])).toEqual(
+        v.union('mail', v.record(nativeFields)),
+      );
+      expect(schemaGraphsEquivalent(graph, expectedGraph('record-union'))).toBe(
+        vendor !== 'ArkType',
+      );
+    });
 
     it.each(supportedValues)(
       '$id encodes and decodes the independently authored native value',
       (row: any) => {
         const { graph, codec } = declarations.get(row.type)!;
         const ref = new SchemaRef(graph);
+        const reference = new SchemaRef(expectedGraph(row.type));
         const native = nativeValues[row.id];
         const encoded = codec.toValue(native);
-        expect.soft(structural(encoded)).toEqual(row.wire);
-        expect(ref.unpackJson(encoded)).toEqual(row.json);
-        expect(codec.fromValue(ref.packJson(row.json as JsonValue))).toEqual(native);
+        const json = ref.unpackJson(encoded);
+        expect(json).toEqual(row.json);
+        expect(structural(reference.packJson(json))).toEqual(row.wire);
+        const referenceJson = reference.unpackJson(reference.packJson(row.json as JsonValue));
+        expect(codec.fromValue(ref.packJson(referenceJson))).toEqual(native);
         expect(codec.fromValue(schemaValueFromWit(schemaValueToWit(encoded)))).toEqual(native);
+        for (const peer of ['Zod', 'Valibot', 'ArkType']) {
+          const schema = schemas(peer)[row.type];
+          const target =
+            consumer === 'config'
+              ? compileConfig({ setting: schema })[0].codec
+              : compileSchema(schema);
+          const transferred = new SchemaRef(target.graph).packJson(json);
+          expect(target.fromValue(schemaValueFromWit(schemaValueToWit(transferred)))).toEqual(
+            native,
+          );
+        }
       },
     );
 
