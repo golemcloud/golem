@@ -376,8 +376,10 @@ declare_structs! {
         pub installation_name: String,
         pub new_priority: Option<PluginPriority>,
         pub new_parameters: Option<BTreeMap<String, String>>,
-        /// Pins an installation from a component to the revision of its processor component
-        /// that the environment has staged now. The installation keeps its identity.
+        /// Re-pins an installation from a component to the revision of its processor component
+        /// that the environment has staged now. The re-pinned installation is a new
+        /// installation: it gets a new installation ID and the updating account as its installer,
+        /// and agents that run the earlier revision of the component keep the earlier one.
         #[serde(default)]
         #[cfg_attr(feature = "full", oai(default))]
         pub refresh_component: bool,
@@ -427,15 +429,20 @@ declare_structs! {
 }
 
 impl InstalledPlugin {
-    /// Whether both installations install the same plugin: the same grant, or the same
-    /// processor component, whatever revision of it each pinned.
+    /// Whether both installations install the same processor: the same grant, or the same
+    /// revision of the same processor component. An installation ID names one processor
+    /// worker per environment, so it never spans two revisions of a processor component.
     pub fn has_same_source(&self, other: &Self) -> bool {
         match (
             &self.environment_plugin_grant_id,
             &other.environment_plugin_grant_id,
         ) {
             (Some(left), Some(right)) => left == right,
-            (None, None) => self.oplog_processor_component_id == other.oplog_processor_component_id,
+            (None, None) => {
+                self.oplog_processor_component_id == other.oplog_processor_component_id
+                    && self.oplog_processor_component_revision
+                        == other.oplog_processor_component_revision
+            }
             _ => false,
         }
     }

@@ -147,6 +147,41 @@ async fn json(ctx: &TestContext, args: &[&str]) -> Vec<Value> {
     output.stdout_json()
 }
 
+/// The processor installation `audit` of the `Counter` agent type, as `golem component get`
+/// prints it for the counters component.
+async fn counter_installation(ctx: &TestContext) -> Value {
+    fn find(value: &Value) -> Option<Value> {
+        match value {
+            Value::Object(map) => {
+                if map.get("installationName").and_then(Value::as_str) == Some(INSTALLATION) {
+                    return Some(value.clone());
+                }
+                map.values().find_map(find)
+            }
+            Value::Array(items) => items.iter().find_map(find),
+            _ => None,
+        }
+    }
+    json(ctx, &[cmd::COMPONENT, "get", "it:agent-counters"])
+        .await
+        .iter()
+        .find_map(find)
+        .expect("the deployed counters component installs the processor")
+}
+
+/// The processor Wasm with a custom section appended, so that it is another binary that behaves
+/// the same.
+fn with_marker(wasm: &[u8], marker: &[u8]) -> Vec<u8> {
+    let name = b"golem-test-marker";
+    let size = 1 + name.len() + marker.len();
+    assert!(size < 128);
+    let mut changed = wasm.to_vec();
+    changed.extend([0, size as u8, name.len() as u8]);
+    changed.extend(name);
+    changed.extend(marker);
+    changed
+}
+
 /// How the deployment reports the processor component, as `golem component get` prints it.
 async fn deployed_installation(ctx: &TestContext) -> Value {
     let components = json(ctx, &[cmd::COMPONENT, "get", PROCESSOR_COMPONENT]).await;
@@ -190,6 +225,11 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
     ctx.cd("publisher");
     std::fs::copy(&processor, ctx.cwd_path_join("processor.wasm"))?;
     pack_processor(&mut ctx, "1.0.0", "processor-1.0.0.tar").await;
+    // Version 1.1.0 is a different binary, so that installing it changes the processor.
+    std::fs::write(
+        ctx.cwd_path_join("processor.wasm"),
+        with_marker(&std::fs::read(&processor)?, b"1.1.0"),
+    )?;
     pack_processor(&mut ctx, "1.1.0", "processor-1.1.0.tar").await;
     ctx.cd("..");
 
@@ -293,6 +333,7 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
     let pinned = lock_and_manifest(&installer);
     assert!(pinned.0.contains("1.0.0"), "{}", pinned.0);
     let installed = deployed_installation(&ctx).await;
+    let installation = counter_installation(&ctx).await;
     std::fs::copy(
         ctx.cwd_path_join("../publisher/processor-1.1.0.tar"),
         ctx.cwd_path_join("processor-1.1.0.tar"),
@@ -301,6 +342,7 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
     assert_eq!(lock_and_manifest(&installer), pinned);
     assert_eq!(deployed_installation(&ctx).await, installed);
+    assert_eq!(counter_installation(&ctx).await, installation);
 
     // A different package at the pinned path is not taken. A warm build keeps the pinned
     // package, which the digest-keyed cache holds, and a build with a cold cache refuses it.
@@ -360,5 +402,28 @@ async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_
         updated["componentRevision"], 1,
         "the newer package deploys as a new revision of the processor component"
     );
+
+    // The installation follows the new revision as a new installation: the processor worker of
+    // the earlier revision is not reused for it.
+    let repinned = counter_installation(&ctx).await;
+    assert_eq!(installation["oplogProcessorComponentRevision"], 0);
+    assert_eq!(repinned["oplogProcessorComponentRevision"], 1);
+    assert_eq!(repinned["installationName"], INSTALLATION);
+    assert_ne!(repinned["installationId"], installation["installationId"]);
+    assert_ne!(repinned["pluginVersion"], installation["pluginVersion"]);
+
+    // An agent that starts after the new revision is deployed is processed through it.
+    let late = r#"Counter("late")"#;
+    let created = json(&ctx, &[cmd::AGENT, cmd::CREATE, late, "--keyed"]).await;
+    let late_id = created
+        .iter()
+        .find_map(|doc| doc["agentId"].as_str().map(str::to_owned))
+        .expect("agent create reports the agent ID");
+    assert!(
+        ctx.cli([cmd::AGENT, cmd::INVOKE, late, "increment"])
+            .await
+            .success_or_dump()
+    );
+    callbacks.wait_for_method(&late_id, "increment").await;
     Ok(())
 }

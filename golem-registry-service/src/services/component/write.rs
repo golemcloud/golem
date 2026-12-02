@@ -1187,11 +1187,14 @@ impl ComponentWriteService {
                                 auth,
                             )
                             .await?;
+                        // A new revision of the processor is a new installation: its ID names
+                        // the processor worker, which runs one revision. The current
+                        // installation stays when the staged revision is the one that it names.
                         let refreshed =
-                            sources.installed_plugin(&installation, plugin.installed_by)?;
-                        plugin.plugin_version = refreshed.plugin_version;
-                        plugin.oplog_processor_component_revision =
-                            refreshed.oplog_processor_component_revision;
+                            sources.installed_plugin(&installation, auth.access_account_id())?;
+                        if !refreshed.has_same_source(plugin) {
+                            *plugin = refreshed;
+                        }
                     }
 
                     // An update keeps `installed_by`: the account that installed the plugin stays

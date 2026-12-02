@@ -7351,14 +7351,16 @@ fn arb_installed_plugin() -> BoxedStrategy<golem_common::model::component::Insta
                 golem_common::model::component::InstalledPlugin {
                     installation_id: Default::default(),
                     installation_name: "test-installation".to_string(),
-                    environment_plugin_grant_id: Some(
+                    // An installation from a component of the application has neither a grant nor
+                    // a registration.
+                    environment_plugin_grant_id: (priority % 2 == 1).then_some(
                         golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId(
                             environment_plugin_grant_id,
                         ),
                     ),
                     priority: golem_common::model::component::PluginPriority(priority),
                     parameters,
-                    plugin_registration_id: Some(
+                    plugin_registration_id: (priority % 2 == 1).then_some(
                         golem_common::model::plugin_registration::PluginRegistrationId(
                             plugin_registration_id,
                         ),

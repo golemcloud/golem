@@ -14,6 +14,7 @@
 
 use crate::model::component::{
     ComponentDeployProperties, RemoteToolDeploymentPlan, RemoteToolMiddlewareDeploymentPlan,
+    processor_staging_order,
 };
 use crate::model::deploy::{
     DeploymentDisplay, DeploymentDisplayContext, DeploymentDisplayMode, EnvironmentSetupPlan,
@@ -36,7 +37,7 @@ use golem_common::model::environment::EnvironmentCurrentDeploymentView;
 use golem_common::model::http_api_deployment::HttpApiDeployment;
 use golem_common::model::mcp_deployment::McpDeployment;
 use golem_common::schema::agent::AgentTypeSchema;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use tracing::debug;
 
 #[derive(Debug)]
@@ -249,14 +250,9 @@ impl DeployDiff {
         })
     }
 
-    /// The components that some component of the manifest installs as an oplog processor.
-    /// An installation pins the revision of its processor component, so these are staged first.
-    pub fn processor_components(&self) -> BTreeSet<&ComponentName> {
-        self.deployable_manifest
-            .components
-            .values()
-            .flat_map(|properties| properties.processor_components())
-            .collect()
+    /// The order in which to stage the components of the manifest; see [`processor_staging_order`].
+    pub fn staging_order(&self) -> anyhow::Result<Vec<&ComponentName>> {
+        processor_staging_order(&self.deployable_manifest.components)
     }
 
     pub fn deployable_manifest_component(

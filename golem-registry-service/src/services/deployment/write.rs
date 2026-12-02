@@ -1306,7 +1306,9 @@ fn constructor_evolution_errors<'a>(
 #[cfg(test)]
 mod remote_installation_tests {
     use super::*;
-    use golem_common::model::component::PluginPriority;
+    use golem_common::model::component::{ComponentId, ComponentRevision, PluginPriority};
+    use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantId;
+    use golem_common::model::plugin_registration::PluginRegistrationId;
     use test_r::test;
 
     #[test]
@@ -1314,10 +1316,10 @@ mod remote_installation_tests {
         let old = InstalledPlugin {
             installation_id: PluginInstallationId::new(),
             installation_name: "audit".to_string(),
-            environment_plugin_grant_id: Default::default(),
+            environment_plugin_grant_id: Some(EnvironmentPluginGrantId::new()),
             priority: PluginPriority(0),
             parameters: Default::default(),
-            plugin_registration_id: Default::default(),
+            plugin_registration_id: Some(PluginRegistrationId::new()),
             plugin_name: "exporter".to_string(),
             plugin_version: "1".to_string(),
             oplog_processor_component_id: None,
@@ -1341,7 +1343,7 @@ mod remote_installation_tests {
         assert_eq!(current.installed_by, old.installed_by);
         assert_eq!(current.parameters["destination"], "new");
 
-        current.environment_plugin_grant_id = Default::default();
+        current.environment_plugin_grant_id = Some(EnvironmentPluginGrantId::new());
         assign_remote_installations(
             "remote",
             std::slice::from_mut(&mut current),
@@ -1362,5 +1364,49 @@ mod remote_installation_tests {
             ),
             Err(DeploymentWriteError::InvalidProcessorInstallations { .. })
         ));
+    }
+
+    #[test]
+    fn remote_component_installation_identity_does_not_span_two_processor_revisions() {
+        let processor = ComponentId::new();
+        let old = InstalledPlugin {
+            installation_id: PluginInstallationId::new(),
+            installation_name: "audit".to_string(),
+            environment_plugin_grant_id: None,
+            priority: PluginPriority(0),
+            parameters: Default::default(),
+            plugin_registration_id: None,
+            plugin_name: "processor".to_string(),
+            plugin_version: "hash".to_string(),
+            oplog_processor_component_id: Some(processor),
+            oplog_processor_component_revision: Some(ComponentRevision::INITIAL),
+            installed_by: AccountId::new(),
+        };
+        let deployer = AccountId::new();
+
+        let mut same_revision = old.clone();
+        same_revision.installation_id = PluginInstallationId::new();
+        assign_remote_installations(
+            "remote",
+            std::slice::from_mut(&mut same_revision),
+            std::slice::from_ref(&old),
+            deployer,
+        )
+        .unwrap();
+        assert_eq!(same_revision.installation_id, old.installation_id);
+
+        let mut next_revision = old.clone();
+        next_revision.installation_id = PluginInstallationId::new();
+        next_revision.oplog_processor_component_revision =
+            Some(ComponentRevision::INITIAL.next().unwrap());
+        assign_remote_installations(
+            "remote",
+            std::slice::from_mut(&mut next_revision),
+            std::slice::from_ref(&old),
+            deployer,
+        )
+        .unwrap();
+        assert_ne!(next_revision.installation_id, old.installation_id);
+        assert_eq!(next_revision.installed_by, deployer);
     }
 }

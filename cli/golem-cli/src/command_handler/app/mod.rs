@@ -3157,12 +3157,16 @@ impl AppCommandHandler {
             Ok(())
         };
 
-        let processor_components = deploy_diff.processor_components();
-        let (processors, others): (Vec<_>, Vec<_>) = diff_stage
-            .components
-            .iter()
-            .partition(|(name, _)| processor_components.contains(&ComponentName((*name).clone())));
-        for (component_name, component_diff) in processors.into_iter().chain(others) {
+        // Components that the manifest no longer has (deletions) go first.
+        let staging_rank = deploy_diff
+            .staging_order()?
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| (name.0.as_str(), index + 1))
+            .collect::<HashMap<_, _>>();
+        let mut staged_components = diff_stage.components.iter().collect::<Vec<_>>();
+        staged_components.sort_by_key(|(name, _)| staging_rank.get(name.as_str()).copied());
+        for (component_name, component_diff) in staged_components {
             approve(staging_operation(component_diff), component_name)?;
 
             let component_name = ComponentName(component_name.to_string());

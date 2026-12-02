@@ -7265,10 +7265,10 @@
       "properties": {
         "installationId": { "type": "string", "format": "uuid" },
         "installationName": { "type": "string" },
-        "environmentPluginGrantId": { "type": "string" },
+        "environmentPluginGrantId": { "type": ["string", "null"] },
         "priority": { "type": "integer", "minimum": 0 },
         "parameters": { "type": "object", "additionalProperties": { "type": "string" } },
-        "pluginRegistrationId": { "type": "string" },
+        "pluginRegistrationId": { "type": ["string", "null"] },
         "pluginName": { "type": "string" },
         "pluginVersion": { "type": "string" },
         "oplogProcessorComponentId": { "type": ["string", "null"] },
