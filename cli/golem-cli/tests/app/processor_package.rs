@@ -209,6 +209,15 @@ fn lock_and_manifest(dir: &Path) -> (String, String) {
     )
 }
 
+/// The deployed revision of the counters component, which installs the processor.
+async fn consumer_revision(ctx: &TestContext) -> u64 {
+    json(ctx, &[cmd::COMPONENT, "get", "it:agent-counters"])
+        .await
+        .iter()
+        .find_map(|component| component["componentRevision"].as_u64())
+        .expect("the counters component revision")
+}
+
 #[test]
 #[timeout("20 minutes")]
 async fn processor_installed_from_a_file_package_is_toggled_per_agent_and_stays_pinned()
@@ -469,22 +478,28 @@ async fn processor_component_that_changes_only_its_environment_re_pins_its_consu
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
     let processor_before = deployed_installation(&ctx).await;
     let installation_before = counter_installation(&ctx).await;
+    let consumer_before = consumer_revision(&ctx).await;
     assert_eq!(processor_before["componentRevision"], 0);
     assert_eq!(installation_before["oplogProcessorComponentRevision"], 0);
 
-    // The control: a redeploy of the same manifest changes neither the processor component nor
-    // the installation.
+    // The control: a redeploy of the same manifest changes neither the processor component, nor
+    // the installation, nor the revision of the consumer.
     assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
     assert_eq!(deployed_installation(&ctx).await, processor_before);
     assert_eq!(counter_installation(&ctx).await, installation_before);
+    assert_eq!(consumer_revision(&ctx).await, consumer_before);
 
     // Only the environment of the processor component changes. Its Wasm is the same file.
     write_manifest(&ctx, "second")?;
     assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
     let processor_after = deployed_installation(&ctx).await;
-    assert_eq!(processor_after["wasmHash"], processor_before["wasmHash"]);
+    assert!(processor_before["componentSize"].is_u64());
+    assert_eq!(
+        processor_after["componentSize"], processor_before["componentSize"],
+        "the Wasm of the processor component is the same file"
+    );
     assert_eq!(processor_after["componentRevision"], 1);
 
     let installation_after = counter_installation(&ctx).await;
@@ -497,11 +512,18 @@ async fn processor_component_that_changes_only_its_environment_re_pins_its_consu
         installation_after["pluginVersion"],
         installation_before["pluginVersion"]
     );
+    let consumer_after = consumer_revision(&ctx).await;
+    assert_eq!(
+        consumer_after,
+        consumer_before + 1,
+        "the consumer is a new revision that pins the new installation"
+    );
 
     // A redeploy of the changed manifest is the control again.
     assert!(ctx.cli([cmd::BUILD, flag::YES]).await.success_or_dump());
     assert!(ctx.cli([cmd::DEPLOY, flag::YES]).await.success_or_dump());
     assert_eq!(deployed_installation(&ctx).await, processor_after);
     assert_eq!(counter_installation(&ctx).await, installation_after);
+    assert_eq!(consumer_revision(&ctx).await, consumer_after);
     Ok(())
 }
