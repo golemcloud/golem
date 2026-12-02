@@ -55,6 +55,7 @@ macro_rules! text_codec {
 }
 
 mod card_id;
+mod defaults;
 mod grant;
 mod owner;
 mod parsing;
@@ -62,11 +63,14 @@ mod pattern;
 mod types;
 
 pub use card_id::*;
+pub use defaults::*;
 pub use grant::*;
 pub use owner::*;
 pub use parsing::ParseError;
 pub use pattern::*;
 pub use types::*;
 
+#[cfg(test)]
+mod defaults_tests;
 #[cfg(test)]
 mod tests;
