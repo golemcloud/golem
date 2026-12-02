@@ -114,9 +114,10 @@ localServer:
 
 #### Manual Testing with Free Ports
 
-For manual testing in temporary apps, pass `0` directly as `golem server run` flags to let the OS assign free ports:
+For manual testing in temporary apps, remove any stale `.golem/ports.json` first and pass `0` directly as `golem server run` flags to let the OS assign free ports:
 
 ```shell
+rm -f .golem/ports.json
 golem server run \
   --router-port 0 \
   --custom-request-port 0 \
@@ -125,7 +126,7 @@ golem server run \
   --data-dir .golem/data
 ```
 
-The `0` flag values request OS-assigned free ports. The `--ports-file` path records the actual bound ports and is also the readiness signal; wait for `.golem/ports.json` before sending requests.
+The `0` flag values request OS-assigned free ports. The `--ports-file` path records the actual bound ports and is also the readiness signal; wait for `.golem/ports.json` before sending requests. Stopping the server does not delete `.golem/ports.json`, so leaving a file from an earlier run ends the readiness wait early and returns stale ports.
 
 Do not put `0` in manifest `localServer` port fields. Manifest `localServer.customRequestPort` and `localServer.mcpPort` values are used for deployment `subdomain` expansion and must be stable nonzero ports.
 
