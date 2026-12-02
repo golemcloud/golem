@@ -220,6 +220,63 @@ object AgentTypeEncoderV2Spec extends ZIOSpecDefault {
           custom.selectDynamic("val").selectDynamic("val").asInstanceOf[String] == "ANY"
         )
       },
+      test("the A2A handler declaration is encoded on both builders and omitted when absent") {
+        val handler = MethodMetadata(
+          "onMessage",
+          None,
+          None,
+          None,
+          InputMetadata(
+            List(
+              golem.runtime.ParameterMetadata(
+                "message",
+                golem.runtime.FieldSource.UserSupplied,
+                graphOf[golem.schema.Multimodal]
+              )
+            )
+          ),
+          OutputMetadata.Single(graphOf[golem.schema.Multimodal])
+        )
+        val a2a = golem.runtime.A2aDetails(
+          "onMessage",
+          List("text/plain"),
+          Nil,
+          List(
+            golem.runtime.A2aSkillDetails("help", "Help", None, List("orders"), Nil),
+            golem.runtime.A2aSkillDetails("refunds", "Refunds", Some("Handles refunds"), Nil, List("refund 7"))
+          )
+        )
+        val metadata = AgentMetadata(
+          "desk",
+          AgentTypeKind.Regular,
+          None,
+          None,
+          List(handler),
+          ConstructorMetadata(None, "desk", None),
+          a2a = Some(a2a)
+        )
+        def encodedA2a(agentType: JsAgentType) = agentType.asInstanceOf[js.Dynamic].selectDynamic("a2a")
+        val viaMetadata                        = encodedA2a(AgentTypeEncoderV2.encode(AgentRequestBuilder.fromMetadata(metadata, "durable")))
+        val viaWire                            = encodedA2a(
+          AgentRequestBuilder.fromWire(golem.runtime.WireAgentMetadata.fromModel(metadata), "durable")
+        )
+        val withoutA2a = AgentTypeEncoderV2
+          .encode(AgentRequestBuilder.fromMetadata(metadata.copy(a2a = None), "durable"))
+          .asInstanceOf[js.Object]
+        def skills(encoded: js.Dynamic) = encoded.selectDynamic("skills").asInstanceOf[js.Array[js.Dynamic]]
+        assertTrue(
+          List(viaMetadata, viaWire).forall { encoded =>
+            encoded.selectDynamic("handler").asInstanceOf[String] == "onMessage" &&
+            encoded.selectDynamic("accepts").asInstanceOf[js.Array[String]].toList == List("text/plain") &&
+            encoded.selectDynamic("produces").asInstanceOf[js.Array[String]].isEmpty &&
+            skills(encoded).map(_.selectDynamic("id").asInstanceOf[String]).toList == List("help", "refunds") &&
+            !skills(encoded)(0).asInstanceOf[js.Object].hasOwnProperty("description") &&
+            skills(encoded)(1).selectDynamic("description").asInstanceOf[String] == "Handles refunds" &&
+            skills(encoded)(1).selectDynamic("examples").asInstanceOf[js.Array[String]].toList == List("refund 7")
+          },
+          !withoutA2a.hasOwnProperty("a2a")
+        )
+      },
       test("constructor input-schema uses parameters + per-field source/index") {
         val req = baseRequest(constructorParams =
           List(

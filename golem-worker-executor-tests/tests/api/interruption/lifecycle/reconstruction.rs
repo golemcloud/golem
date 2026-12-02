@@ -559,7 +559,7 @@ mod post_export {
         assert!(
             !stopped
                 .values()
-                .any(|entry| matches!(entry, OplogEntry::Jump { .. }))
+                .any(|entry| matches!(entry, OplogEntry::Revert { .. }))
         );
         assert_eq!(stopped.values().filter(|e| matches!(e, OplogEntry::AgentInvocationStarted { invocation_id: idempotency_key, .. } if idempotency_key == &stored_key)).count(), 1);
         assert_eq!(

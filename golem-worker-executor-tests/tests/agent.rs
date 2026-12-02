@@ -28,7 +28,9 @@ use golem_common::model::{
     AgentId, IdempotencyKey, InvocationId, InvocationRequestKey, OwnedAgentId,
 };
 use golem_common::schema::SchemaValue;
-use golem_common::schema::graph::TypedSchemaValue;
+use golem_common::schema::graph::{SchemaGraph, TypedSchemaValue};
+use golem_common::schema::multimodal::{self, StandardPart};
+use golem_common::schema::schema_value::{ResultValuePayload, VariantValuePayload};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::oplog_shape::assert_settled_oplog;
 use golem_test_framework::dsl::{AgentResult, TestDsl};
@@ -74,6 +76,10 @@ inherit_test_dep!(Tracing);
 
 inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit")]
     PrecompiledComponent
 );
 inherit_test_dep!(
@@ -187,6 +193,262 @@ method_failure_test!(
     "declared_error",
     ["fail"]
 );
+
+/// The input of `A2aHandlerAgent.on_message`: a standard multimodal value with
+/// one text part.
+fn a2a_message(text: &str) -> TypedSchemaValue {
+    golem_common::schema::build_input_record(vec![TypedSchemaValue::new(
+        SchemaGraph {
+            defs: vec![],
+            root: multimodal::standard_multimodal_schema_type(),
+        },
+        multimodal::standard_multimodal_value(&[StandardPart::text(text)]),
+    )])
+    .unwrap()
+}
+
+/// The names an A2A handler fixture gives its agent type and methods.
+struct A2aHandlerNames {
+    agent_type: &'static str,
+    on_message: &'static str,
+    handled: &'static str,
+}
+
+#[test]
+#[timeout("2m")]
+async fn a2a_handler_rejection_completes_its_invocation_without_a_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    a2a_handler_rejection(
+        last_unique_id,
+        deps,
+        fixture,
+        A2aHandlerNames {
+            agent_type: "A2aHandlerAgent",
+            on_message: "on_message",
+            handled: "handled",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn moonbit_a2a_handler_rejection_completes_its_invocation_without_a_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_moonbit")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    a2a_handler_rejection(
+        last_unique_id,
+        deps,
+        fixture,
+        A2aHandlerNames {
+            agent_type: "MoonBitA2aHandler",
+            on_message: "on_message",
+            handled: "handled",
+        },
+    )
+    .await
+}
+
+#[test]
+#[timeout("2m")]
+async fn scala_a2a_handler_rejection_completes_its_invocation_without_a_retry(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("tool_streaming_scala")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    a2a_handler_rejection(
+        last_unique_id,
+        deps,
+        fixture,
+        A2aHandlerNames {
+            agent_type: "ScalaA2aHandler",
+            on_message: "onMessage",
+            handled: "handled",
+        },
+    )
+    .await
+}
+
+/// A rejection is the declared `rejected` error of a completed invocation: it
+/// starts no retry, the agent serves the next message, and lookup by the same
+/// idempotency key after a restart returns it without running the handler.
+async fn a2a_handler_rejection(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    fixture: &PrecompiledComponent,
+    names: A2aHandlerNames,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let mut executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_key!(names.agent_type, "rejection");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let rejected = SchemaValue::Result(ResultValuePayload::Err {
+        value: Some(Box::new(SchemaValue::Variant(VariantValuePayload {
+            case: 0,
+            payload: Some(Box::new(SchemaValue::String(
+                "rejected by the handler".to_string(),
+            ))),
+        }))),
+    });
+
+    let key = IdempotencyKey::fresh();
+    let result = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            names.on_message,
+            a2a_message("reject"),
+        )
+        .await?;
+    assert_eq!(
+        result.value(),
+        Some(&rejected),
+        "a rejection is the declared `rejected` error of a completed invocation"
+    );
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_settled_oplog(&oplog, &[], &[]);
+    assert!(
+        !oplog.iter().any(|entry| matches!(
+            entry.entry,
+            PublicOplogEntry::Error(_) | PublicOplogEntry::AgentInvocationFailed(_)
+        )),
+        "a rejection must not fail the invocation or start the retry policy"
+    );
+    assert_eq!(
+        executor
+            .invoke_and_await_agent(&component, &agent, names.handled, data_value!())
+            .await?
+            .into_typed::<u32>()?,
+        0
+    );
+
+    let accepted = executor
+        .invoke_and_await_agent(&component, &agent, names.on_message, a2a_message("hello"))
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow::anyhow!("the handler returned no value"))?;
+    let SchemaValue::Result(ResultValuePayload::Ok { value: Some(parts) }) = accepted else {
+        anyhow::bail!("expected an accepted message, got {accepted:?}");
+    };
+    assert_eq!(
+        multimodal::standard_multimodal_from_value(&parts).map_err(anyhow::Error::msg)?,
+        vec![
+            StandardPart::text("hello"),
+            StandardPart::data(r#"{"handled":1}"#)
+        ],
+        "the agent must keep serving messages after a rejection"
+    );
+
+    let before = executor.get_oplog_last_index(&worker).await?;
+    executor.release().await?;
+    executor = start(deps, &context).await?;
+    let result = executor
+        .invoke_and_await_agent_with_key(
+            &component,
+            &agent,
+            &key,
+            names.on_message,
+            a2a_message("reject"),
+        )
+        .await?;
+    assert_eq!(
+        result.value(),
+        Some(&rejected),
+        "lookup must keep the rejection"
+    );
+    assert_eq!(
+        executor.get_oplog_last_index(&worker).await?,
+        before,
+        "lookup must not run the handler again"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("2m")]
+async fn a2a_handler_that_throws_fails_only_its_invocation(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_ts")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::AgentStatus;
+
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_key!("TsA2aHandler", "throwing");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+
+    let failure = executor
+        .invoke_and_await_agent(&component, &agent, "onMessage", a2a_message("fail"))
+        .await
+        .expect_err("a throwing handler must fail its invocation");
+    assert!(
+        format!("{failure:#}").contains("handler gave up"),
+        "unexpected failure: {failure:#}"
+    );
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        oplog
+            .iter()
+            .filter(|entry| matches!(entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
+            .count(),
+        1
+    );
+    assert_ne!(
+        executor.get_worker_metadata(&worker).await?.status,
+        AgentStatus::Failed,
+        "a throwing handler must not fail the agent"
+    );
+
+    let rejected = executor
+        .invoke_and_await_agent(&component, &agent, "onMessage", a2a_message("reject"))
+        .await?
+        .into_return_value();
+    assert_eq!(
+        rejected,
+        Some(SchemaValue::Result(ResultValuePayload::Err {
+            value: Some(Box::new(SchemaValue::String(
+                "rejected by the handler".to_string()
+            ))),
+        }))
+    );
+
+    let accepted = executor
+        .invoke_and_await_agent(&component, &agent, "onMessage", a2a_message("hello"))
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow::anyhow!("the handler returned no value"))?;
+    let SchemaValue::Result(ResultValuePayload::Ok { value: Some(parts) }) = accepted else {
+        anyhow::bail!("expected an accepted message, got {accepted:?}");
+    };
+    assert_eq!(
+        multimodal::standard_multimodal_from_value(&parts).map_err(anyhow::Error::msg)?,
+        vec![
+            StandardPart::text("hello"),
+            StandardPart::data(r#"{"handled":1}"#)
+        ],
+        "the agent must serve the next message after a throwing handler"
+    );
+    Ok(())
+}
 
 #[test]
 #[timeout("3m")]
@@ -330,6 +592,88 @@ async fn method_failure_tail_survives_cold_lookup_and_state_reconstruction(
             .count(),
         1
     );
+    Ok(())
+}
+
+/// A method failure recorded after the method's background work drained follows the `Cancelled`
+/// of an awaited call that the method dropped, and that `Cancelled` closes the call's span.
+#[test]
+#[timeout("2m")]
+async fn stream_method_failure_follows_the_cancel_of_a_dropped_awaited_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("agent_sdk_rust")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_key!("RustMethodFailure", "drop-then-fail");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let key = IdempotencyKey::fresh();
+    let metadata = executor.get_worker_metadata(&worker).await?;
+    let request_key = InvocationRequestKey::external(executor.idempotency_scope(), Some(&key));
+    let (_, input) = data_value!().into_parts();
+    let invocation = InvocationStart {
+        target: Some(id_target(&worker)),
+        component_id: Some(component.id.into()),
+        method_name: Some("fail_stream_after_dropping_rpc".to_string()),
+        input: Some(input.try_into().map_err(anyhow::Error::msg)?),
+        allow_streams: true,
+        mode: golem_api_grpc::proto::golem::worker::AgentInvocationMode::Await as i32,
+        idempotency_key: Some(key.clone().into()),
+        component_owner_account_id: Some(component.account_id.into()),
+        environment_id: Some(component.environment_id.into()),
+        auth_ctx: Some(executor.auth_ctx().into()),
+        freshness_disposition:
+            golem_api_grpc::proto::golem::worker::InvocationFreshnessDisposition::MayExist as i32,
+        attempt_id: Some(uuid::Uuid::new_v4().into()),
+        expected_callee_fingerprint: Some(metadata.fingerprint.0.into()),
+        request_key: Some(request_key.into()),
+        caller: Some(callers::anonymous().into()),
+        ..Default::default()
+    };
+    let error = executor
+        .invoke_agent_session(invocation)
+        .await
+        .expect_err("the method must fail");
+    assert!(
+        format!("{error:#}").contains("method gave up after dropping a call (pending: true)"),
+        "{error:#}"
+    );
+
+    let oplog = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let invoke_start = oplog
+        .iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Start(start)
+                if start.function_name == "golem::rpc::wasm-rpc::invoke_and_await")
+        })
+        .unwrap_or_else(|| panic!("missing awaited RPC Start: {oplog:#?}"));
+    let PublicOplogEntry::Start(start) = &invoke_start.entry else {
+        unreachable!()
+    };
+    let invoke_span = start.span_started.as_ref().unwrap().span_id.clone();
+    let cancelled = oplog
+        .iter()
+        .find(|entry| {
+            matches!(&entry.entry, PublicOplogEntry::Cancelled(cancelled)
+            if cancelled.start_index == invoke_start.oplog_index
+                && cancelled.span_finished.as_ref().is_some_and(|span| span.span_id == invoke_span))
+        })
+        .unwrap_or_else(|| panic!("the dropped call has no span-closing Cancelled: {oplog:#?}"));
+    let failed = oplog
+        .iter()
+        .find(|entry| matches!(&entry.entry, PublicOplogEntry::AgentInvocationFailed(_)))
+        .unwrap_or_else(|| panic!("the method failure is not recorded: {oplog:#?}"));
+    assert!(
+        cancelled.oplog_index < failed.oplog_index,
+        "the dropped call's Cancelled must precede the method failure: {oplog:#?}"
+    );
+    executor.check_oplog_is_queryable(&worker).await?;
     Ok(())
 }
 
@@ -1422,6 +1766,7 @@ async fn streaming_schedule_is_rejected_without_creating_or_queueing_a_worker(
     ] {
         let error = executor
             .invoke_agent_session(InvocationStart {
+                requires_own_record: false,
                 target: Some(key_target(&agent_id)?),
                 constructor: None,
                 component_id: Some(component.id.into()),
@@ -1553,6 +1898,7 @@ async fn invocation_classification_uses_the_existing_workers_component_revision(
     let key = IdempotencyKey::fresh();
     executor
         .invoke_agent_session(InvocationStart {
+            requires_own_record: false,
             target: Some(id_target(&streaming_worker_id)),
             constructor: None,
             component_id: Some(streaming_component.id.into()),
@@ -2145,6 +2491,7 @@ async fn immediate_scheduled_ephemeral_invocation_reuses_completed_result(
 
     executor
         .invoke_agent_session(InvocationStart {
+            requires_own_record: false,
             target: Some(id_target(&worker_id)),
             constructor: Some(proto_agent_key(&logical_agent_id)?),
             component_id: Some(component.id.into()),
@@ -2211,6 +2558,7 @@ async fn ephemeral_invocation_lookup_does_not_create_unknown_agent(
 
     executor
         .invoke_agent_session(InvocationStart {
+            requires_own_record: false,
             target: Some(id_target(&worker_id)),
             constructor: None,
             component_id: Some(component.id.into()),
@@ -2277,6 +2625,7 @@ async fn scheduled_ephemeral_invocation_uses_schedule_time_component_revision(
 
     executor
         .invoke_agent_session(InvocationStart {
+            requires_own_record: false,
             target: Some(id_target(&worker_id)),
             constructor: Some(proto_agent_key(&logical_agent_id)?),
             component_id: Some(component.id.into()),
@@ -3406,6 +3755,7 @@ fn counter_invocation(
 ) -> anyhow::Result<InvocationStart> {
     let lookup = mode == golem_api_grpc::proto::golem::worker::AgentInvocationMode::Lookup;
     Ok(InvocationStart {
+        requires_own_record: false,
         target: Some(id_target(worker_id)),
         constructor: None,
         component_id: Some(component.id.into()),
@@ -3686,6 +4036,7 @@ pub(crate) async fn invoke_and_await_agent_by_id(
     let (_, input) = params.into_parts();
     let result = executor
         .invoke_agent_session(InvocationStart {
+            requires_own_record: false,
             target: Some(id_target(agent_id)),
             constructor: None,
             component_id: Some(component.id.into()),

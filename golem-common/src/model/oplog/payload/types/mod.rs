@@ -685,6 +685,22 @@ pub enum SerializableP3HttpBodyChunk {
     Cancelled,
 }
 
+/// The result of one canonical write to an HTTP request body or trailers future.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableP3HttpWriteOutcome {
+    Completed(u64),
+    Dropped(u64),
+    Cancelled(u64),
+}
+
 /// One persisted unit of a P3 HTTP *outgoing request* body stream.
 ///
 /// The request body produced by the guest is recorded frame-by-frame as
@@ -1023,41 +1039,6 @@ pub enum SerializableP3SocketErrorCode {
     golem_schema_derive::FromSchema,
 )]
 #[desert(evolution())]
-pub enum SerializableInvokeResult {
-    Failed(String),
-    FailedClassified {
-        kind: SerializableHostFailureKind,
-        message: String,
-    },
-    Pending,
-    Completed(Result<SchemaValue, SerializableRpcError>),
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub enum SerializableHostFailureKind {
-    Transient,
-    Permanent,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
 pub enum SerializableRpcError {
     ProtocolError {
         details: String,
@@ -1077,6 +1058,39 @@ pub enum SerializableRpcError {
     Conflict {
         details: String,
     },
+    /// The awaited invocation was cancelled before it started.
+    Cancelled {
+        details: String,
+    },
+    /// A cancellation found the invocation already running.
+    CannotCancelRunning {
+        details: String,
+    },
+}
+
+/// The lifecycle state of an accepted invocation, as `invocation.status` observed it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    BinaryCodec,
+    golem_schema_derive::IntoSchema,
+    golem_schema_derive::FromSchema,
+)]
+#[desert(evolution())]
+pub enum SerializableInvocationStatus {
+    Pending,
+    Scheduled,
+    Running,
+    Waiting,
+    Retrying,
+    Interrupted,
+    Completed,
+    Failed,
+    Cancelled,
+    BackgroundFailed,
 }
 
 #[derive(
@@ -1321,19 +1335,6 @@ pub enum SerializableWebsocketError {
     Closed(Option<SerializableWebsocketCloseInfo>),
     Other(String),
     SessionLost,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    BinaryCodec,
-    golem_schema_derive::IntoSchema,
-    golem_schema_derive::FromSchema,
-)]
-#[desert(evolution())]
-pub struct SerializableScheduleId {
-    pub id: Uuid,
 }
 
 #[derive(

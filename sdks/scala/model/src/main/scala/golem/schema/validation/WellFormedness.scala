@@ -50,8 +50,11 @@ sealed trait SchemaError extends Product with Serializable {
   def message: String; override def toString: String = message
 }
 object SchemaError {
-  final case class UnsupportedRole(role: Role) extends SchemaError {
-    def message = s"role '$role' has no supported shape"
+  final case class RoleShapeMismatch(role: String, reason: String) extends SchemaError {
+    def message = s"role '$role' does not have its shape: $reason"
+  }
+  final case class MisplacedRole(role: String) extends SchemaError {
+    def message = s"role '$role' must be on a type, not a field or a case"
   }
   final case class DuplicateTypeId(id: String) extends SchemaError { def message = s"duplicate type id `$id`"       }
   final case class DanglingRef(id: String)     extends SchemaError { def message = s"dangling type reference `$id`" }
@@ -135,14 +138,28 @@ object WellFormedness {
     checkType(graph, root, errors)
     if (errors.isEmpty) Right(()) else Left(errors.toList)
   }
+  private def shapeRoleName(role: Option[Role]): Option[String] = role.collect {
+    case Role.StandardMultimodal => "standard-multimodal"
+    case Role.TaskUpdate         => "task-update"
+  }
+
+  /**
+   * The shape roles belong to a type, never to a field, a case or a union
+   * branch.
+   */
   private def checkMetadata(metadata: MetadataEnvelope, errors: mutable.ListBuffer[SchemaError]): Unit =
-    metadata.role.foreach {
-      case role @ (Role.StandardMultimodal | Role.TaskUpdate) => errors += UnsupportedRole(role)
-      case _                                                  => ()
+    shapeRoleName(metadata.role).foreach(role => errors += MisplacedRole(role))
+
+  private def checkTypeRole(graph: SchemaGraph, t: SchemaType, errors: mutable.ListBuffer[SchemaError]): Unit =
+    shapeRoleName(t.metadata.role).foreach { role =>
+      // An unresolvable reference is reported by the reference check itself.
+      RefResolution.resolveRef(graph, t).foreach { _ =>
+        RoleShape.check(graph, t).foreach(reason => errors += RoleShapeMismatch(role, reason))
+      }
     }
 
   private def checkType(graph: SchemaGraph, t: SchemaType, errors: mutable.ListBuffer[SchemaError]): Unit = {
-    checkMetadata(t.metadata, errors)
+    checkTypeRole(graph, t, errors)
     t.body match {
       case RefType(id) =>
         RefResolution.resolveRef(graph, t).left.foreach {

@@ -722,11 +722,11 @@ pub trait MultimodalSchema {
 
     fn get_name(&self) -> String;
 
-    fn to_schema_value(self) -> Result<(String, SchemaValue), String>
+    fn to_schema_value(&self) -> Result<(String, SchemaValue), String>
     where
         Self: Sized;
 
-    fn from_schema_value(name: String, value: SchemaValue) -> Result<Self, String>
+    fn from_schema_value(name: &str, value: &SchemaValue) -> Result<Self, String>
     where
         Self: Sized;
 }

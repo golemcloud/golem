@@ -52,9 +52,9 @@ use crate::model::oplog::public_oplog_entry::{
     CompletionDiscardedParams, CreateParams, CreateResourceParams, DeactivatePluginParams,
     DropResourceParams, EndParams, ErrorParams, ExitedParams, FailedUpdateParams,
     FilesystemOrderingPointParams, GrowMemoryParams, HostStreamFrameParams, InterruptedParams,
-    JumpParams, LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams,
-    PendingUpdateParams, PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams,
-    RecoverySucceededParams, RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
+    LogParams, OplogProcessorCheckpointParams, PendingAgentInvocationParams, PendingUpdateParams,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RecoverySucceededParams,
+    RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
     RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
     SnapshotParams, SpanClosedParams, StartParams, StreamItemsParams, StreamRegisteredParams,
     StreamSessionParams, StreamTerminalParams, SuccessfulUpdateParams, SuspendParams,
@@ -332,13 +332,6 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                         .into(),
                 }),
             ),
-            oplog_entry::Entry::Jump(jump) => Ok(PublicOplogEntry::Jump(JumpParams {
-                timestamp: jump.timestamp.ok_or("Missing timestamp field")?.into(),
-                jump: OplogRegion {
-                    start: OplogIndex::from_u64(jump.start),
-                    end: OplogIndex::from_u64(jump.end),
-                },
-            })),
             oplog_entry::Entry::Interrupted(interrupted) => {
                 Ok(PublicOplogEntry::Interrupted(InterruptedParams {
                     timestamp: interrupted
@@ -1077,15 +1070,6 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                     )),
                 }
             }
-            PublicOplogEntry::Jump(jump) => golem_api_grpc::proto::golem::worker::OplogEntry {
-                entry: Some(oplog_entry::Entry::Jump(
-                    golem_api_grpc::proto::golem::worker::JumpParameters {
-                        timestamp: Some(jump.timestamp.into()),
-                        start: jump.jump.start.into(),
-                        end: jump.jump.end.into(),
-                    },
-                )),
-            },
             PublicOplogEntry::Interrupted(interrupted) => {
                 golem_api_grpc::proto::golem::worker::OplogEntry {
                     entry: Some(oplog_entry::Entry::Interrupted(
@@ -2187,11 +2171,6 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
             }),
             PublicOplogEntry::RecoverySucceeded(p) => Ok(OplogEntry::RecoverySucceeded {
                 timestamp: p.timestamp,
-            }),
-            PublicOplogEntry::Jump(jump) => Ok(OplogEntry::Jump {
-                timestamp: jump.timestamp,
-                entity_parent_start_index: None,
-                jump: jump.jump,
             }),
             PublicOplogEntry::Interrupted(p) => Ok(OplogEntry::Interrupted {
                 timestamp: p.timestamp,

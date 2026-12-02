@@ -55,7 +55,8 @@ and entity bodies), `retries.md` (in-function versus trap-based retries), and
 
 3. **Durable agent RPC is exactly-once at the logical callee-invocation level.** Dispatch attempts
    (replay, transport retry, incomplete-call repair) share a durable key. An executing target persists one
-   invocation and result; read-only cache hits/followers persist neither. Attempts are not executions. Owner:
+   invocation and result; read-only cache hits/followers persist neither, except that a trigger
+   (`requires_own_record`) skips the cache hit because its handle observes the invocation by ID. Attempts are not executions. Owner:
    `durable_host/rpc/mod.rs`
    (`IdempotencyKeyPosition::derive(start_index)`), `worker/mod.rs::enqueue_worker_invocation_with_effect`
    (`lookup_invocation_result` dedupe before appending `PendingAgentInvocation`).
@@ -189,24 +190,31 @@ Delivery requires the scheduled entry still to exist and be due, then starts an 
 notifies its resident loop. It never appends another invocation. The recovery index follows status
 changes, and the entry was future at the last one, so delivery adds a durable target to
 `RunningWorkers` before the start: the wake is acknowledged once the start begins, and a crash
-before `AgentInvocationStarted` must still be recovered. Token cancellation validates the
-incarnation-bound receipt and recorded scheduling owner, commits pending removal before removing
-the wake, and shares the instance mutex with the committed pending-to-started transition. If
-cancellation wins, selected-but-not-started work is skipped without executing. The
+before `AgentInvocationStarted` must still be recovered. Cancellation through the invocation
+handle (`golem::rpc::invocation::cancel`, `Rpc::invocation_handle`) authorizes the persisted
+starter of the invocation or a caller with the `CancelInvocation` permission. The starter check
+compares the immediate principal; for a tool starter it also compares the original principal,
+because every user of a tool shares the tool's principal. An anonymous original equals no
+principal, so such a tool starter is reached only with management permission. Cancellation
+commits pending removal before removing the wake, and shares the instance mutex with the
+committed pending-to-started transition. If cancellation wins, selected-but-not-started work is
+skipped without executing. The
 `CancelPendingInvocation` entry retains the key in invocation-result membership, so a same-key
 schedule retry cannot restore the pending entry, even after restart or recent-index eviction.
 Result lookup reports cancellation rather than a successful execution. Cancelling an invocation
-that is no longer pending does not replace its completed result. If start wins, token cancellation
-returns false. A delayed wake cannot recreate cancelled work.
+that is no longer pending does not replace its completed result. If start wins, handle
+cancellation reports `cannot-cancel-running`. A delayed wake cannot recreate cancelled work.
 An ephemeral target is created at schedule time (`create_demand`, then `schedule_invocation`), so
 its pending entry is committed like a durable target's. Its first start waits for the due wake; an
 ephemeral wake that finds the agent inactive is acknowledged. Ephemeral targets are not in
 `RunningWorkers` and the wake is acknowledged once the start begins, so an executor lost before the
 start commits `Restart` loses the scheduled invocation, as fail-stop allows. Cancelling a scheduled
-invocation on a never-started ephemeral target, through either its token or the public cancellation
-endpoint, also withdraws its constructor reservation under the instance mutex. A later resume or
-reconstruction runs neither the constructor nor the cancelled method. Token cancellation returns
-false once execution has begun; ordinary public cancellation keeps its existing pending-work rules.
+invocation on a never-started ephemeral target, through either its handle or the public
+cancellation endpoint, also withdraws its constructor reservation under the instance mutex. A later resume or
+reconstruction runs neither the constructor nor the cancelled method. Once an ephemeral target's
+execution has begun, handle, public and export-stream session cancellation answer
+`cannot-cancel-running`, because withdrawing its one method would leave a constructor that ran
+for nothing.
 When an owner finishes construction, it registers the wake of every folded future entry
 again. Scheduler storage keeps an existing entry for the same schedule id, so this only restores a
 wake lost between the pending commit and the wake insert. A cancellation that commits during
@@ -1132,7 +1140,7 @@ crash may have reached the peer, and the guest sees only the loss.
 P3 HTTP monthly tests in `tests/api/interruption/host/p3/http/` withhold response headers or the
 body suffix at the peer. Recovery retains the original send, consume-body parent and chunk Starts.
 It verifies an already-delivered prefix before appending the suffix. There is no synthetic batched
-scope or recovery Jump. The assertions require exact output, HTTP key, invocation count, terminals,
+scope or revert. The assertions require exact output, HTTP key, invocation count, terminals,
 delivery markers and the full committed raw prefix. P2 HTTP producers and their dedicated tests
 were removed with that unsupported API.
 
@@ -1408,6 +1416,76 @@ or rewrites the unreadable data. The `try_*` reads of `Oplog` and `OplogService`
 maintenance reads: they return every storage failure as text for the transfer and the sweep to
 retry.
 
+The retained start of an agent oplog is the first index that the oplog keeps
+(`services/oplog/retention/`). It is a key-value record in the persistent namespace
+`AgentOplogRetention`, with one field for each agent mode. An absent record means index 1. Oplog
+indexes never renumber, and the start only moves forward. `advance_oplog_retention` folds the raw
+revision changes strictly before the new start. It writes the start and revision together with a
+compare-and-set. If another advance wins, it reads the new boundary and folds again. Only tests
+write the record, so in production every oplog starts at
+index 1. `RetentionOplogService` sits directly on the base oplog service, below the plugin
+forwarding layer, and it is the only layer that reads the record. A staged oplog
+(`create_staged`) is the handle of the inner service. `create` and `create_fresh` read no record,
+so a new oplog starts at index 1; a later `open` reads the record. `Oplog::retention` and
+`OplogService::retention` give the plain `OplogRetention` value. Its pure rules give the reads:
+a walk in chunks reads with `chunk`, and a public page reads with `page`; `range`, `clamp`,
+`retains`, `create_read` and the agent checks give the rest. A walk with a fixed start, such as a
+fold from a status baseline, a replay cursor walk, `max_issued_epoch` or the creation receipt of
+a fork export, counts its reads itself and does not move its start. The lookup of the component
+revision of a fresh public read (`scan_component_revision`) uses the revision before the retained
+start, then folds the retained entries before the page's start. It charges each scanned batch to
+its allowance. An update at the retained start still applies when the reader reads that entry.
+The replay cursor reads each deleted region from the
+retained start (`deleted_region_contains_start`), because a snapshot recovery skips the region
+from index 2 to the snapshot. Some walks need the
+whole history, because a walk from the start gives a wrong result: the full status rebuild, the
+revert preflight, the epoch fence of a stream fork revert (`max_issued_epoch`) and the creation
+receipt of a fork export. The full status rebuild, the revert preflight and `max_issued_epoch`
+with no earlier fork cut read more than the `Create` entry from index 1, so they fail as expired at
+any start above 1. Only the creation receipt reads the `Create` entry alone and then from index 2,
+so it reads with no error at a start of 2. A read below the start returns
+`OplogReadError::Expired { retained_start }`. The exceptions are an empty read and a read of the
+`Create` entry alone at index 1, because that entry is the identity of the agent. A read of more
+than the `Create` entry from index 1 is expired. This includes a page and a guest chunk, because a
+page has no fixed end. `range` and `chunk` do not refuse such a start: they move it to the retained
+start. When a public page has no `from` or cursor, the worker service asks the internal metadata
+RPC for the retained start. It authorizes the page window before dispatch and passes that start
+explicitly. A concurrent advance past the authorized start returns expiry. The service does not
+retry at a new start. A new guest search starts at or after the retained start. The host parses the query
+before resolving the start. If the start is after the authorized window, the batch moves the cursor
+to the start without scanning candidates. The revision lookup can still read metadata such as
+`Create`. The search leaves its cursor unchanged if the query is invalid, the read fails or the grant
+denies the batch (`SearchOplogEntry::apply`),
+so its next batch still starts at the retained start. The count-based revert walk
+(`cut_point::cut_before_last_invocations`) takes the retention and ends at the retained start. The
+single entry read of the public oplog serves the `Create` entry. A `Gap` that ends below
+the start becomes the same error, and a gap that ends at or after the start stays a read error.
+At full retention, `length` keeps the underlying count. After a cut it counts from the retained
+start through the committed tail and still returns an error if a layer cannot count its storage.
+The last index does not change. A range page checks its
+`to` and its cursor against the start before it checks the range, so a range without `from` whose
+`to` or cursor is below the start is expired. When the walk of the last error reaches the start
+with no invocation boundary and no error while the agent is failed or retrying, the last error is
+the expired error. The revert walk gives no cut when the last index is below the start. The stream readers keep
+the expired error typed: the consumer probe and attachment check the record that introduced the
+reader, the consumer journal scans the retained suffix, and the producer index uses
+`unknown_local_stream` to distinguish an expired
+local stream reference from corrupt history. A nested registration whose parent is below the
+start gives `CorruptHistory`. A handle of a stream that the index does not know is expired when
+the start is above 1, and a cursor below the start is expired. A producer request keeps only the
+expired read error typed (`DurableStreamRemoteError::from_producer`). The expired error becomes
+`WorkerExecutorError::OplogFailed` with the cause `OplogFailure::Expired`. It crosses gRPC as
+`OplogExpired` and REST as HTTP 400 `OPLOG_EXPIRED`, and the guest oplog API gives it as
+`internal-error` whose text names the expired cause and the retained start
+(`guest_oplog_read_error`). A status fold from a cached status that is two or more entries below the
+retained start, so that its fold reads below it, is expired, and the status goes on to the clean
+status checkpoint. An initialization whose result is below the
+start is answered from the status while the status holds that result (its exact membership or its
+recent results): a completed constructor result in `invocation_results` proves
+that the agent was initialized, and the status names the key of the initialization of a fork. A recovery that has no usable restore source at or after the start fails with this
+error and keeps the oplog. `delete` removes the record only after the delete of the oplog returns
+`Ok` (fenced for a durable oplog), so a refused delete keeps the start.
+
 Opening an oplog can fail (`OplogService::open`/`create`, `OplogConstructor::create_oplog`): an
 archive level whose last index does not read, or whose owning-epoch record fails after its
 retries, fails the open, and the open-oplog cache keeps nothing. The open fails with
@@ -1558,7 +1636,7 @@ in `worker/status/tests.rs` and `ordinary_agent_is_not_never_live_after_restart`
 Lifecycle operations acquire the cached or persisted `Worker` through an existing-only path, so
 interrupt, delete, resume, update, revert, plugin changes, file reads and listings, wallet
 reads, cancel and connect never create an absent agent.
-Management mutations carry the fingerprint of the metadata authorized by the worker service through every routing retry, even when the caller omitted `expectedFingerprint`. Delete compares it under the instance mutex before claiming deletion. Interrupt, resume, update, revert, plugin changes and public cancellation check the acquired worker under the same mutex, then operate only on that pinned worker. Fork carries the authorized source fingerprint into the source-oplog lifecycle guard. A retry cannot capture the fingerprint of a replacement at the same ID. Scheduled token cancellation and promise completion retain their separate incarnation-bound authority.
+Management mutations carry the fingerprint of the metadata authorized by the worker service through every routing retry, even when the caller omitted `expectedFingerprint`. Delete compares it under the instance mutex before claiming deletion. Interrupt, resume, update, revert, plugin changes and public cancellation check the acquired worker under the same mutex, then operate only on that pinned worker. Fork carries the authorized source fingerprint into the source-oplog lifecycle guard. A retry cannot capture the fingerprint of a replacement at the same ID. Invocation-handle operations and promise completion retain their separate incarnation-bound authority.
 `ActiveAgents::get_existing_with_fingerprint` is the one exact-incarnation guard: with an expected
 `AgentFingerprint` it answers `AgentNotFound` for an absent agent and for another incarnation,
 whether the worker was resident or loaded cold. A caller that joined another caller's load loads
@@ -2154,6 +2232,14 @@ failure. External peers must deduplicate ambiguous writes. Preview 2 HTTP is not
 Rust uses `golem_rust::http`.
 Tests: `tests/http/concurrent_recovery.rs`.
 
+**Guest request writes have their own observation boundary.** In primary Agent Stores outside observational owners, `request.new` prepares contents and trailers recorders (`p3/http/request_write.rs`). `client.send` installs their interceptors synchronously, contents then trailers, before its first await or native body construction. A write already pending at installation reserves its identity there; later writes reserve at synchronous native issue, never at first poll. Each identified write takes a distinct ordinal in the guest import order under the invocation anchor and prevents earlier imports from reserving lazily after it. Writes inside a custom invocation body or observational owner, during snapshotting or outside an invocation remain unidentified. A request handle whose send or writes cross a completed custom invocation boundary is unsupported: replay skips that body's guest state. Pre-send consume-body and request drop discard uninstalled interceptors, preserving guest-to-guest reads and cancellation. Host-produced contents bypass both interceptors because recovering a native HTTP body can close its trailers reader. `HostStreamFrame` records transmitted data, not the guest's accepted count. Each write's Start records its identity, sequence, offered count and accepted Completed/Dropped/Cancelled outcome; its End is empty. Replay forwards exactly the recorded prefix and delivers the acknowledgement at the recorded completion boundary. Entity Stores, observational owners and requests with host-produced contents retain native acknowledgement behavior, including for guest-written trailers; their existing live/replay acknowledgement divergence remains a limitation.
+
+Native acceptance waits before Start, parked without a live-call permit: a later guest action can be needed to make the consumer accept. Start and End then append as active work. Repair of an incomplete Start takes the accepted outcome from Start rather than waiting for native acceptance again. An observation claim waits for cursor progress when other guest calls precede its Start; an unaccepted observation may remain absent through the replay tail. A different function or parent with the same identity is indexed divergence, including a new contents write at the ordinal of recorded trailers. Sequence and offered-count mismatches retain the write Start's index. A genuinely absent write whose guest now awaits it before reaching later ordinals can still wait; identities do not prove global quiescence. Ordinary host-call claims remain strict. A pending canonical guest write keeps its invocation alive, so this claim does not park across invocation finishes. The Wasmtime placeholder consumer preserves canonical queued cancellation and EOF when the guest drops an unwritten stream before installation.
+
+Each write takes its ordinal from the issuing invocation's `ImportOrdinals` and captures that invocation's attribution and tail-work tracker at the same synchronous issue boundary. The recorder creates the write's activity only when it receives the write at the first poll, so an issued write that the consumer has not polled holds neither settlement nor idle. Its recorder runs under that capture, not the invocation that created the request. A request retained across agent invocations therefore records and settles each write for the invocation that issues it. A deferred observation whose Start was reverted waits for the natural replay tail before recording a new outcome; deleted history does not release it ahead of surviving history.
+
+Request construction and `consume-body` classify their transmission pipes as relays, as response construction and consumption do: they wait for guest action and cannot keep the owner busy. These scopes end before send, but a pipe keeps its relay classification after send. A guest that needs upload completion must await the transmission result. If the server responds early and the guest never demands that result, the remaining upload does not hold the owner's idle: the invocation can settle and the next invocation can start while it continues. A live transmission relay still vetoes automatic suspension. Relay classification makes no completion guarantee for an undemanded upload across Store loss.
+
 The outgoing request's `body-transmission` result is also a guest input. Its Store task uses
 deferred completion and the transmission `FutureReader` retains the delivery token until its
 terminal observer confirms consumption or discard. Live and replay both use the fresh-block
@@ -2582,7 +2668,7 @@ input to the ID; the raw key is not stored.
 A request carries an `InvocationRequestKey`, and admission finalizes it with
 `finalize(agent_id, fingerprint, operation)` once the target's fingerprint is known
 (`grpc/invocation_session/admission.rs`, `services/rpc/direct.rs`, `durable_host/rpc/target.rs`,
-`durable_host/rpc/schedule.rs`):
+`durable_host/rpc/schedule/mod.rs`):
 
 | Variant | Source | Unique part |
 |---|---|---|
@@ -2827,8 +2913,8 @@ a `CancelInvocationOutcome`: `Withdrawn`, `Running` (REST 409; a running invocat
 cancelled yet) or `NotPending` (finished or unknown). `withdraw_pending_invocation` commits
 `CancelPendingInvocation`, then publishes the completion, so callers that wait on the key wake with
 `cancelled`. A reused key, invoke-and-await, lookup mode (`InvocationStatus::Cancelled`) and RPC all
-answer the same outcome; RPC maps it to a permanent error with the detail `invocation-cancelled`,
-so a caller never retries a cancelled callee.
+answer the same outcome; RPC maps it to the permanent `rpc-error.cancelled`, so a caller never
+retries a cancelled callee.
 
 Each result position (`InvocationResultPosition`) also records how the invocation ended
 (`InvocationEnd`), its operation (the method name or `tool:<tool>/<command path>`, at most
@@ -3232,9 +3318,11 @@ repairs, retain admission without re-authorizing.
    (`golem::rpc::wasm-rpc.activate`, live or repaired) is the only step that may create the
    target. Re-activating a replayed `ReplayPending` target (`activate_rpc_target` with the
    recorded fingerprint) builds a `ReplayedDemand` and sends no create request. Every scalar
-   `invoke` / `invoke-and-await` dispatch then carries `expected_callee_fingerprint`; ephemeral
-   targets carry none. Pinned local dispatch (`services/rpc/direct.rs`) resolves the callee only
-   through `get_existing_with_fingerprint` and never creates it, and the local streaming path uses
+   `trigger` / `invoke-and-await` dispatch then carries `expected_callee_fingerprint`; ephemeral
+   targets carry none. `schedule` always pins its target: for an ephemeral target, the
+   fingerprint of the instance its `create_demand` prepares at schedule time. Pinned local
+   dispatch (`services/rpc/direct.rs`) resolves the callee only through
+   `get_existing_with_fingerprint` and never creates it, and the local streaming path uses
    the exact-existing lookup too. An unpinned ephemeral call may still create its instance, keyed by
    the owner key of its `request_key`. Pinned local dispatch holds no task-scope bind, so a deletion
    can still finish between the lookup and the enqueue; a refusal before admission is therefore
@@ -3247,6 +3335,32 @@ repairs, retain admission without re-authorizing.
    and recorded in the call's `End`; a call that meets a deletion still running gets the
    refusal an unpinned caller gets. The method never runs on another incarnation, and an
    executor restart does not create the deleted child again.
+
+`trigger` and `schedule` (`golem::rpc::wasm-rpc`) return an `invocation` handle only after the
+target durably accepts the invocation; their `End` records the accepted invocation ID
+(`GolemRpcInvocationAccepted`), and completed replay rebuilds the handle from that ID without
+contacting the target. The `End` records an error only when no invocation was admitted: a
+permanent refusal, or an exhausted failure to prepare an ephemeral `trigger` target (preparation
+never starts execution). A transient failure of the dispatch may come after the target committed
+the invocation, so it is never recorded: `trigger` retries it in the call, and once the retries
+are exhausted it traps (`permanent_refusal`) and leaves the `Start` incomplete; `schedule` traps
+at once. The in-call retries and the trap share one retry state (the trap's `retry_from`), so a
+policy that the in-call retries exhausted stays exhausted and the calling agent fails; a repair,
+when a trap policy or a resume allows one, sends the same key. The guest never gets an error for
+an invocation that the target holds. The handle's own operations live in
+`durable_host/rpc/invocation/mod.rs`.
+`get`, `id` and dropping a handle are local and record nothing; dropping a handle, or
+abandoning its `await`, releases only the observation and never cancels the invocation.
+`status` and `await` are `ReadRemote` calls (`golem::rpc::invocation`), so replay returns the
+recorded status or result rather than the current one. `cancel` is a `WriteRemote` call.
+Repairing an incomplete handle call sends the same ID-addressed request again and never
+resubmits the invocation: an incomplete `await` attaches to the same existing invocation, and a
+repaired `cancel` that the first attempt already withdrew answers `false`. The target
+authorizes every handle operation (recorded immediate caller or management permission) before
+it discloses the invocation. An operational failure (an unreachable or rerouted target, an
+unestablished owner) is asked again in the call under the agent's retry policy, which appends an
+in-call retry `Error` (with `retrying_start_index`) per attempt; once the retries are exhausted it
+traps and leaves the `Start` incomplete. It is never recorded as the call's answer.
 
 ### Pending RPC waits and proactive suspension
 `OwnerExecution` shares one `OwnerSuspension` authority across the primary, entity and native
@@ -4105,8 +4219,8 @@ scanned for the links: the status fold keeps them in `AgentStatusRecord::resolve
 for A and AAAA records (an answer holds only the queried type), loads external lookup payloads
 before the fold as it does for `StreamSession` records (the revert fold too), and leaves out
 entity bodies, observational calls
-and history that no replay runs (`RegionFold::unreplayed`: deleted, jumped and failed update
-attempts; a `Jump`, `Revert` or `FailedUpdate` over folded history refolds the status from the
+and history that no replay runs (`RegionFold::unreplayed`: deleted history and failed update
+attempts; a `Revert` or `FailedUpdate` over folded history refolds the status from the
 start). The index uses `im` collections, so a status clone shares it. The status cache keeps the
 links in their own `resolved-names` field and the lookups and entity scopes that the fold still
 follows in `followed-lookups`; each is written only when it changes, so a call that links nothing
@@ -4682,6 +4796,8 @@ The batch caller is part of that request: the installed plugin's `installed_by` 
 and the source agent as immediate, both pinned by the delivery snapshot. The first batch also
 creates the processor owner, so its caller is the owner's recorded creator.
 
+The status fold tracks active plugins and processor checkpoints together. It keeps checkpoint progress while a plugin is active or a batch is in flight. When a checkpoint confirms the outstanding batch for an inactive plugin, the fold drops the checkpoint. A later activation starts at its own index. The same rule applies at a checkpoint or chunk boundary. The resident forwarder is unchanged.
+
 ## Permission-card handles
 
 Persistent `derive` and `derive-from-wallet` return the host-tagged `persistent-card` sum:
@@ -4736,8 +4852,9 @@ after `CardDerived` reuses the recorded child instead of creating it again. Test
 ### Card authorization decisions
 
 Guest `search-oplog.get-next` authorizes a 100-index window from the search cursor. The host caps
-the scan budget for that call to the window size before reading entries. A batch can advance the
-cursor without finding a match. The first batch pins the oplog end separately, and each new live
+the candidate budget to the window size, also at full retention. Revision lookup and the pinned
+oplog end are separate metadata reads. A batch can advance the cursor without finding a match,
+and each new live
 batch checks the grant for its own window. Completed calls replay their recorded results.
 
 Card events are hints. When replay commits a recorded entry, `skip_forward` publishes every card

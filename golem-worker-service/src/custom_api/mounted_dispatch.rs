@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use crate::config::HttpSessionLimits;
 use crate::service::worker::{AgentBinding, WorkerService};
+use golem_service_base::model::auth::surface::Surface;
 
 /// Owns mounted-route selection and both mounted storage backends. Guest HTTP value/body
 /// adaptation remains in [`RawHandler`], while invocation transport/recovery remains in
@@ -128,6 +129,7 @@ impl MountedDispatch {
                 },
                 key,
                 super::call_agent::caller_from_request(request)?,
+                Surface::HttpRoute,
             )
             .await?;
         let location = create_location(behavior, agent.agent_id)?;

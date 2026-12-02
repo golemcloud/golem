@@ -56,7 +56,11 @@ pub suberror SchemaError {
     reason~ : String
   )
   InvalidRegex(tag~ : String, regex~ : String, message~ : String)
-  ReservedRole(String)
+  /// A type with the `standard-multimodal` or `task-update` role does not
+  /// have that role's shape; `reason` is the first difference.
+  RoleShapeMismatch(role~ : String, reason~ : String)
+  /// A shape role on a field, a case or a union branch: it belongs to a type.
+  MisplacedRole(String)
   TextLengthRangeInverted
   BinaryByteRangeInverted
   /// An `Option<X>` was declared where `X` is itself nullable on the canonical
@@ -142,13 +146,13 @@ fn check_type(
   known : Map[String, Unit],
   errors : Array[SchemaError],
 ) -> Unit {
-  check_reserved_role(ty.metadata, errors)
+  check_type_role(graph, ty, known, errors)
   match ty.body {
     Ref(id) => if !known.contains(id) { errors.push(DanglingRef(id)) }
     Record(fields) => {
       let seen : Map[String, Unit] = Map([])
       for f in fields {
-        check_reserved_role(f.metadata, errors)
+        check_member_role(f.metadata, errors)
         if !set_insert(seen, f.name) {
           errors.push(DuplicateFieldName(f.name))
         }
@@ -161,7 +165,7 @@ fn check_type(
       }
       let seen : Map[String, Unit] = Map([])
       for c in cases {
-        check_reserved_role(c.metadata, errors)
+        check_member_role(c.metadata, errors)
         if !set_insert(seen, c.name) {
           errors.push(DuplicateVariantCase(c.name))
         }
@@ -249,15 +253,32 @@ fn check_type(
 }
 
 ///|
-fn check_reserved_role(
+/// The shape roles belong to a type, never to a field, a case or a union branch.
+fn check_member_role(
   metadata : @types.MetadataEnvelope,
   errors : Array[SchemaError],
 ) -> Unit {
-  match metadata.role {
-    Some(@types.StandardMultimodal) =>
-      errors.push(ReservedRole("standard-multimodal"))
-    Some(@types.TaskUpdate) => errors.push(ReservedRole("task-update"))
-    _ => ()
+  match shape_role_name(metadata.role) {
+    Some(role) => errors.push(MisplacedRole(role))
+    None => ()
+  }
+}
+
+///|
+fn check_type_role(
+  graph : SchemaGraph,
+  ty : SchemaType,
+  known : Map[String, Unit],
+  errors : Array[SchemaError],
+) -> Unit {
+  guard shape_role_name(ty.metadata.role) is Some(role) else { return }
+  // An unresolvable reference is reported by the reference check itself.
+  if ty.body is Ref(id) && !known.contains(id) {
+    return
+  }
+  match check_role_shape(graph, ty) {
+    Some(reason) => errors.push(RoleShapeMismatch(role~, reason~))
+    None => ()
   }
 }
 
@@ -456,7 +477,7 @@ fn validate_union(
   }
   let seen : Map[String, Unit] = Map([])
   for branch in branches {
-    check_reserved_role(branch.metadata, errors)
+    check_member_role(branch.metadata, errors)
     if !set_insert(seen, branch.tag) {
       errors.push(DuplicateUnionTag(branch.tag))
     }
