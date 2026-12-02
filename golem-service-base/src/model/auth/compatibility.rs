@@ -14,12 +14,12 @@
 
 use super::audit::{AuditContext, DecisionAudit};
 use super::surface::Surface;
-use super::{AuthCtx, AuthorizationError, Authorizer};
+use super::{AuthCtx, AuthorizationError, Authorizer, RefuseSelfTarget};
 use async_trait::async_trait;
 use golem_common::model::account::AccountId;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::authority::{
-    AuthorizationRequest, Decision, Grantors, Operation, Scope, Target,
+    AuthorizationRequest, Decision, Denial, Grantors, Operation, Scope, Target,
 };
 use golem_common::model::caller::{AccountAuthentication, AccountPrincipal, Caller, Principal};
 use golem_common::model::card::{
@@ -164,6 +164,9 @@ impl Authorizer for CompatibilityAuthorizer<'_> {
 ///
 /// The decision is audited: its record names `surface`, and an allowed operation whose record
 /// cannot be written fails with [`AuthorizationError::AuditUnavailable`] and must not run.
+///
+/// An agent's management control of itself is refused before today's checks
+/// ([`RefuseSelfTarget`]) with [`AuthorizationError::SelfTarget`], and audited like any denial.
 pub async fn decide_with_todays_checks(
     auth: &AuthCtx,
     request: AuthorizationRequest,
@@ -174,11 +177,14 @@ pub async fn decide_with_todays_checks(
     if auth.is_system() {
         return Ok(Grantors::default());
     }
-    let authorizer = audit.authorizer(CompatibilityAuthorizer::new(auth, checks));
+    let authorizer = audit.authorizer(RefuseSelfTarget::new(CompatibilityAuthorizer::new(
+        auth, checks,
+    )));
     let context = AuditContext::for_request(auth, surface);
     match authorizer.decide(&request, &context).await {
         Ok(Decision::Allow(grantors)) => Ok(grantors),
-        Ok(Decision::Deny(_)) => Err(authorizer.inner().todays_error(&request)),
+        Ok(Decision::Deny(Denial::SelfTarget)) => Err(AuthorizationError::SelfTarget),
+        Ok(Decision::Deny(_)) => Err(authorizer.inner().inner().todays_error(&request)),
         Err(unavailable) => Err(AuthorizationError::AuditUnavailable(unavailable)),
     }
 }
