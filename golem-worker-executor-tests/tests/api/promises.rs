@@ -14,6 +14,7 @@
 
 use super::support::promise_id_from_value;
 use super::*;
+use golem_common::base_model::sealed_id::{SealedId, SealedIdKind, SealedIdOwner, SealingKeyRing};
 use golem_test_framework::dsl::within;
 use golem_worker_executor::services::promise::promise_namespace_of;
 use golem_worker_executor::storage::keyvalue::fault_injecting::{
@@ -251,11 +252,41 @@ async fn promise_of_a_deleted_incarnation_does_not_reach_the_recreated_agent(
 
     // The new incarnation restarts its oplog, so its promises can reuse the deleted
     // incarnation's oplog indexes. An ID that differs from the new promise only in the
-    // fingerprint must not reach it.
-    let colliding_promise_id = PromiseId {
-        fingerprint: old_promise_id.fingerprint,
-        ..new_promise_id.clone()
+    // fingerprint must not reach it. A sealed ID of the deleted incarnation with the new
+    // promise's number opens to exactly that ID: sealing keeps the deleted incarnation's
+    // fingerprint, so the owner's fingerprint check refuses it.
+    let ring = SealingKeyRing::new([(1, [0x5a; 32])])?;
+    let sealed = ring.seal(&SealedId::new(
+        SealedIdOwner::Agent {
+            environment_id: executor.context.default_environment_id,
+            agent_id: old_promise_id.agent_id,
+            fingerprint: old_promise_id.fingerprint,
+        },
+        SealedIdKind::Promise,
+        new_promise_id.oplog_idx.as_u64(),
+    ));
+    let opened = ring.open(SealedIdKind::Promise, &sealed)?;
+    let SealedIdOwner::Agent {
+        agent_id: opened_agent_id,
+        fingerprint: opened_fingerprint,
+        ..
+    } = opened.owner()
+    else {
+        bail!("a sealed agent owner opened as {:?}", opened.owner());
     };
+    let colliding_promise_id = PromiseId {
+        agent_id: opened_agent_id,
+        fingerprint: opened_fingerprint,
+        oplog_idx: OplogIndex::from_u64(opened.number()),
+    };
+    assert_eq!(
+        colliding_promise_id,
+        PromiseId {
+            fingerprint: old_promise_id.fingerprint,
+            ..new_promise_id.clone()
+        },
+        "the sealed ID keeps the deleted incarnation's fingerprint and the new promise's number"
+    );
     for promise_id in [&old_promise_id, &colliding_promise_id] {
         let error = executor
             .complete_promise(
