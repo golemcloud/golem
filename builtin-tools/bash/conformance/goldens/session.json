@@ -1,0 +1,128 @@
+{
+ "cases": {
+  "session: a command continues over several lines": {
+   "script": "bb7f13175b9176cd",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "1\n2\nyes\na\nb\none two\n"
+   }
+  },
+  "session: a function's return and a loop's break stay inside the line": {
+   "script": "25a8693554fe64f3",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "3\n1\ndone\n"
+   }
+  },
+  "session: a here-document reads the lines that follow it": {
+   "script": "62cf75923578734a",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "line 2\nafter\n"
+   }
+  },
+  "session: a syntax error ends its line, not the session": {
+   "script": "f20ab381e38b16d7",
+   "status": 0,
+   "stderr": {
+    "text": "bash: syntax error near unexpected token `)'\nbash: syntax error near unexpected token `then'\nexit\n"
+   },
+   "stdout": {
+    "text": "after 2\nagain\n"
+   }
+  },
+  "session: an error ends its command, not the session": {
+   "script": "b368a8970ef2fb0c",
+   "status": 0,
+   "stderr": {
+    "text": "bash: y: unset\nbash: nosuch-command: command not found\nexit\n"
+   },
+   "stdout": {
+    "text": "after 1\nstatus 127\n"
+   }
+  },
+  "session: comments and blank lines run nothing": {
+   "script": "ea284c75954d07d8",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "a\nb\n"
+   }
+  },
+  "session: directory, variables, functions, aliases and options carry from one line to the next": {
+   "script": "d82b86df6b79c6b5",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "f5\ng\n/tmp\n1\nN=5\n\non\n"
+   }
+  },
+  "session: exec ends it": {
+   "script": "355f0947cd92a896",
+   "status": 0,
+   "stderr": {
+    "text": ""
+   },
+   "stdout": {
+    "text": "before\n"
+   }
+  },
+  "session: exit ends it with its status and runs the EXIT trap": {
+   "script": "a3790d8bd4aac468",
+   "status": 3,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "sub 4\nbye\n"
+   }
+  },
+  "session: only an unescaped backslash outside a comment continues a line": {
+   "script": "462b2ff1791d2bf4",
+   "status": 0,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "esc \\\nc\nd\nodd \\e\n"
+   }
+  },
+  "session: set -e ends it at the first failure": {
+   "script": "5125e13575ae6a62",
+   "status": 1,
+   "stderr": {
+    "text": ""
+   },
+   "stdout": {
+    "text": "before\n"
+   }
+  },
+  "session: the end of the input ends it with the last status": {
+   "script": "0526256aa24993b3",
+   "status": 1,
+   "stderr": {
+    "text": "exit\n"
+   },
+   "stdout": {
+    "text": "last\n"
+   }
+  }
+ },
+ "oracle": {
+  "dockerfile": "eb9a581386453f85",
+  "profile": "34ef89961acc4344"
+ }
+}

@@ -28,11 +28,11 @@ export const writeJson = Effect.fn("conformance.writeJson")(function*(path: stri
 })
 
 // Scope owns the process; both streams drain concurrently, including when one fills its pipe.
-export const run = (argv: readonly [string, ...string[]], seconds = 60) =>
+export const run = (argv: readonly [string, ...string[]], seconds = 60, stdin = "") =>
   Effect.scoped(
     Effect.gen(function*() {
       const process = yield* Command.start(
-        Command.make(argv[0], ...argv.slice(1)).pipe(Command.feed(""))
+        Command.make(argv[0], ...argv.slice(1)).pipe(Command.feed(stdin))
       )
       // The platform finalizer sends TERM and waits. A case may ignore TERM, so force
       // termination before that finalizer runs on timeout or interruption.
