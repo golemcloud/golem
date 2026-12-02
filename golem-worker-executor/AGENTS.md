@@ -35,7 +35,8 @@ interactive examples; preserve unrelated content and verify changed walkthrough 
 
 Authoritative: oplog entries and payloads, `PendingAgentInvocation` / `AgentInvocationStarted` /
 `AgentInvocationFinished` / `AgentInvocationSettled`, idempotency keys and recorded results,
-`Start`/`End`/`Cancelled` and `CompletionDelivered`/`CompletionDiscarded` markers, update and
+`Start`/`End`/`Cancelled` and `CompletionDelivered`/`CompletionDiscarded` markers,
+`InvocationCancelRequested`/`InvocationCancelDelivered`, update and
 snapshot entries, and status folded from the oplog. Derived and disposable: `Store` memory,
 in-memory queues, caches, event subscriptions, spawned store tasks, sockets. Never let
 correctness after a restart depend on anything in the second list.
@@ -190,6 +191,40 @@ stays inline.
   runs with `Settled` buffered and the status `Running`. `Settled` is committed on its own when
   nothing is queued, for ephemeral agents, at the replay tail, and before resident work, an idle
   turn or a pending update.
+
+## Invocation cancellation
+
+Cancelling a started invocation is cooperative. It never aborts guest code or a host call in
+flight. A pending or scheduled invocation is withdrawn instead (`CancelPendingInvocation`,
+`InvocationEnd::Withdrawn`), except the pending method of an ephemeral target whose execution
+began, which gets a request like a started invocation.
+
+- **Acceptance.** `Worker::cancel_invocation` decides under the instance lock
+  (`CancelInvocationOutcome`). An invocation that executes, or whose background work runs
+  (`RunningInvocation::accepts_cancel_request`), gets one `InvocationCancelRequested`, also when
+  several requests race. An invocation whose background work was given up, or an agent that runs no
+  more code (`runs_no_more`), answers `NotPending`. A request after `AgentInvocationSettled`, or
+  after a terminal that no settlement follows, changes nothing.
+- **Registry.** `worker/cancel_requests.rs` holds the committed requests for every Store of the
+  worker. Add a key only after its entry is committed, so guest code never observes a request that
+  the oplog does not hold. Seed it once from the loaded status.
+- **Delivery.** Guest code observes a request only through `is-cancel-requested` (a durable
+  `ReadLocal` read) and the `cancel-requested` future. The producer of that future drives the
+  delivery (`durable_host/cancel_delivery.rs`): live, at a guest block that no import holds, it
+  reserves `InvocationCancelDelivered` and resolves the future in the same poll; replay resolves it
+  at the recorded marker. The marker is a delivery boundary, like `CompletionDelivered`. Closing
+  the invocation's entry closes the delivery under the marker's lock, so no marker follows the
+  settlement. The delivery is passive: it never holds back settlement or idle. An undelivered
+  request holds back automatic suspension (`CancelDeliveryHold`) and resumes a suspended agent.
+- **Outcome.** Guest code ends the invocation as cancelled by returning `agent-error.cancelled`.
+  The live write records `AgentError::Cancelled` only when a request of the invocation is
+  recorded, and `unrequested_cancel_failure` otherwise; replay accepts either recorded form,
+  because the registry no longer holds the key of an ended invocation. A cancelled failure is never
+  retried, and a later give-up leaves it `cancelled` (`InvocationEnd::Cancelled`). Code that catches
+  the request and returns a value completes.
+- **RPC.** Dropping an awaited call sends a best-effort, unrecorded cancel to the target
+  (`PendingWithdrawal`): it withdraws a pending invocation and requests the cancellation of a
+  started one. Its durable answer in the caller stays the call's `Cancelled` entry.
 
 ## External effects
 

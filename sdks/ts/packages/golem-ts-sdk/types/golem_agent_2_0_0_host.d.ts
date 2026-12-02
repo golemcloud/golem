@@ -83,7 +83,8 @@ declare module 'golem:agent/host@2.0.0' {
      * `input` encodes the method's parameter list. The returned result is
      * `none` for a `unit` output and `some(value)` for a `single` output.
      * Calls run concurrently with other calls of the same agent. Dropping an unfinished
-     * call withdraws the invocation on a best-effort basis while it has not started.
+     * call withdraws the invocation on a best-effort basis while it has not started, and
+     * sends it a cancel request while it runs.
      * @throws RpcError
      */
     invokeAndAwait(methodName: string, input: SchemaValueTree, scopeCard: PermissionCard | undefined): Promise<InvocationResultWithMetadata>;

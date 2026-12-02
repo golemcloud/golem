@@ -526,8 +526,8 @@ async fn materialize_input<U: Send + 'static, Ctx: WorkerCtx>(
 
 /// Asks the target to withdraw a dispatched invocation when the guest drops the awaiting
 /// subtask before its result arrived. The request is best effort and unrecorded: the dropped
-/// call's durable answer is its `Cancelled` entry, and a target that already started the
-/// invocation keeps running it.
+/// call's durable answer is its `Cancelled` entry. A target that already started the invocation
+/// records a cancel request, which its code may honour or ignore.
 struct PendingWithdrawal {
     armed: Option<Withdrawal>,
 }

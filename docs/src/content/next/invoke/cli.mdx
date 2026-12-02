@@ -183,9 +183,9 @@ The streaming output can be customized with the following parameters:
 - `--stream-no-timestamp` to hide timestamps in stream output
 - `--logs-only` to only show entries coming from the agent, suppressing invocation markers and stream status messages
 
-## Cancelling pending invocations
+## Cancelling invocations
 
-As invocations are executed sequentially, it is possible to cancel a pending or scheduled invocation before it starts executing. Select it by the agent and the idempotency key it was invoked with:
+A pending or scheduled invocation can be withdrawn before it starts executing, and a running invocation can be sent a cancel request, which its code may honour (see [Cancelling a running invocation](/next/develop/rpc#cancelling-a-running-invocation)). Select it by the agent and the idempotency key it was invoked with:
 
 ```shell copy
 golem invocation cancel --agent <agent-address> --idempotency-key <idempotency-key>

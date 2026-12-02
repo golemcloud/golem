@@ -127,7 +127,8 @@ export interface RemoteCallOptions {
   /**
    * Stops the call when the signal aborts: the returned promise rejects with the signal's reason.
    * A signal that is already aborted starts no invocation. An abort after the call started drops
-   * the call, which withdraws the invocation on a best-effort basis while it has not started.
+   * the call, which withdraws the invocation on a best-effort basis while it has not started,
+   * and sends it a cancel request while it runs.
    */
   signal?: AbortSignal;
   /**

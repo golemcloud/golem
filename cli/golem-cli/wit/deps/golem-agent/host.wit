@@ -159,7 +159,8 @@ interface host {
       /// `none` for a `unit` output and `some(value)` for a `single` output.
       ///
       /// Calls run concurrently with other calls of the same agent. Dropping an unfinished
-      /// call withdraws the invocation on a best-effort basis while it has not started.
+      /// call withdraws the invocation on a best-effort basis while it has not started, and
+      /// sends it a cancel request while it runs.
       invoke-and-await: async func(method-name: string, input: schema-value-tree, scope-card: option<borrow<permission-card>>) -> result<invocation-result-with-metadata, rpc-error>;
 
       /// Triggers the invocation of a remote method with the given parameters, and returns

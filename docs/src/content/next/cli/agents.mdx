@@ -343,13 +343,13 @@ golem invocation list --agent 'CounterAgent("my-counter")' --status pending --st
 
 A key is found only for the account that made the invocation, and invocations made through an HTTP route are not found by their key. An invocation ID is resolved in the current environment; select another one with `--environment`.
 
-If an invocation is enqueued or scheduled for an agent, but it has not been started yet, it can be cancelled:
+`invocation cancel` cancels an invocation:
 
 ```shell copy
 golem invocation cancel --agent 'CounterAgent("my-counter")' --idempotency-key my-key
 ```
 
-A running invocation cannot be cancelled. An invocation that already finished keeps its result, also while the background work it started still runs.
+An invocation that is enqueued or scheduled, but has not started yet, is withdrawn and ends as `cancelled`. A running invocation gets a cancel request: cancellation is cooperative, so the command records the request and returns, and the invocation's code decides whether to stop (see [Cancelling a running invocation](/next/develop/rpc#cancelling-a-running-invocation)). `invocation get` shows `Cancel requested: true` from the request until the invocation and its background work end. With `--await`, the command waits until the invocation ends: it exits with code 0 when the invocation ended `cancelled` or `completed`, and with an error when it ended `failed` or `background-failed`. A request also reaches the background work that an invocation started after it returned its result. An invocation that already finished keeps its result.
 
 ## Shell access
 

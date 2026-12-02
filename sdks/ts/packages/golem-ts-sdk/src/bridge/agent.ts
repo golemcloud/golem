@@ -762,7 +762,7 @@ function remoteTransport<Value>(
     let completed;
     try {
       // An abort after the call started drops the call, which withdraws the invocation on a
-      // best-effort basis while it has not started.
+      // best-effort basis while it has not started, and sends it a cancel request while it runs.
       completed = await withSignal(signal, () => rpc.invokeAndAwait(method, input, scope));
     } catch (error) {
       disposeOwnedWitResources(input);

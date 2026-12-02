@@ -202,8 +202,8 @@ skipped without executing. The
 `CancelPendingInvocation` entry retains the key in invocation-result membership, so a same-key
 schedule retry cannot restore the pending entry, even after restart or recent-index eviction.
 Result lookup reports cancellation rather than a successful execution. Cancelling an invocation
-that is no longer pending does not replace its completed result. If start wins, handle
-cancellation reports `cannot-cancel-running`. A delayed wake cannot recreate cancelled work.
+that is no longer pending does not replace its completed result. If start wins, cancellation
+records a cancel request instead (`CancelInvocationOutcome::Requested`). A delayed wake cannot recreate cancelled work.
 An ephemeral target is created at schedule time (`create_demand`, then `schedule_invocation`), so
 its pending entry is committed like a durable target's. Its first start waits for the due wake; an
 ephemeral wake that finds the agent inactive is acknowledged. Ephemeral targets are not in
@@ -212,9 +212,9 @@ start commits `Restart` loses the scheduled invocation, as fail-stop allows. Can
 invocation on a never-started ephemeral target, through either its handle or the public
 cancellation endpoint, also withdraws its constructor reservation under the instance mutex. A later resume or
 reconstruction runs neither the constructor nor the cancelled method. Once an ephemeral target's
-execution has begun, handle, public and export-stream session cancellation answer
-`cannot-cancel-running`, because withdrawing its one method would leave a constructor that ran
-for nothing.
+execution has begun, handle, public and export-stream session cancellation record a cancel
+request for its pending method instead of withdrawing it, because withdrawing its one method would
+leave a constructor that ran for nothing.
 When an owner finishes construction, it registers the wake of every folded future entry
 again. Scheduler storage keeps an existing entry for the same schedule id, so this only restores a
 wake lost between the pending commit and the wake insert. A cancellation that commits during
@@ -2932,15 +2932,67 @@ start (`read_only_cache/misses.rs`). The Store reports each start from its own s
 
 ### Cancelled invocations and the invocation listing
 
-A withdrawn pending or scheduled invocation ends with the typed outcome `cancelled`
-(`InvocationResult::Cancelled`, `WorkerExecutorError::InvocationCancelled`), not with a failure.
 `Worker::cancel_invocation` (`worker/lifecycle/mod.rs`) decides under the instance lock and answers
-a `CancelInvocationOutcome`: `Withdrawn`, `Running` (REST 409; a running invocation cannot be
-cancelled yet) or `NotPending` (finished or unknown). `withdraw_pending_invocation` commits
+a `CancelInvocationOutcome`: `Withdrawn` (pending or scheduled), `Requested` (started, see below)
+or `NotPending` (finished, unknown, background work given up, or an agent that exited or failed for
+good: `worker/invocations.rs::runs_no_more`). A withdrawn invocation ends with the typed outcome
+`cancelled` (`InvocationResult::Cancelled`, `WorkerExecutorError::InvocationCancelled`,
+`InvocationEnd::Withdrawn`), not with a failure. `withdraw_pending_invocation` commits
 `CancelPendingInvocation`, then publishes the completion, so callers that wait on the key wake with
 `cancelled`. A reused key, invoke-and-await, lookup mode (`InvocationStatus::Cancelled`) and RPC all
 answer the same outcome; RPC maps it to the permanent `rpc-error.cancelled`, so a caller never
 retries a cancelled callee.
+
+**Cancel requests of started invocations.** Cancelling a started invocation is cooperative: it
+never aborts guest code or a host call in flight.
+
+- *Acceptance.* An invocation that executes, or whose background work runs
+  (`RunningInvocation::accepts_cancel_request`, so `Settling` without a give-up too), and the
+  pending method of an ephemeral target whose execution began, get
+  `InvocationCancelRequested`, a hint that replay does not consume at its position. The decision
+  and the append run under the instance lock, so racing requests write one entry and a repeated
+  request writes none. The status fold keeps the first request per invocation in
+  `AgentStatusRecord::cancel_requests` and drops it at the invocation's `AgentInvocationSettled`, or
+  at a result that no settlement follows; a request after that changes nothing.
+  `InvocationSummary.cancel_requested` reads it. REST answers `202` while the invocation is not
+  terminal and `200` once it is.
+- *Registry.* `worker/cancel_requests.rs` holds the committed requests for every Store of every
+  resident generation. A key enters only after its entry is committed, so guest code never sees a
+  request the oplog lacks. It is seeded once from the loaded status, so a request that arrives
+  while a Store replays is neither lost nor seen twice.
+- *Delivery.* Guest code sees a request only through `golem:agent/invocation-context`:
+  `is-cancel-requested` (a durable `ReadLocal` read, `GolemAgentIsCancelRequested`) and the
+  `cancel-requested` future. The future's producer drives the delivery
+  (`durable_host/cancel_delivery.rs`), so the Store polls it. Live, it waits for the committed
+  request and a guest block that no import holds, and in one poll consumes that block, reserves
+  `InvocationCancelDelivered` and resolves the future, so the guest's reaction follows the marker.
+  Replay resolves the future at the recorded marker; a task of the delivery takes the replay
+  barrier there, because a dropped driving future would drop it. A cancel hold uses only a block of
+  the run that polls it (`DriverState::run_start`). The marker is a delivery boundary like
+  `CompletionDelivered`; a marker whose invocation is no longer open is inert. Closing the
+  invocation's entry closes the delivery under the lock that reserves the marker, so no marker
+  follows the settlement, and a request no guest code waits for records no marker. The delivery is
+  passive: it holds back neither settlement nor idle. An undelivered request holds back automatic
+  suspension (`CancelDeliveryHold`) and resumes a suspended agent.
+- *Outcome.* Guest code ends the invocation as cancelled by returning `agent-error.cancelled`. The
+  live write (`DurableWorkerCtx::returned_failure`) records `AgentError::Cancelled` only when the registry
+  holds a request of the invocation, and `unrequested_cancel_failure` otherwise; replay
+  (`ReplayState::agent_method_failure`) accepts either recorded form, because the registry no
+  longer holds the key of an ended invocation. A constructor's cancelled failure is decided where
+  its result is built. A cancelled failure is never retried; a later give-up leaves it `cancelled`
+  (`InvocationEnd::Cancelled`). Code that catches the request and returns a value completes.
+- *RPC.* Dropping an awaited call sends a best-effort, unrecorded cancel to the target
+  (`durable_host/rpc/invoke_and_await.rs::PendingWithdrawal`): it withdraws a pending invocation and
+  requests the cancellation of a started one. The caller's durable answer stays the call's
+  `Cancelled` entry. `invocation-handle.cancel` answers `true` for a withdrawal and for a recorded
+  request.
+- *Rust SDK.* `InvocationContext::signal()` returns a `CancelSignal` (sticky `is_requested()`,
+  `check()`, `cancelled().await`). A method returning `Err(Cancelled)`, or an `Err(e)` with
+  `IsCancelled::is_cancelled(&e)`, ends as `agent-error.cancelled`; the agent macro checks the
+  result with an autoref probe (`golem_rust::agentic::CancelProbe`).
+
+Tests: `golem-worker-executor-tests/tests/cancel_idiom.rs`, the cancel rows in `api/mod.rs` and
+`rpc/guest_invocation_handles.rs`, and the fold tests in `worker/status/tests.rs`.
 
 Each result position (`InvocationResultPosition`) also records how the invocation ended
 (`InvocationEnd`), its operation (the method name or `tool:<tool>/<command path>`, at most

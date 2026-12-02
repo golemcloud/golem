@@ -96,7 +96,8 @@ const borrowScopeCard = (
  *
  * Once `invokeAndAwait` is called, nothing is restored, even when it fails: the host may already
  * own the input. Interrupting the call aborts the signal of the host call, which drops it: the
- * host withdraws the invocation on a best-effort basis while it has not started.
+ * host withdraws the invocation on a best-effort basis while it has not started, and sends it a
+ * cancel request while it runs.
  */
 export const awaitInvocation = <R>(
   rpc: RpcConnection,

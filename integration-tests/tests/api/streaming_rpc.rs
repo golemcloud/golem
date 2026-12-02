@@ -1444,8 +1444,8 @@ async fn probe_answer(
 }
 
 /// A guest triggers invocations on a target that another executor owns and drives their
-/// handles there: the trigger returns while the target runs, a running invocation refuses
-/// cancellation, a pending one is withdrawn and awaits as cancelled, the running one delivers
+/// handles there: the trigger returns while the target runs, a running invocation records a
+/// cancel request, a pending one is withdrawn and awaits as cancelled, the running one delivers
 /// its result and completes, and after the target is deleted the handle is not found.
 #[test]
 #[timeout("4 minutes")]
