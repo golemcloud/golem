@@ -1,0 +1,449 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use async_trait::async_trait;
+use bytes::Bytes;
+use golem_client::model::{
+    ActivatePluginResponse, AgentMetadataDto, CompleteParameters, DeactivatePluginResponse,
+    DeleteWorkerResponse, ForkWorkerRequest, ForkWorkerResponse, GetFilesResponse,
+    GetOplogResponse, InterruptResponse, OplogInclude, ResumeResponse, RevertWorkerResponse,
+    RevertWorkerTarget, StoredCard, UpdateWorkerRequest, UpdateWorkerResponse,
+};
+use golem_common::base_model::card::{PublicInvocationWalletPin, WalletVersionToken};
+use golem_common::base_model::error::{ErrorBody, ErrorsBody};
+use golem_common::model::account::AccountId;
+use golem_common::model::caller::{PublicCaller, PublicPrincipal};
+use golem_common::model::component::ComponentRevision;
+use golem_common::model::environment::EnvironmentId;
+use golem_common::model::invocation_context::TraceId;
+use golem_common::model::lucene::Query;
+use golem_common::model::oplog::public_oplog_entry::{
+    AgentInvocationStartedParams, CreateParams, StartParams,
+};
+use golem_common::model::oplog::{
+    AgentMethodInvocationParameters, DurableInvocationId, OplogScan, PublicDurableFunctionType,
+};
+use golem_common::model::{InvocationId, OplogIndex, Timestamp};
+use golem_common::schema::{IntoTypedSchemaValue, SchemaValue};
+use golem_schema::Empty;
+use test_r::test;
+
+const ENVIRONMENT: Uuid = Uuid::from_u128(0xe0);
+
+fn agent(n: u128) -> AgentId {
+    AgentId(Uuid::from_u128(n))
+}
+
+fn fingerprint(agent_id: AgentId) -> Uuid {
+    Uuid::from_u128(agent_id.0.as_u128() + 0x1000)
+}
+
+fn not_found() -> golem_client::Error<WorkerError> {
+    golem_client::Error::Item(WorkerError::Error404(ErrorBody {
+        code: "NOT_FOUND".to_string(),
+        error: "not found".to_string(),
+        cause: None,
+    }))
+}
+
+fn expired() -> golem_client::Error<WorkerError> {
+    golem_client::Error::Item(WorkerError::Error400(ErrorsBody {
+        code: "OPLOG_EXPIRED".to_string(),
+        errors: vec!["the entries before the retained start expired".to_string()],
+        cause: None,
+    }))
+}
+
+/// The oplog of one agent in the fake server. Entry `n` has index `n + 1`.
+struct Oplog {
+    entries: Vec<PublicOplogEntryWithIndex>,
+    /// The first index that a page may start at; the entries before it expired.
+    retained_start: u64,
+}
+
+impl Oplog {
+    fn new(agent_id: AgentId) -> Self {
+        let mut oplog = Self {
+            entries: vec![],
+            retained_start: 1,
+        };
+        oplog.push(PublicOplogEntry::Create(CreateParams {
+            timestamp: Timestamp::from(0),
+            agent_id,
+            agent_type_name: None,
+            owner_kind: Default::default(),
+            agent_mode: golem_common::model::agent::AgentMode::Durable,
+            component_revision: ComponentRevision::new(0).unwrap(),
+            env: Default::default(),
+            created_by: AccountId(Uuid::from_u128(0xa0)),
+            environment_id: EnvironmentId(ENVIRONMENT),
+            parent: None,
+            component_size: 0,
+            initial_total_linear_memory_size: 0,
+            initial_active_plugins: Default::default(),
+            local_agent_config: vec![],
+            instance_id: fingerprint(agent_id),
+            never_live: false,
+            standalone_tool: None,
+        }));
+        oplog
+    }
+
+    fn push(&mut self, entry: PublicOplogEntry) -> u64 {
+        let index = self.entries.len() as u64 + 1;
+        self.entries.push(PublicOplogEntryWithIndex {
+            oplog_index: OplogIndex::from_u64(index),
+            attribution: PublicOplogEntryAttribution::Agent(Empty {}),
+            entry,
+        });
+        index
+    }
+
+    fn last_index(&self) -> u64 {
+        self.entries.len() as u64
+    }
+
+    fn started(&mut self, invocation_id: Uuid, method_name: &str) -> u64 {
+        self.push(PublicOplogEntry::AgentInvocationStarted(
+            AgentInvocationStartedParams {
+                timestamp: Timestamp::from(0),
+                invocation: PublicAgentInvocation::AgentMethodInvocation(
+                    AgentMethodInvocationParameters {
+                        invocation_id: InvocationId(invocation_id),
+                        method_name: method_name.to_string(),
+                        function_input: SchemaValue::Tuple { elements: vec![] }
+                            .into_typed_schema_value()
+                            .unwrap(),
+                        trace_id: TraceId::generate(),
+                        trace_states: vec![],
+                        invocation_context: vec![],
+                        caller: PublicCaller {
+                            original: PublicPrincipal::Anonymous(Empty {}),
+                            immediate: PublicPrincipal::Anonymous(Empty {}),
+                            tokens: vec![],
+                        },
+                    },
+                ),
+                wallet_pin: PublicInvocationWalletPin {
+                    wallet_token: WalletVersionToken {
+                        wallet_id_hash: [0; 32],
+                        generation: 1,
+                    },
+                    scope_card_id: None,
+                },
+            },
+        ))
+    }
+
+    /// A host call that is not an agent call, numbered under `anchor`.
+    fn host_call(&mut self, anchor: u64, request: &str) -> u64 {
+        self.push(PublicOplogEntry::Start(StartParams {
+            timestamp: Timestamp::from(0),
+            parent_start_index: None,
+            function_name: "golem::api::fork-agent".to_string(),
+            invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(anchor), 0)),
+            observational_owner: None,
+            request: Some(request.to_string().into_typed_schema_value().unwrap()),
+            durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
+            span_started: None,
+            denial: None,
+        }))
+    }
+}
+
+/// A worker service in memory that answers the oplog reads of a walk.
+///
+/// A search returns the entries that the query matches, with the matcher of the server. A range
+/// read reads at most `scan_entries` entries per request.
+struct FakeServer {
+    oplogs: HashMap<Uuid, Oplog>,
+    scan_entries: u64,
+}
+
+impl FakeServer {
+    fn new(oplogs: impl IntoIterator<Item = (AgentId, Oplog)>) -> Self {
+        Self {
+            oplogs: oplogs
+                .into_iter()
+                .map(|(agent_id, oplog)| (agent_id.0, oplog))
+                .collect(),
+            scan_entries: 1000,
+        }
+    }
+
+    fn oplog(&self, agent_id: &Uuid) -> Result<&Oplog, golem_client::Error<WorkerError>> {
+        self.oplogs.get(agent_id).ok_or_else(not_found)
+    }
+
+    async fn trace(&self, root: &OwnedInvocationId, max_nodes: usize) -> CallTree {
+        CallTreeWalk {
+            reads: self,
+            range_reads: self,
+            environment_id: ENVIRONMENT,
+            max_nodes,
+            page_size: 100,
+        }
+        .walk(root)
+        .await
+        .unwrap()
+    }
+}
+
+#[async_trait]
+impl WorkerClient for FakeServer {
+    async fn get_oplog(
+        &self,
+        environment_id: &Uuid,
+        agent_id: &Uuid,
+        from: Option<u64>,
+        count: u64,
+        cursor: Option<&OplogCursor>,
+        query: Option<&str>,
+        _include: Option<&OplogInclude>,
+        _expected_fingerprint: Option<&Uuid>,
+        to: Option<u64>,
+        scan_entries: Option<u64>,
+        _scan_millis: Option<u64>,
+    ) -> Result<GetOplogResponse, golem_client::Error<WorkerError>> {
+        assert_eq!(*environment_id, ENVIRONMENT);
+        let oplog = self.oplog(agent_id)?;
+        let last_index = oplog.last_index();
+        let start = cursor
+            .map(|cursor| cursor.next_oplog_index)
+            .or(from)
+            .unwrap_or(oplog.retained_start);
+        if start < oplog.retained_start {
+            return Err(expired());
+        }
+        let entries_from = |index: u64| oplog.entries[(index - 1) as usize..].iter();
+        if let Some(query) = query {
+            let query = Query::parse(query).unwrap();
+            let entries = entries_from(start)
+                .filter(|entry| entry.entry.matches(&query))
+                .take(count as usize)
+                .cloned()
+                .map(PublicOplogPageEntry::Included)
+                .collect();
+            return Ok(GetOplogResponse {
+                entries,
+                next: None,
+                first_index_in_chunk: start,
+                last_index,
+                scan: None,
+            });
+        }
+        let to = to.unwrap_or(last_index).min(last_index);
+        let allowance = scan_entries
+            .unwrap_or(self.scan_entries)
+            .min(self.scan_entries);
+        let read = (to + 1).saturating_sub(start).min(count).min(allowance);
+        let end = start + read;
+        let next = (end <= to).then(|| OplogCursor {
+            next_oplog_index: end,
+            current_component_revision: 0,
+            query_hash: String::new(),
+        });
+        Ok(GetOplogResponse {
+            entries: entries_from(start)
+                .take(read as usize)
+                .cloned()
+                .map(PublicOplogPageEntry::Included)
+                .collect(),
+            next: next.clone(),
+            first_index_in_chunk: start,
+            last_index,
+            scan: Some(OplogScan {
+                limit: OplogScanAllowance {
+                    entries: allowance,
+                    millis: 1000,
+                },
+                charged_entries: read,
+                charged_millis: 0,
+                exhausted: next.is_some() && read == allowance,
+            }),
+        })
+    }
+
+    async fn get_oplog_entry(
+        &self,
+        environment_id: &Uuid,
+        agent_id: &Uuid,
+        oplog_index: u64,
+        _component_revision: Option<u64>,
+        _include: Option<&OplogInclude>,
+        _expected_fingerprint: Option<&Uuid>,
+    ) -> Result<PublicOplogEntryWithIndex, golem_client::Error<WorkerError>> {
+        assert_eq!(*environment_id, ENVIRONMENT);
+        let oplog = self.oplog(agent_id)?;
+        // The server reads the `Create` entry also after it expired.
+        if oplog_index < oplog.retained_start && oplog_index != 1 {
+            return Err(expired());
+        }
+        oplog
+            .entries
+            .get((oplog_index - 1) as usize)
+            .cloned()
+            .ok_or_else(not_found)
+    }
+
+    async fn get_worker_metadata(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+    ) -> Result<AgentMetadataDto, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn delete_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+    ) -> Result<DeleteWorkerResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn complete_promise(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: &CompleteParameters,
+    ) -> Result<bool, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn interrupt_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<bool>,
+        _: Option<&Uuid>,
+    ) -> Result<InterruptResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn resume_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+    ) -> Result<ResumeResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn update_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+        _: &UpdateWorkerRequest,
+    ) -> Result<UpdateWorkerResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn get_files(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: &str,
+        _: Option<&Uuid>,
+    ) -> Result<GetFilesResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn get_agent_wallet(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+    ) -> Result<Vec<StoredCard>, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn get_file_content(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: &str,
+        _: Option<&Uuid>,
+    ) -> Result<Bytes, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn activate_plugin(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: i32,
+        _: Option<&Uuid>,
+    ) -> Result<ActivatePluginResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn deactivate_plugin(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: i32,
+        _: Option<&Uuid>,
+    ) -> Result<DeactivatePluginResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn revert_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+        _: &RevertWorkerTarget,
+    ) -> Result<RevertWorkerResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+
+    async fn fork_worker(
+        &self,
+        _: &Uuid,
+        _: &Uuid,
+        _: Option<&Uuid>,
+        _: &ForkWorkerRequest,
+    ) -> Result<ForkWorkerResponse, golem_client::Error<WorkerError>> {
+        unimplemented!()
+    }
+}
+
+#[test]
+async fn an_agent_whose_early_entries_expired_is_read() {
+    let root_agent = agent(1);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    for _ in 0..3 {
+        oplog.host_call(1, "earlier work");
+    }
+    let started = oplog.started(invocation, "run");
+    oplog.retained_start = started;
+    let server = FakeServer::new([(root_agent, oplog)]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    assert_eq!(tree.root.state, CallTreeNodeState::Read);
+    assert_eq!(tree.root.start_index, Some(started));
+    assert_eq!(tree.root.operation.as_deref(), Some("run"));
+}

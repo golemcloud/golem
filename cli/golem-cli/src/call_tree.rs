@@ -399,36 +399,20 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
         }
     }
 
-    /// The fingerprint of the agent, from the `instance_id` of its `Create` entry.
+    /// The fingerprint of the agent, from the `instance_id` of its `Create` entry. The entry
+    /// endpoint reads `Create` also after the entries before the retained start expired, when
+    /// a page from index 1 fails.
     async fn fingerprint(
         &self,
         agent_id: &AgentId,
     ) -> anyhow::Result<Result<AgentFingerprint, Denied>> {
-        let Ok(page) = self
+        let Ok(first) = self
             .reads
-            .get_oplog(
-                &self.environment_id,
-                &agent_id.0,
-                Some(1),
-                1,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
+            .get_oplog_entry(&self.environment_id, &agent_id.0, 1, None, None, None)
             .await
             .map(Ok)
             .or_else(denied)?
         else {
-            return Ok(Err(Denied));
-        };
-        let Some(first) = page.entries.first() else {
-            return Ok(Err(Denied));
-        };
-        let Ok(first) = self.full_entry(agent_id, first).await? else {
             return Ok(Err(Denied));
         };
         match first.entry {
@@ -538,3 +522,6 @@ fn assemble(slots: &mut [Slot], index: usize) -> CallTreeNode {
         .collect();
     node
 }
+
+#[cfg(test)]
+mod tests;
