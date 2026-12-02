@@ -19,15 +19,14 @@ use golem_client::api::{
     RegistryServiceClient,
 };
 use golem_client::model::{
-    AgentInvocationMode, AgentInvocationRequest, InvocationKind, InvocationOutcome,
+    AgentInvocationMode, AgentInvocationRequest, InvocationKind, InvocationOutcome, InvocationPage,
     InvocationState, InvocationSummary,
 };
 use golem_common::base_model::api::error_code;
+use golem_common::model::agent::{OwnedAgentId, ParsedAgentKey};
 use golem_common::model::auth::TokenSecret;
 use golem_common::model::component::{ComponentUpdate, ToolDeploymentConfigUpdate};
-use golem_common::model::permission_share::{
-    PermissionShareCreation, PermissionShareData, PermissionShareName,
-};
+use golem_common::model::environment::Environment;
 use golem_common::model::{AgentStatus, IdempotencyKey, PromiseId};
 use golem_common::schema::{
     ExternalSchemaValue, ExternalTypedSchemaValue, FromSchema, IntoSchema, IntoTypedSchemaValue,
@@ -37,8 +36,12 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::components::worker_service::{
     WorkerService, restartable::RestartableWorkerService,
 };
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
+use integration_tests::api_error::assert_api_error;
+use integration_tests::registry::{env_path, share_permissions};
+use jiff::Timestamp;
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -48,6 +51,14 @@ use uuid::Uuid;
 
 inherit_test_dep!(Tracing);
 inherit_test_dep!(EnvBasedTestDependencies);
+
+/// How long a test waits for an agent to suspend at its promise, or for the awaited call to be
+/// accepted.
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a test looks the awaited call up until it is accepted.
+const LOOKUP_POLL: Duration = Duration::from_millis(100);
+/// How long a test waits for the agent to fail after its background work traps.
+const FAIL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(IntoSchema)]
 struct StandaloneToolInput {
@@ -59,20 +70,52 @@ struct ToolInvocationReceipt {
     body: Value,
 }
 
-fn error_code<T: std::fmt::Debug>(
-    result: Result<T, golem_client::Error<InvocationError>>,
-) -> (u16, String) {
-    match result {
-        Err(golem_client::Error::Item(error)) => match error {
-            InvocationError::Error400(body) => (400, body.code),
-            InvocationError::Error401(body) => (401, body.code),
-            InvocationError::Error403(body) => (403, body.code),
-            InvocationError::Error404(body) => (404, body.code),
-            InvocationError::Error409(body) => (409, body.code),
-            other => panic!("unexpected invocation error {other:?}"),
-        },
-        other => panic!("expected an invocation error, got {other:?}"),
-    }
+/// The one invocation of `agent` that has the idempotency key `key`.
+async fn lookup_one(
+    client: &InvocationClientLive,
+    environment_id: &Uuid,
+    agent: &Uuid,
+    key: &IdempotencyKey,
+) -> anyhow::Result<InvocationSummary> {
+    let mut found = client
+        .lookup_invocations(environment_id, Some(agent), None, None, None, &key.value)
+        .await?
+        .invocations;
+    assert_eq!(found.len(), 1, "one invocation per key and agent");
+    Ok(found.remove(0))
+}
+
+/// The optional parameters of a `list_invocations` request.
+#[derive(Default)]
+struct ListQuery<'a> {
+    operation: Option<&'a str>,
+    states: Option<&'a [InvocationState]>,
+    kind: Option<InvocationKind>,
+    since: Option<Timestamp>,
+    until: Option<Timestamp>,
+    page_size: Option<u32>,
+    cursor: Option<&'a str>,
+}
+
+async fn list_invocations(
+    client: &InvocationClientLive,
+    environment_id: &Uuid,
+    agent: &Uuid,
+    query: ListQuery<'_>,
+) -> Result<InvocationPage, golem_client::Error<InvocationError>> {
+    client
+        .list_invocations(
+            environment_id,
+            agent,
+            query.operation,
+            query.states,
+            query.kind.as_ref(),
+            query.since.as_ref(),
+            query.until.as_ref(),
+            query.page_size,
+            query.cursor,
+        )
+        .await
 }
 
 #[test]
@@ -96,13 +139,6 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
         .await?;
     let registry = user.registry_service_client().await;
     let binding_update = ComponentUpdate {
-        current_revision: component.revision,
-        package_metadata: None,
-        config_schema: None,
-        component_provision_config: None,
-        agent_types: None,
-        agent_type_provision_config_updates: None,
-        tools: None,
         tool_deployment_config_updates: Some(BTreeMap::from([(
             "streaming".try_into().unwrap(),
             ToolDeploymentConfigUpdate {
@@ -115,9 +151,7 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
                 agent_bindings: None,
             },
         )])),
-        tool_middlewares: None,
-        tool_middleware_provision_config_updates: None,
-        allow_incompatible_config: false,
+        ..component_update(component.revision)
     };
     let updated = registry
         .update_component(
@@ -134,44 +168,20 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
             agent_key!("ToolStreamingCaller", "hosted-invocation-list"),
         )
         .await?;
-    let prefix = format!(
-        "{}/{}/{}",
-        user.account_email.as_str(),
-        env.application_name.0,
-        env.name.0
-    );
-    registry
-        .create_permission_share(
-            &user.account_id.0,
-            &PermissionShareCreation {
-                target_account_email: other.account_email.clone(),
-                name: PermissionShareName("standalone-tool-invocation-access".into()),
-                data: PermissionShareData {
-                    lower_positive: vec![
-                        format!(
-                            "environment({prefix}) @ {} : view :",
-                            other.account_email.as_str()
-                        ),
-                        format!(
-                            "component({prefix}/*) @ {} : view : *",
-                            other.account_email.as_str()
-                        ),
-                        format!(
-                            "agent({prefix}/*/*) @ {} : view : *",
-                            other.account_email.as_str()
-                        ),
-                        format!(
-                            "agent({prefix}/*/*) @ {} : invoke : *",
-                            other.account_email.as_str()
-                        ),
-                    ],
-                    lower_negative: vec![],
-                    upper_positive: vec![],
-                    upper_negative: vec![],
-                },
-            },
-        )
-        .await?;
+    let prefix = env_path(&user, &env);
+    let grantee = other.account_email.as_str();
+    share_permissions(
+        &user,
+        &other,
+        "standalone-tool-invocation-access",
+        vec![
+            format!("environment({prefix}) @ {grantee} : view :"),
+            format!("component({prefix}/*) @ {grantee} : view : *"),
+            format!("agent({prefix}/*/*) @ {grantee} : view : *"),
+            format!("agent({prefix}/*/*) @ {grantee} : invoke : *"),
+        ],
+    )
+    .await?;
     let service = RestartableWorkerService::start(deps).await?;
     let http = service.base_http_client().await;
     let base = format!(
@@ -231,21 +241,19 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     verify_standalone_result_after_service_restart(&service, &client, env.id.0, &id).await?;
     let other_client = service.invocation_http_client(&other.token).await;
     // Same external key, other caller scope → not found, then a distinct invocation.
-    assert_eq!(
-        error_code(
-            other_client
-                .lookup_invocations(
-                    &env.id.0,
-                    None,
-                    Some("streaming"),
-                    Some("no-stream"),
-                    None,
-                    "shared-key"
-                )
-                .await
-        )
-        .0,
-        404
+    assert_api_error(
+        &other_client
+            .lookup_invocations(
+                &env.id.0,
+                None,
+                Some("streaming"),
+                Some("no-stream"),
+                None,
+                "shared-key",
+            )
+            .await,
+        404,
+        error_code::INVOCATION_NOT_FOUND,
     );
     let ToolInvocationReceipt {
         invocation_id: other_id,
@@ -273,19 +281,16 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
         ..
     } = invoke(&user.token, true).await?;
     assert!(hosted_id.starts_with(&format!("{}.", agent.agent_id)));
-    let hosted = client
-        .list_invocations(
-            &env.id.0,
-            &agent.agent_id.0,
-            None,
-            None,
-            Some(&InvocationKind::Tool),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
+    let hosted = list_invocations(
+        &client,
+        &env.id.0,
+        &agent.agent_id.0,
+        ListQuery {
+            kind: Some(InvocationKind::Tool),
+            ..Default::default()
+        },
+    )
+    .await?;
     assert!(
         hosted
             .invocations
@@ -311,10 +316,8 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
         .update_component(
             &component.id.0,
             &ComponentUpdate {
-                current_revision: updated.revision,
                 tools: Some(vec![]),
-                tool_deployment_config_updates: None,
-                ..binding_update
+                ..component_update(updated.revision)
             },
             None::<Vec<u8>>,
             None::<Vec<u8>>,
@@ -386,34 +389,50 @@ async fn verify_invocation_history_after_tool_removal(
             )
             .await?;
         assert_eq!(found.invocations[0].invocation_id, expected);
-        assert_eq!(
-            error_code(
-                client
-                    .lookup_invocations(
-                        &environment_id,
-                        owner,
-                        Some("streaming"),
-                        None,
-                        None,
-                        "shared-key"
-                    )
-                    .await
-            ),
-            (400, error_code::TYPE_CHECKER_ERROR.into())
+        assert_api_error(
+            &client
+                .lookup_invocations(
+                    &environment_id,
+                    owner,
+                    Some("streaming"),
+                    None,
+                    None,
+                    "shared-key",
+                )
+                .await,
+            400,
+            error_code::TYPE_CHECKER_ERROR,
         );
     }
     Ok(())
 }
 
-/// Exercises get, list, lookup and cancel of the environment-scoped invocation API on one agent
-/// that holds a completed, a waiting and a pending invocation.
-#[test]
-#[tracing::instrument]
-#[timeout("6m")]
-async fn invocation_api_reads_and_cancels_invocations(
-    deps: &EnvBasedTestDependencies,
-    _tracing: &Tracing,
-) -> anyhow::Result<()> {
+/// One agent that holds a completed, a waiting and a pending invocation, and the invocation
+/// client of its user.
+struct SeededInvocations {
+    user: TestUserContext<EnvBasedTestDependencies>,
+    env: Environment,
+    agent: ParsedAgentKey,
+    agent_id: OwnedAgentId,
+    client: InvocationClientLive,
+    /// The promise that the waiting invocation awaits.
+    promise: PromiseId,
+    completed: InvocationSummary,
+    waiting: InvocationSummary,
+    pending: InvocationSummary,
+}
+
+impl SeededInvocations {
+    fn env_id(&self) -> Uuid {
+        self.env.id.0
+    }
+
+    fn agent_uuid(&self) -> Uuid {
+        self.agent_id.agent_id.0
+    }
+}
+
+async fn seed_invocations(deps: &EnvBasedTestDependencies) -> anyhow::Result<SeededInvocations> {
     let user = deps.user().await?;
     let (_, env) = user.app_and_env().await?;
     let component = user
@@ -429,14 +448,6 @@ async fn invocation_api_reads_and_cancels_invocations(
         .worker_service()
         .invocation_http_client(&user.token)
         .await;
-    let lookup_one = async |key: &IdempotencyKey| -> anyhow::Result<InvocationSummary> {
-        let mut found = client
-            .lookup_invocations(&env_id, Some(&agent_uuid), None, None, None, &key.value)
-            .await?
-            .invocations;
-        assert_eq!(found.len(), 1, "one invocation per key and agent");
-        Ok(found.remove(0))
-    };
 
     // A completed invocation shows its state, operation and decoded result.
     user.invoke_and_await_agent(&component, &agent, "inc_by", data_value!(5u64))
@@ -450,7 +461,7 @@ async fn invocation_api_reads_and_cancels_invocations(
         data_value!(),
     )
     .await?;
-    let completed = lookup_one(&value_key).await?;
+    let completed = lookup_one(&client, &env_id, &agent_uuid, &value_key).await?;
     assert_eq!(completed.state, InvocationState::Completed);
     assert_eq!(completed.kind, Some(InvocationKind::Method));
     assert_eq!(completed.operation.as_deref(), Some("get_value"));
@@ -485,7 +496,7 @@ async fn invocation_api_reads_and_cancels_invocations(
         data_value!(promise.clone()),
     )
     .await?;
-    user.wait_for_status(&agent_id, AgentStatus::Suspended, Duration::from_secs(30))
+    user.wait_for_status(&agent_id, AgentStatus::Suspended, ACCEPT_TIMEOUT)
         .await?;
     let pending_key = IdempotencyKey::fresh();
     user.invoke_agent_with_key(
@@ -496,7 +507,7 @@ async fn invocation_api_reads_and_cancels_invocations(
         data_value!(1u64),
     )
     .await?;
-    let waiting = lookup_one(&waiting_key).await?;
+    let waiting = lookup_one(&client, &env_id, &agent_uuid, &waiting_key).await?;
     assert!(
         matches!(
             waiting.state,
@@ -504,28 +515,40 @@ async fn invocation_api_reads_and_cancels_invocations(
         ),
         "{waiting:?}"
     );
-    let pending = lookup_one(&pending_key).await?;
+    let pending = lookup_one(&client, &env_id, &agent_uuid, &pending_key).await?;
     assert_eq!(pending.state, InvocationState::Pending);
     assert_eq!(pending.operation.as_deref(), Some("inc_by"));
 
-    // Paging returns every invocation exactly once: the constructor run, inc_by, get_value,
-    // create_promise, await_promise and the pending inc_by.
+    Ok(SeededInvocations {
+        user,
+        env,
+        agent,
+        agent_id,
+        client,
+        promise,
+        completed,
+        waiting,
+        pending,
+    })
+}
+
+/// Paging returns every invocation exactly once: the constructor run, inc_by, get_value,
+/// create_promise, await_promise and the pending inc_by. Returns the listed invocations.
+async fn check_paging(seeded: &SeededInvocations) -> anyhow::Result<Vec<InvocationSummary>> {
     let mut listed = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let page = client
-            .list_invocations(
-                &env_id,
-                &agent_uuid,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(2),
-                cursor.as_deref(),
-            )
-            .await?;
+        let page = list_invocations(
+            &seeded.client,
+            &seeded.env_id(),
+            &seeded.agent_uuid(),
+            ListQuery {
+                page_size: Some(2),
+                cursor: cursor.as_deref(),
+                ..Default::default()
+            },
+        )
+        .await?;
         assert!(page.invocations.len() <= 2);
         listed.extend(page.invocations);
         match page.next_cursor {
@@ -539,7 +562,7 @@ async fn invocation_api_reads_and_cancels_invocations(
         .collect::<HashSet<_>>();
     assert_eq!(listed.len(), 6, "{listed:?}");
     assert_eq!(listed_ids.len(), 6);
-    for expected in [&completed, &waiting, &pending] {
+    for expected in [&seeded.completed, &seeded.waiting, &seeded.pending] {
         assert!(listed_ids.contains(&expected.invocation_id));
     }
     assert!(
@@ -548,78 +571,74 @@ async fn invocation_api_reads_and_cancels_invocations(
             .all(|pair| pair[0].changed_at >= pair[1].changed_at),
         "newest change first"
     );
+    Ok(listed)
+}
 
-    // Filters.
-    let only_pending = client
-        .list_invocations(
-            &env_id,
-            &agent_uuid,
-            None,
-            Some(&[InvocationState::Pending]),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
+/// The state, kind, operation and change-time filters, and an invalid cursor.
+async fn check_filters(
+    seeded: &SeededInvocations,
+    listed: &[InvocationSummary],
+) -> anyhow::Result<()> {
+    let (client, env_id, agent_uuid) = (&seeded.client, &seeded.env_id(), &seeded.agent_uuid());
+    let only_pending = list_invocations(
+        client,
+        env_id,
+        agent_uuid,
+        ListQuery {
+            states: Some(&[InvocationState::Pending]),
+            ..Default::default()
+        },
+    )
+    .await?;
     assert_eq!(
         only_pending
             .invocations
             .iter()
             .map(|invocation| invocation.invocation_id.clone())
             .collect::<Vec<_>>(),
-        vec![pending.invocation_id.clone()]
+        vec![seeded.pending.invocation_id.clone()]
     );
-    let constructor = client
-        .list_invocations(
-            &env_id,
-            &agent_uuid,
-            None,
-            None,
-            Some(&InvocationKind::Constructor),
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
+    let constructor = list_invocations(
+        client,
+        env_id,
+        agent_uuid,
+        ListQuery {
+            kind: Some(InvocationKind::Constructor),
+            ..Default::default()
+        },
+    )
+    .await?;
     assert_eq!(constructor.invocations.len(), 1);
     assert_eq!(constructor.invocations[0].operation, None);
-    let inc_by = client
-        .list_invocations(
-            &env_id,
-            &agent_uuid,
-            Some("inc_by"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await?;
+    let inc_by = list_invocations(
+        client,
+        env_id,
+        agent_uuid,
+        ListQuery {
+            operation: Some("inc_by"),
+            ..Default::default()
+        },
+    )
+    .await?;
     assert_eq!(inc_by.invocations.len(), 2);
     // `since` and `until` are inclusive bounds on the last change.
-    let bound = completed.changed_at;
+    let bound = seeded.completed.changed_at;
     for (since, until) in [
         (Some(bound), None),
         (None, Some(bound)),
         (Some(bound), Some(bound)),
     ] {
-        let page = client
-            .list_invocations(
-                &env_id,
-                &agent_uuid,
-                None,
-                None,
-                None,
-                since.as_ref(),
-                until.as_ref(),
-                None,
-                None,
-            )
-            .await?;
+        let page = list_invocations(
+            client,
+            env_id,
+            agent_uuid,
+            ListQuery {
+                since,
+                until,
+                ..Default::default()
+            },
+        )
+        .await?;
         let expected = listed
             .iter()
             .filter(|invocation| {
@@ -628,7 +647,7 @@ async fn invocation_api_reads_and_cancels_invocations(
             })
             .map(|invocation| invocation.invocation_id.clone())
             .collect::<HashSet<_>>();
-        assert!(expected.contains(&completed.invocation_id));
+        assert!(expected.contains(&seeded.completed.invocation_id));
         assert_eq!(
             page.invocations
                 .iter()
@@ -638,32 +657,32 @@ async fn invocation_api_reads_and_cancels_invocations(
             "since {since:?}, until {until:?}"
         );
     }
-    assert_eq!(
-        error_code(
-            client
-                .list_invocations(
-                    &env_id,
-                    &agent_uuid,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some("not-a-cursor"),
-                )
-                .await
+    assert_api_error(
+        &list_invocations(
+            client,
+            env_id,
+            agent_uuid,
+            ListQuery {
+                cursor: Some("not-a-cursor"),
+                ..Default::default()
+            },
         )
-        .0,
-        400
+        .await,
+        400,
+        error_code::VALIDATION_ERROR,
     );
+    Ok(())
+}
 
-    // An awaited call whose pending invocation is cancelled ends with 409 invocation-cancelled.
+/// An awaited call whose pending invocation is cancelled ends with 409 invocation-cancelled.
+async fn check_cancel_of_awaited_call(seeded: &SeededInvocations) -> anyhow::Result<()> {
+    let (client, env_id, agent_uuid) = (&seeded.client, seeded.env_id(), seeded.agent_uuid());
     let awaited_key = IdempotencyKey::fresh();
-    let agent_client = user
+    let agent_client = seeded
+        .user
         .deps
         .worker_service()
-        .agent_http_client(&user.token)
+        .agent_http_client(&seeded.user.token)
         .await;
     let request = AgentInvocationRequest {
         agent_id: Some(agent_uuid),
@@ -675,7 +694,7 @@ async fn invocation_api_reads_and_cancels_invocations(
         schedule_at: None,
         expected_fingerprint: None,
     };
-    let agent_type_name = agent.agent_type.0.clone();
+    let agent_type_name = seeded.agent.agent_type.0.clone();
     let awaited = {
         let awaited_key = awaited_key.value.clone();
         tokio::spawn(async move {
@@ -685,25 +704,33 @@ async fn invocation_api_reads_and_cancels_invocations(
                 .map(|_| ())
         })
     };
-    let awaited_pending = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let found = client
-                .lookup_invocations(
-                    &env_id,
-                    Some(&agent_uuid),
-                    None,
-                    None,
-                    None,
-                    &awaited_key.value,
-                )
-                .await;
-            if let Ok(mut found) = found {
-                break found.invocations.remove(0);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await?;
+    // A failed lookup means the call is not accepted yet.
+    let awaited_pending = within(
+        ACCEPT_TIMEOUT,
+        "the awaited call to be accepted",
+        poll_until(
+            ACCEPT_TIMEOUT,
+            LOOKUP_POLL,
+            "the awaited call to be accepted",
+            || async {
+                let found = client
+                    .lookup_invocations(
+                        &env_id,
+                        Some(&agent_uuid),
+                        None,
+                        None,
+                        None,
+                        &awaited_key.value,
+                    )
+                    .await;
+                Ok(match found {
+                    Ok(mut found) => Ok(found.invocations.remove(0)),
+                    Err(error) => Err(format!("{error:?}")),
+                })
+            },
+        ),
+    )
+    .await??;
     assert_eq!(awaited_pending.state, InvocationState::Pending);
     let cancelled = client
         .cancel_invocation(&env_id, &awaited_pending.invocation_id)
@@ -715,15 +742,20 @@ async fn invocation_api_reads_and_cancels_invocations(
         }
         other => anyhow::bail!("expected 409 invocation-cancelled, got {other:?}"),
     }
+    Ok(())
+}
 
-    // Cancelling a pending invocation makes it cancelled; cancelling it again keeps the state.
+/// Cancelling a pending invocation makes it cancelled, and cancelling it again keeps the state.
+/// A completed invocation stays completed, and a started invocation cannot be cancelled yet.
+async fn check_cancel_states(seeded: &SeededInvocations) -> anyhow::Result<()> {
+    let (client, env_id) = (&seeded.client, &seeded.env_id());
     let cancelled = client
-        .cancel_invocation(&env_id, &pending.invocation_id)
+        .cancel_invocation(env_id, &seeded.pending.invocation_id)
         .await?;
     assert_eq!(cancelled.state, InvocationState::Cancelled);
     assert_eq!(
         client
-            .get_invocation(&env_id, &pending.invocation_id)
+            .get_invocation(env_id, &seeded.pending.invocation_id)
             .await?
             .summary
             .state,
@@ -731,95 +763,106 @@ async fn invocation_api_reads_and_cancels_invocations(
     );
     assert_eq!(
         client
-            .cancel_invocation(&env_id, &pending.invocation_id)
+            .cancel_invocation(env_id, &seeded.pending.invocation_id)
             .await?
             .state,
         InvocationState::Cancelled
     );
     assert_eq!(
         client
-            .cancel_invocation(&env_id, &completed.invocation_id)
+            .cancel_invocation(env_id, &seeded.completed.invocation_id)
             .await?
             .state,
         InvocationState::Completed
     );
 
-    // A started invocation cannot be cancelled yet.
-    assert_eq!(
-        error_code(
-            client
-                .cancel_invocation(&env_id, &waiting.invocation_id)
-                .await
-        ),
-        (
-            409,
-            error_code::CANNOT_CANCEL_RUNNING_INVOCATION.to_string()
-        )
+    assert_api_error(
+        &client
+            .cancel_invocation(env_id, &seeded.waiting.invocation_id)
+            .await,
+        409,
+        error_code::CANNOT_CANCEL_RUNNING_INVOCATION,
     );
+    Ok(())
+}
 
-    // The ID resolves only in its agent's environment, and unknown IDs are not found.
-    let (_, other_env) = user.app_and_env().await?;
-    assert_eq!(
-        error_code(
-            client
-                .get_invocation(&other_env.id.0, &waiting.invocation_id)
-                .await
-        )
-        .0,
-        404
+/// The ID resolves only in its agent's environment, unknown IDs and keys are not found, and
+/// another account without a grant on the environment is forbidden.
+async fn check_resolution_and_access(
+    deps: &EnvBasedTestDependencies,
+    seeded: &SeededInvocations,
+) -> anyhow::Result<()> {
+    let (client, env_id, agent_uuid) = (&seeded.client, &seeded.env_id(), &seeded.agent_uuid());
+    let waiting_id = &seeded.waiting.invocation_id;
+    let (_, other_env) = seeded.user.app_and_env().await?;
+    assert_api_error(
+        &client.get_invocation(&other_env.id.0, waiting_id).await,
+        404,
+        error_code::AGENT_NOT_FOUND,
     );
     // A caller cannot read agents in an environment it cannot view, including a missing one.
-    assert_eq!(
-        error_code(
-            client
-                .get_invocation(&Uuid::new_v4(), &waiting.invocation_id)
-                .await
-        )
-        .0,
-        403
+    assert_api_error(
+        &client.get_invocation(&Uuid::new_v4(), waiting_id).await,
+        403,
+        error_code::AUTH_FORBIDDEN,
     );
-    assert_eq!(
-        error_code(
-            client
-                .get_invocation(
-                    &env_id,
-                    &format!("{}.{}", agent_id.agent_id, Uuid::new_v4())
-                )
-                .await
-        ),
-        (404, error_code::INVOCATION_NOT_FOUND.to_string())
+    assert_api_error(
+        &client
+            .get_invocation(
+                env_id,
+                &format!("{}.{}", seeded.agent_id.agent_id, Uuid::new_v4()),
+            )
+            .await,
+        404,
+        error_code::INVOCATION_NOT_FOUND,
     );
-    assert_eq!(
-        error_code(
-            client
-                .lookup_invocations(&env_id, Some(&agent_uuid), None, None, None, "unused-key")
-                .await
-        ),
-        (404, error_code::INVOCATION_NOT_FOUND.to_string())
+    assert_api_error(
+        &client
+            .lookup_invocations(env_id, Some(agent_uuid), None, None, None, "unused-key")
+            .await,
+        404,
+        error_code::INVOCATION_NOT_FOUND,
     );
-    assert_eq!(
-        error_code(client.get_invocation(&env_id, "not-an-invocation-id").await).0,
-        400
+    assert_api_error(
+        &client.get_invocation(env_id, "not-an-invocation-id").await,
+        400,
+        error_code::VALIDATION_ERROR,
     );
 
-    // Another account without a grant on the environment is forbidden.
     let other = deps.user().await?;
     let other_client = other
         .deps
         .worker_service()
         .invocation_http_client(&other.token)
         .await;
-    assert_eq!(
-        error_code(
-            other_client
-                .get_invocation(&env_id, &waiting.invocation_id)
-                .await
-        )
-        .0,
-        403
+    assert_api_error(
+        &other_client.get_invocation(env_id, waiting_id).await,
+        403,
+        error_code::AUTH_FORBIDDEN,
     );
+    Ok(())
+}
 
-    user.complete_promise(&env.id, &promise, Vec::new()).await?;
+/// Exercises get, list, lookup and cancel of the environment-scoped invocation API on one agent
+/// that holds a completed, a waiting and a pending invocation.
+#[test]
+#[tracing::instrument]
+#[timeout("6m")]
+async fn invocation_api_reads_and_cancels_invocations(
+    deps: &EnvBasedTestDependencies,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let seeded = seed_invocations(deps).await?;
+    let listed = check_paging(&seeded).await?;
+    check_filters(&seeded, &listed).await?;
+    check_cancel_of_awaited_call(&seeded).await?;
+    check_cancel_states(&seeded).await?;
+    check_resolution_and_access(deps, &seeded).await?;
+
+    seeded
+        .user
+        .complete_promise(&seeded.env.id, &seeded.promise, Vec::new())
+        .await?;
     Ok(())
 }
 
@@ -950,7 +993,7 @@ async fn a_background_failure_keeps_the_recorded_result(
     assert_eq!(first.background_failure(), None);
     assert_eq!(first.into_typed::<String>()?, "returned");
     user.complete_promise(&env.id, &release, vec![1]).await?;
-    user.wait_for_status(&agent_id, AgentStatus::Failed, Duration::from_secs(60))
+    user.wait_for_status(&agent_id, AgentStatus::Failed, FAIL_TIMEOUT)
         .await?;
 
     let again = user
@@ -971,19 +1014,7 @@ async fn a_background_failure_keeps_the_recorded_result(
     );
     assert_eq!(again.into_typed::<String>()?, "returned");
 
-    let mut found = client
-        .lookup_invocations(
-            &env_id,
-            Some(&agent_id.agent_id.0),
-            None,
-            None,
-            None,
-            &key.value,
-        )
-        .await?
-        .invocations;
-    assert_eq!(found.len(), 1, "one invocation per key and agent");
-    let summary = found.remove(0);
+    let summary = lookup_one(&client, &env_id, &agent_id.agent_id.0, &key).await?;
     assert_eq!(summary.state, InvocationState::BackgroundFailed);
     let got = client
         .get_invocation(&env_id, &summary.invocation_id)

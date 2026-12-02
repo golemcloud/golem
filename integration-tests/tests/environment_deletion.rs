@@ -15,22 +15,26 @@
 use anyhow::anyhow;
 use axum::Router;
 use axum::routing::post;
-use golem_client::api::RegistryServiceClient;
+use golem_client::api::{
+    AgentError, RegistryServiceClient, RegistryServiceClientLive, WorkerError,
+};
+use golem_common::model::api::error_code;
+use golem_common::model::component::ComponentDto;
+use golem_common::model::environment::Environment;
 use golem_common::model::{AgentStatus, PromiseId};
-use golem_common::schema::FromSchema;
 use golem_common::tracing::{TracingConfig, init_tracing_with_default_debug_env_filter};
 use golem_common::{agent_key, data_value};
+use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{
     DbType, EnvBasedTestDependencies, EnvBasedTestDependenciesConfig, TestDependencies,
 };
-use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-use pretty_assertions::assert_matches;
-use std::net::SocketAddr;
+use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, within};
+use golem_test_framework::local_http::LocalHttpServer;
+use integration_tests::api_error::assert_api_error;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 use test_r::{define_matrix_dimension, test, test_dep, timeout};
-use tracing::Instrument;
 use tracing::debug;
 use tracing::info;
 
@@ -122,6 +126,54 @@ pub async fn create_deps_sqlite(_tracing: &Tracing) -> EnvBasedTestDependencies 
     deps
 }
 
+/// How long the deletion takes to reach the executor through the invalidation events.
+const INVALIDATION_PROPAGATION: Duration = Duration::from_secs(2);
+/// The window after the propagation in which a stopped agent must not ping.
+const STABLE_WINDOW: Duration = Duration::from_secs(3);
+/// How long the pending archive action takes to fire: the archive interval of 2 s plus a
+/// scheduler process interval of up to 2 s, with a margin.
+const ARCHIVE_FIRE_WINDOW: Duration = Duration::from_secs(8);
+const PING_TIMEOUT: Duration = Duration::from_secs(30);
+const PING_POLL: Duration = Duration::from_millis(200);
+/// The pings that show that the self-scheduling loop runs.
+const LOOP_PINGS: u64 = 3;
+const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+const DELETION_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(10);
+const DELETION_VISIBILITY_POLL: Duration = Duration::from_millis(100);
+
+/// A user, its registry client, and a new environment that the test deletes.
+struct DeletableEnv {
+    user: TestUserContext<EnvBasedTestDependencies>,
+    client: RegistryServiceClientLive,
+    env: Environment,
+}
+
+impl DeletableEnv {
+    async fn new(deps: &EnvBasedTestDependencies) -> anyhow::Result<Self> {
+        let user = deps.user().await?;
+        let client = user.registry_service_client().await;
+        let (_, env) = user.app_and_env().await?;
+        Ok(Self { user, client, env })
+    }
+
+    async fn delete(&self) -> anyhow::Result<()> {
+        self.client
+            .delete_environment(&self.env.id.0, self.env.revision.into())
+            .await?;
+        Ok(())
+    }
+}
+
+async fn store_counters(
+    user: &TestUserContext<EnvBasedTestDependencies>,
+    env: &Environment,
+) -> anyhow::Result<ComponentDto> {
+    user.component(&env.id, "it_agent_counters_release")
+        .name("it:agent-counters")
+        .store()
+        .await
+}
+
 /// Verify that deleting an environment stops a self-scheduling agent.
 ///
 /// The agent sends an HTTP POST to a local test server on every `tick`, then
@@ -136,37 +188,24 @@ async fn environment_deletion_stops_self_scheduling_agent(
     #[dimension(db)] deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let registry_client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let test = DeletableEnv::new(deps).await?;
+    let user = &test.user;
 
     let ping_count = Arc::new(AtomicU64::new(0));
-    let ping_count_clone = ping_count.clone();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-        .await
-        .unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let http_server = tokio::spawn(
-        async move {
-            let route = Router::new().route(
-                "/ping",
-                post(move || {
-                    let counter = ping_count_clone.clone();
-                    async move {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                        "ok"
-                    }
-                }),
-            );
-            axum::serve(listener, route).await.unwrap();
-        }
-        .in_current_span(),
-    );
+    let server = LocalHttpServer::serve(Router::new().route(
+        "/ping",
+        post({
+            let ping_count = ping_count.clone();
+            move || async move {
+                ping_count.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            }
+        }),
+    ))
+    .await?;
 
     let component = user
-        .component(&env.id, "golem_it_agent_rpc_rust_release")
+        .component(&test.env.id, "golem_it_agent_rpc_rust_release")
         .name("golem-it:agent-rpc-rust")
         .store()
         .await?;
@@ -180,36 +219,32 @@ async fn environment_deletion_stops_self_scheduling_agent(
         &component,
         &parsed_agent_id,
         "tick",
-        golem_common::data_value!("127.0.0.1", port as u16),
+        data_value!("127.0.0.1", server.port()),
     )
     .await?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if ping_count.load(Ordering::SeqCst) >= 3 {
-            break;
+    poll_until(PING_TIMEOUT, PING_POLL, "the agent loop to start", || {
+        let ping_count = &ping_count;
+        async move {
+            let pings = ping_count.load(Ordering::SeqCst);
+            Ok(if pings >= LOOP_PINGS {
+                Ok(())
+            } else {
+                Err(format!("got {pings} pings"))
+            })
         }
-        if tokio::time::Instant::now() > deadline {
-            http_server.abort();
-            anyhow::bail!(
-                "timed out waiting for the agent loop to start (got {} pings)",
-                ping_count.load(Ordering::SeqCst)
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    })
+    .await?;
 
-    registry_client
-        .delete_environment(&env.id.0, env.revision.into())
-        .await?;
+    test.delete().await?;
 
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(INVALIDATION_PROPAGATION).await;
     let count_after_delete = ping_count.load(Ordering::SeqCst);
 
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(STABLE_WINDOW).await;
     let count_stable = ping_count.load(Ordering::SeqCst);
 
-    http_server.abort();
+    drop(server);
 
     assert_eq!(
         count_after_delete, count_stable,
@@ -243,36 +278,26 @@ async fn oplog_archive_in_deleted_environment_does_not_panic(
     #[dimension(db)] deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let registry_client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
-
-    let component = user
-        .component(&env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .store()
-        .await?;
+    let test = DeletableEnv::new(deps).await?;
+    let component = store_counters(&test.user, &test.env).await?;
 
     // Invoke a method so the worker completes and transitions to Idle, which
     // schedules an ArchiveOplog action 2 s from now (archive_interval=2s in tests).
-    user.invoke_and_await_agent(
-        &component,
-        &agent_key!("Counter", "archive-panic-test"),
-        "increment",
-        data_value!(),
-    )
-    .await?;
-
-    // Delete the environment while the ArchiveOplog action is pending.
-    registry_client
-        .delete_environment(&env.id.0, env.revision.into())
+    test.user
+        .invoke_and_await_agent(
+            &component,
+            &agent_key!("Counter", "archive-panic-test"),
+            "increment",
+            data_value!(),
+        )
         .await?;
 
-    debug!("deleted environment {}", env.id);
+    // Delete the environment while the ArchiveOplog action is pending.
+    test.delete().await?;
 
-    // Wait long enough for the archive action to fire (archive_interval=2s +
-    // scheduler process_interval≤2s → up to 4s; 8s is a comfortable margin).
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    debug!("deleted environment {}", test.env.id);
+
+    tokio::time::sleep(ARCHIVE_FIRE_WINDOW).await;
 
     // Verify the executor is still alive
     assert!(deps.worker_executor_cluster().is_running().await);
@@ -282,12 +307,7 @@ async fn oplog_archive_in_deleted_environment_does_not_panic(
     // be unresponsive. Only having a single executor guarantees we are hitting the instance.
     let liveness_user = deps.user().await?;
     let (_, liveness_env) = liveness_user.app_and_env().await?;
-
-    let liveness_component = liveness_user
-        .component(&liveness_env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .store()
-        .await?;
+    let liveness_component = store_counters(&liveness_user, &liveness_env).await?;
 
     liveness_user
         .invoke_and_await_agent(
@@ -297,7 +317,7 @@ async fn oplog_archive_in_deleted_environment_does_not_panic(
             data_value!(),
         )
         .await
-        .map_err(|e| anyhow::anyhow!(
+        .map_err(|e| anyhow!(
             "executor is no longer responsive after ArchiveOplog fired on deleted environment: {e}"
         ))?;
 
@@ -311,41 +331,27 @@ async fn invoke_existing_agent_in_deleted_environment_fails(
     #[dimension(db)] deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let registry_client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
-
-    let component = user
-        .component(&env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .store()
-        .await?;
+    let test = DeletableEnv::new(deps).await?;
+    let component = store_counters(&test.user, &test.env).await?;
 
     let parsed_agent_id = agent_key!("Counter", "env-delete-existing");
 
-    user.invoke_and_await_agent(&component, &parsed_agent_id, "increment", data_value!())
+    test.user
+        .invoke_and_await_agent(&component, &parsed_agent_id, "increment", data_value!())
         .await?;
 
-    registry_client
-        .delete_environment(&env.id.0, env.revision.into())
-        .await?;
+    test.delete().await?;
 
-    // Allow the invalidation event to propagate to the executor.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    tokio::time::sleep(INVALIDATION_PROPAGATION).await;
 
-    let error = user
+    let error = test
+        .user
         .invoke_and_await_agent(&component, &parsed_agent_id, "increment", data_value!())
         .await
         .unwrap_err();
 
-    let downcasted = error
-        .downcast_ref::<golem_client::Error<golem_client::api::AgentError>>()
-        .unwrap();
-
-    assert_matches!(
-        downcasted,
-        golem_client::Error::Item(golem_client::api::AgentError::Error404(_))
-    );
+    let result: Result<(), _> = Err(error.downcast::<golem_client::Error<AgentError>>().unwrap());
+    assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
 
     Ok(())
 }
@@ -359,24 +365,15 @@ async fn invoke_new_agent_in_deleted_environment_fails(
     #[dimension(db)] deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let registry_client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let test = DeletableEnv::new(deps).await?;
+    let component = store_counters(&test.user, &test.env).await?;
 
-    let component = user
-        .component(&env.id, "it_agent_counters_release")
-        .name("it:agent-counters")
-        .store()
-        .await?;
+    test.delete().await?;
 
-    registry_client
-        .delete_environment(&env.id.0, env.revision.into())
-        .await?;
+    tokio::time::sleep(INVALIDATION_PROPAGATION).await;
 
-    // Allow the invalidation event to propagate to the executor.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-    let error = user
+    let error = test
+        .user
         .invoke_and_await_agent(
             &component,
             &agent_key!("Counter", "env-delete-new"),
@@ -386,14 +383,8 @@ async fn invoke_new_agent_in_deleted_environment_fails(
         .await
         .unwrap_err();
 
-    let downcasted = error
-        .downcast_ref::<golem_client::Error<golem_client::api::AgentError>>()
-        .unwrap();
-
-    assert_matches!(
-        downcasted,
-        golem_client::Error::Item(golem_client::api::AgentError::Error404(_))
-    );
+    let result: Result<(), _> = Err(error.downcast::<golem_client::Error<AgentError>>().unwrap());
+    assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
 
     Ok(())
 }
@@ -405,12 +396,11 @@ async fn complete_promise_in_deleted_environment_results_in_404(
     #[dimension(db)] deps: &EnvBasedTestDependencies,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
-    let user = deps.user().await?;
-    let registry_client = user.registry_service_client().await;
-    let (_, env) = user.app_and_env().await?;
+    let test = DeletableEnv::new(deps).await?;
+    let user = &test.user;
 
     let component = user
-        .component(&env.id, "golem_it_agent_promise")
+        .component(&test.env.id, "golem_it_agent_promise")
         .name("golem-it:agent-promise")
         .store()
         .await?;
@@ -418,15 +408,10 @@ async fn complete_promise_in_deleted_environment_results_in_404(
     let agent_id = agent_key!("PromiseAgent", "promise-env-delete-test");
     let worker = user.start_agent(&component.id, agent_id.clone()).await?;
 
-    let result = user
+    let promise_id = user
         .invoke_and_await_agent(&component, &agent_id, "getPromise", data_value!())
-        .await?;
-
-    let promise_id_value = result
-        .into_return_value()
-        .ok_or_else(|| anyhow!("expected promise id return value"))?;
-    let promise_id =
-        <PromiseId as FromSchema>::from_value(&promise_id_value).map_err(|e| anyhow!("{e}"))?;
+        .await?
+        .into_typed::<PromiseId>()?;
 
     // Suspend the agent on the promise.
     user.invoke_agent(
@@ -437,24 +422,35 @@ async fn complete_promise_in_deleted_environment_results_in_404(
     )
     .await?;
 
-    user.wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(10))
+    user.wait_for_status(&worker, AgentStatus::Suspended, STATUS_TIMEOUT)
         .await?;
 
     // Delete the environment while the agent is suspended.
-    registry_client
-        .delete_environment(&env.id.0, env.revision.into())
-        .await?;
+    test.delete().await?;
 
     // Invalidation is asynchronous. Observe deletion without completing the promise,
     // so the completion below still targets a pending promise rather than a consumed one.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while user.get_worker_metadata_opt(&worker).await?.is_some() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .map_err(|_| anyhow!("environment deletion did not become visible through agent metadata"))??;
+    // `within` also bounds a metadata read that hangs.
+    within(
+        DELETION_VISIBILITY_TIMEOUT,
+        "environment deletion to become visible through agent metadata",
+        poll_until(
+            DELETION_VISIBILITY_TIMEOUT,
+            DELETION_VISIBILITY_POLL,
+            "environment deletion to become visible through agent metadata",
+            || {
+                let worker = &worker;
+                async move {
+                    Ok(if user.get_worker_metadata_opt(worker).await?.is_none() {
+                        Ok(())
+                    } else {
+                        Err("the agent metadata is still visible".to_string())
+                    })
+                }
+            },
+        ),
+    )
+    .await??;
 
     info!("Completing pending promise");
 
@@ -463,14 +459,10 @@ async fn complete_promise_in_deleted_environment_results_in_404(
         .await
         .unwrap_err();
 
-    let downcasted = error
-        .downcast_ref::<golem_client::Error<golem_client::api::WorkerError>>()
-        .unwrap();
-
-    assert_matches!(
-        downcasted,
-        golem_client::Error::Item(golem_client::api::WorkerError::Error404(_))
-    );
+    let result: Result<(), _> = Err(error
+        .downcast::<golem_client::Error<WorkerError>>()
+        .unwrap());
+    assert_api_error(&result, 404, error_code::AGENT_NOT_FOUND);
 
     Ok(())
 }

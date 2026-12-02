@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::agent_secret::read_secret_value;
 use golem_client::api::{
     RegistryServiceClient, RegistryServiceClientLive, RegistryServiceDeleteComponentError,
     RegistryServiceDeployEnvironmentError, RegistryServiceGetToolReleaseError,
@@ -93,6 +92,7 @@ use golem_test_framework::dsl::{
 use golem_test_framework::oplog::OplogView;
 use integration_tests::agents::lookup_keyed_agent;
 use integration_tests::registry::ManualDeployEnv;
+use integration_tests::secrets::{external, read_secret_value};
 use pretty_assertions::{assert_eq, assert_matches, assert_ne};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -283,10 +283,6 @@ async fn assert_echo_stream(
     assert!(!streamed.output_closed);
     assert_eq!(streamed.completion, "ok");
     Ok(())
-}
-
-fn external(value: SchemaValue) -> ExternalSchemaValue {
-    ExternalSchemaValue::try_from(value).unwrap()
 }
 
 fn assert_secret_type_is_string(secret_type: &SchemaGraph) {
@@ -762,7 +758,9 @@ async fn full_deployment(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> 
 #[test]
 #[tracing::instrument]
 async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let ManualDeployEnv { user, client, env } = ManualDeployEnv::new(deps).await?;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
     user.component(&env.id, "golem_it_agent_rpc")
         .name("golem-it:agent-rpc")
@@ -854,7 +852,9 @@ async fn rollback(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
 #[test]
 #[tracing::instrument]
 async fn filter_deployments_by_version(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
-    let ManualDeployEnv { user, client, env } = ManualDeployEnv::new(deps).await?;
+    let ManualDeployEnv {
+        user, client, env, ..
+    } = ManualDeployEnv::new(deps).await?;
 
     let component = user
         .component(&env.id, "it_agent_counters_release")

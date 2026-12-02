@@ -31,6 +31,9 @@ pub use golem_model_mock as model_mock;
 pub mod oidc;
 pub mod oplog;
 
+/// The callback server of the `oplog-processor` test component
+pub mod oplog_processor;
+
 pub type Result<T> = anyhow::Result<T>;
 
 #[cfg(test)]

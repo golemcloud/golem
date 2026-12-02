@@ -13,13 +13,19 @@
 // limitations under the License.
 
 pub mod agents;
+pub mod api_error;
 pub mod benchmarks;
 pub mod chaos;
+pub mod cluster;
 pub mod fault_matrix;
 pub mod invocation_session;
 pub mod mcp_client;
+pub mod oplog_processors;
 pub mod public_session;
+pub mod quota;
 pub mod registry;
+pub mod rpc;
+pub mod secrets;
 
 #[cfg(test)]
 test_r::enable!();
