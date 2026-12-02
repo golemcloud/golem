@@ -1025,7 +1025,7 @@ function encodeCodecSnapshotState(codec: SchemaCodec, state: Record<string, unkn
   let json: JsonValue;
   let restored: unknown;
   try {
-    json = toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state));
+    json = toCanonicalJson(codec.graph, codec.graph.root, codec.toValue(state), [], true);
     restored = decodeCodecSnapshotState(codec, JSON.parse(JSON.stringify(json)));
   } catch (e) {
     throw `snapshot state does not match its declared schema: ${errorMessage(e)}`;
@@ -1097,10 +1097,9 @@ function snapshotStateDifference(
 
 /** Decode canonical JSON snapshot state through the codec of its schema. */
 function decodeCodecSnapshotState(codec: SchemaCodec, json: JsonValue): Record<string, unknown> {
-  return codec.fromValue(fromCanonicalJson(codec.graph, codec.graph.root, json)) as Record<
-    string,
-    unknown
-  >;
+  return codec.fromValue(
+    fromCanonicalJson(codec.graph, codec.graph.root, json, [], undefined, true),
+  ) as Record<string, unknown>;
 }
 
 /**

@@ -448,6 +448,59 @@ describe('snapshot — typed state', () => {
     }
   });
 
+  it('keeps an absent, a null and a present nullable optional field next to a marker', async () => {
+    const creator = new PrincipalRef('https://login.example/', 'Subject-1');
+    for (const [label, note, json] of [
+      ['Absent', undefined, {}],
+      ['Null', null, { note: null }],
+      ['Present', 'x', { note: 'x' }],
+    ] as const) {
+      const name = `PrincipalSnapshotNullable${label}`;
+      let seen: { hasNote: boolean; note: unknown } | undefined;
+      defineAgent({
+        name,
+        id: { name: z.string() },
+        snapshotting: {
+          state: z.object({ creator: s.principalRef(), note: z.string().nullable().optional() }),
+        },
+        methods: { check: method({ input: {}, returns: z.void() }) },
+      }).implement({
+        init: () => (note === undefined ? { creator } : { creator, note }),
+        methods: {
+          check() {
+            seen = { hasNote: this.note !== undefined, note: this.note };
+          },
+        },
+      });
+      const snapshot = simpleSnapshot(await (await initiate(name)).saveSnapshot());
+      expect(jsonOf(snapshot.data)).toEqual({
+        creator: { issuer: 'https://login.example/', subject: 'Subject-1' },
+        ...json,
+      });
+      const restored = await restore(name, snapshot.data);
+      await restored.invoke('check', schemaValueToWit(v.record([])), anonymousContext);
+      expect(seen).toEqual({ hasNote: note !== undefined, note });
+    }
+  });
+
+  it('refuses at registration a state with a marker and an option of an option outside a field', () => {
+    const name = 'PrincipalSnapshotNestedOptionList';
+    defineAgent({
+      name,
+      id: { name: z.string() },
+      snapshotting: {
+        state: z.object({
+          creator: s.principalRef(),
+          notes: z.array(z.string().nullable().optional()),
+        }),
+      },
+      methods: { check: method({ input: {}, returns: z.void() }) },
+    });
+    expect(AgentTypeRegistry.getRegistrationError(name)).toEqual([
+      expect.stringContaining('an option of an option at state.notes'),
+    ]);
+  });
+
   it('refuses at save a state with a marker that holds a key its schema drops', async () => {
     const name = 'PrincipalSnapshotExtraKey';
     defineAgent({
