@@ -157,6 +157,17 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
         state.caller = caller;
     }
 
+    /// Removes the caller of the invocation `key` when the loop ends its call, together with the
+    /// tool that a middleware layer wraps. It changes only that invocation's own state: when the
+    /// invocation settled earlier and another invocation runs now, the newer invocation keeps
+    /// its caller.
+    pub(crate) fn clear_invocation_caller(&mut self, key: attribution::InvocationKey) {
+        if let Some(state) = self.state.invocations.own_mut(Some(key)) {
+            state.caller = None;
+            state.middleware_wrapped_tool = None;
+        }
+    }
+
     /// Installs the tool that the running middleware layer wraps, whose identity the layer's own
     /// calls carry.
     pub(crate) fn set_middleware_wrapped_tool(

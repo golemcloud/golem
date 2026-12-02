@@ -860,10 +860,12 @@ impl InvocationCall {
         }
 
         // The producers of the call's streams run until here, and they are background work of
-        // the invocation, so the call keeps its caller until its invocation finishes.
-        let durable_ctx = store.data_mut().durable_ctx_mut();
-        durable_ctx.focus_invocation(self.key);
-        durable_ctx.set_invocation_caller(None);
+        // the invocation, so the call keeps its caller until its invocation finishes. A call
+        // that settled earlier clears only its own state, never a newer invocation's.
+        store
+            .data_mut()
+            .durable_ctx_mut()
+            .clear_invocation_caller(self.key);
         store.data_mut().on_agent_invocation_finished().await;
 
         apply_invocation_deadline(store, self.deadline, call_result).await
