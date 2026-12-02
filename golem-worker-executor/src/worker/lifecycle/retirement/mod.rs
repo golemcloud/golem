@@ -13,6 +13,12 @@
 // limitations under the License.
 
 use crate::worker::*;
+use futures::StreamExt;
+
+/// The delay before the first retry of a failed retirement for a deleted environment.
+const DELETED_ENVIRONMENT_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// The longest delay between two retries of a failed retirement for a deleted environment.
+const DELETED_ENVIRONMENT_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 impl<Ctx: WorkerCtx> Worker<Ctx> {
     /// Records retirement without taking the lifecycle lock. Owner writes stop immediately;
@@ -20,7 +26,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
     pub(crate) fn record_retirement(&self, kind: InterruptKind, reason: RetirementReason) {
         self.owner_retirement.get_or_init(|| OwnerRetirement {
             kind,
-            stop: tokio::sync::OnceCell::new(),
+            stop: std::sync::Mutex::new(None),
         });
         // The lost shard is known before any stop that the retirement causes, so an upload that
         // a stop ends sees it and cancels its save.
@@ -166,43 +172,107 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .get()
             .expect("the retirement was recorded above");
         let interrupt = retirement.kind;
-        retirement
+        let stop = retirement
             .stop
-            .get_or_init(|| {
-                std::future::ready({
-                    let worker = self.clone();
-                    let task = tokio::spawn(async move {
-                        let mut cleanup = worker.owner_cleanup.lock().await;
-                        if worker.deletion_owns_retirement().await {
-                            return worker.retirement_result();
-                        }
-                        if *cleanup == OwnerCleanupState::Retired
-                            || !worker.is_current_cached_owner().await
-                        {
-                            return worker.retirement_result();
-                        }
-                        let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
-                        worker
-                            .quiesce_for_owner_retirement(Some(interrupt), forwarding.as_deref())
-                            .await?;
-                        worker.remove_from_active_agents().await;
-                        *cleanup = OwnerCleanupState::Retired;
-                        worker.retirement_result()
-                    });
-                    async move {
-                        task.await.map_err(|error| {
-                            WorkerExecutorError::runtime(format!(
-                                "Worker retirement failed: {error}"
-                            ))
-                        })?
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| {
+                let worker = self.clone();
+                let task = tokio::spawn(async move {
+                    let mut cleanup = worker.owner_cleanup.lock().await;
+                    if worker.deletion_owns_retirement().await {
+                        return worker.retirement_result();
                     }
-                    .boxed()
-                    .shared()
-                })
+                    if *cleanup == OwnerCleanupState::Retired
+                        || !worker.is_current_cached_owner().await
+                    {
+                        return worker.retirement_result();
+                    }
+                    let forwarding = downcast_oplog::<ForwardingOplog>(&worker.oplog);
+                    worker
+                        .quiesce_for_owner_retirement(Some(interrupt), forwarding.as_deref())
+                        .await?;
+                    worker.remove_from_active_agents().await;
+                    *cleanup = OwnerCleanupState::Retired;
+                    worker.retirement_result()
+                });
+                async move {
+                    task.await.map_err(|error| {
+                        WorkerExecutorError::runtime(format!("Worker retirement failed: {error}"))
+                    })?
+                }
+                .boxed()
+                .shared()
             })
-            .await
-            .clone()
-            .await
+            .clone();
+        stop.await
+    }
+    /// [`Self::interrupt_and_retire`], but a stop of this retirement that failed is dropped first,
+    /// so the stop runs again. A stop that is in progress or that succeeded is shared as usual.
+    pub(crate) async fn retry_failed_retirement(
+        self: &Arc<Self>,
+        interrupt: InterruptKind,
+        reason: RetirementReason,
+    ) -> Result<(), WorkerExecutorError> {
+        if let Some(retirement) = self.owner_retirement.get() {
+            let mut stop = retirement.stop.lock().unwrap();
+            if stop
+                .as_ref()
+                .and_then(|stop| stop.peek())
+                .is_some_and(Result::is_err)
+            {
+                *stop = None;
+            }
+        }
+        self.interrupt_and_retire(interrupt, reason).await
+    }
+    /// Retires this worker because its environment is deleted. A retirement that fails is tried
+    /// again in a task of its own, after a delay that grows to 30 seconds, until it succeeds. The
+    /// tries end earlier when this generation is no longer cached, when its shard moves to
+    /// another executor, or when the executor stops.
+    pub(crate) async fn retire_for_deleted_environment(self: &Arc<Self>) {
+        let first = self
+            .interrupt_and_retire(
+                InterruptKind::Interrupt(Timestamp::now_utc()),
+                RetirementReason::Requested,
+            )
+            .await;
+        if !self.deleted_environment_retirement_failed(first).await {
+            return;
+        }
+        let worker = self.clone();
+        let shutdown = self.active_agents().invocation_loops().shutdown_token();
+        tokio::spawn(retry_while_failing(shutdown, move || {
+            let worker = worker.clone();
+            async move {
+                let result = worker
+                    .retry_failed_retirement(
+                        InterruptKind::Interrupt(Timestamp::now_utc()),
+                        RetirementReason::Requested,
+                    )
+                    .await;
+                worker.deleted_environment_retirement_failed(result).await
+            }
+        }));
+    }
+    /// Whether a retirement for a deleted environment must be tried again: it failed, and this
+    /// generation is still the cached one and still owns its shard.
+    async fn deleted_environment_retirement_failed(
+        &self,
+        result: Result<(), WorkerExecutorError>,
+    ) -> bool {
+        let Err(error) = result else {
+            return false;
+        };
+        if self.retired_for_lost_shard() || !self.is_current_cached_owner().await {
+            return false;
+        }
+        warn!(
+            agent_id = %self.owned_agent_id,
+            error = %error,
+            "Failed to retire an agent of a deleted environment; retrying"
+        );
+        true
     }
     pub(in crate::worker) async fn quiesce_for_owner_retirement(
         self: &Arc<Self>,
@@ -464,3 +534,36 @@ pub(crate) fn retired_by_assignment(
         assigned => epoch_superseded(held, assigned),
     }
 }
+
+/// Runs `attempt` after each delay of [`deleted_environment_retry_delays`] until `attempt`
+/// returns `false`, or until `shutdown` is cancelled.
+async fn retry_while_failing<F, Fut>(shutdown: tokio_util::sync::CancellationToken, mut attempt: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let retries = futures::stream::iter(deleted_environment_retry_delays())
+        .then(tokio::time::sleep)
+        .then(|()| attempt())
+        .skip_while(|failed| std::future::ready(*failed));
+    let mut retries = std::pin::pin!(retries);
+    tokio::select! {
+        _ = shutdown.cancelled() => {}
+        _ = retries.next() => {}
+    }
+}
+
+/// The delays between the retries of a failed retirement for a deleted environment: each delay
+/// doubles, up to [`DELETED_ENVIRONMENT_MAX_RETRY_DELAY`].
+fn deleted_environment_retry_delays() -> impl Iterator<Item = Duration> {
+    std::iter::successors(Some(DELETED_ENVIRONMENT_RETRY_DELAY), |delay| {
+        Some(
+            delay
+                .saturating_mul(2)
+                .min(DELETED_ENVIRONMENT_MAX_RETRY_DELAY),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests;

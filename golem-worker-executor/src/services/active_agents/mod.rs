@@ -914,22 +914,14 @@ impl<Ctx: WorkerCtx> ActiveAgents<Ctx> {
 
     /// Interrupts and unloads all in-memory workers whose environment matches
     /// `environment_id`.  Called when the environment is deleted so that
-    /// running workers stop promptly.
+    /// running workers stop promptly. An unload that fails is tried again until it succeeds
+    /// ([`Worker::retire_for_deleted_environment`]). An agent that is still being built is not
+    /// in the snapshot. Its start reads the component metadata again, which the caller
+    /// invalidated first, so the start fails.
     pub async fn unload_environment(&self, environment_id: EnvironmentId) {
         for (_agent_id, worker) in self.snapshot().await {
-            if worker.get_initial_worker_metadata().environment_id == environment_id
-                && let Err(error) = worker
-                    .interrupt_and_retire(
-                        InterruptKind::Interrupt(Timestamp::now_utc()),
-                        RetirementReason::Requested,
-                    )
-                    .await
-            {
-                tracing::error!(
-                    agent_id = %worker.owned_agent_id(),
-                    error = %error,
-                    "Failed to retire worker from deleted environment"
-                );
+            if worker.get_initial_worker_metadata().environment_id == environment_id {
+                worker.retire_for_deleted_environment().await;
             }
         }
     }

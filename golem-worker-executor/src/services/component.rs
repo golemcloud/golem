@@ -16,6 +16,7 @@ use super::golem_config::ComponentCacheConfig;
 use crate::metrics::component::record_compilation_time;
 use crate::services::compilation_limiter::CompilationLimiter;
 use async_trait::async_trait;
+use futures::StreamExt;
 use golem_common::SafeDisplay;
 use golem_common::cache::SimpleCache;
 use golem_common::cache::{BackgroundEvictionMode, Cache, FullCacheEvictionMode};
@@ -115,17 +116,18 @@ pub fn configured(
 #[derive(Clone)]
 pub struct ComponentServiceDefault {
     component_cache: LoadedComponentCache,
-    component_metadata_cache: Cache<ComponentKey, (), Component, WorkerExecutorError>,
-    current_component_metadata_cache:
-        Cache<ComponentId, (), FetchedCurrentMetadata, WorkerExecutorError>,
+    component_metadata_cache: Cache<ComponentKey, (), FetchedMetadata, WorkerExecutorError>,
+    current_component_metadata_cache: Cache<ComponentId, (), FetchedMetadata, WorkerExecutorError>,
     current_metadata_generations: Arc<InvalidationGenerations<EnvironmentId>>,
     compiled_component_service: Arc<dyn CompiledComponentService>,
     registry_client: Arc<dyn RegistryService>,
     compilation_limiter: CompilationLimiter,
 }
 
+/// Metadata with the generation of `current_metadata_generations` recorded before the registry
+/// call that fetched it. An invalidation of its environment after that point makes it stale.
 #[derive(Clone)]
-struct FetchedCurrentMetadata {
+struct FetchedMetadata {
     generation: u64,
     metadata: Component,
 }
@@ -209,31 +211,16 @@ impl ComponentService for ComponentServiceDefault {
     ) -> Result<Component, WorkerExecutorError> {
         match forced_revision {
             Some(component_revision) => {
-                let client = self.registry_client.clone();
-                self.component_metadata_cache
-                    .get_or_insert_simple(
-                        &ComponentKey {
-                            component_id,
-                            component_revision,
-                        },
-                        || {
-                            Box::pin(async move {
-                                let metadata = client
-                                    .get_component_metadata(component_id, component_revision)
-                                    .await
-                                    .map_err(|error| {
-                                        registry_error(
-                                            RegistryCall::Metadata,
-                                            component_id,
-                                            Some(component_revision),
-                                            error,
-                                        )
-                                    })?;
-                                Ok(metadata)
-                            })
-                        },
-                    )
+                let lookups = futures::stream::repeat(ComponentKey {
+                    component_id,
+                    component_revision,
+                })
+                .then(|key| self.fresh_revision_metadata(key))
+                .filter_map(|lookup| std::future::ready(lookup.transpose()));
+                std::pin::pin!(lookups)
+                    .next()
                     .await
+                    .expect("a repeated lookup does not end")
             }
             None => loop {
                 let client = self.registry_client.clone();
@@ -248,7 +235,7 @@ impl ComponentService for ComponentServiceDefault {
                             .map_err(|error| {
                             registry_error(RegistryCall::Metadata, component_id, None, error)
                         })?;
-                        Ok(FetchedCurrentMetadata {
+                        Ok(FetchedMetadata {
                             generation,
                             metadata,
                         })
@@ -266,8 +253,8 @@ impl ComponentService for ComponentServiceDefault {
                                 component_revision: fetched.metadata.revision,
                             },
                             || {
-                                let metadata = fetched.metadata.clone();
-                                Box::pin(async move { Ok(metadata) })
+                                let fetched = fetched.clone();
+                                Box::pin(async move { Ok(fetched) })
                             },
                         )
                         .await?;
@@ -321,7 +308,7 @@ impl ComponentService for ComponentServiceDefault {
             .iter()
             .await
             .into_iter()
-            .map(|(_, v)| v)
+            .map(|(_, fetched)| fetched.metadata)
             .collect()
     }
 
@@ -360,8 +347,8 @@ impl ComponentService for ComponentServiceDefault {
             .iter()
             .await
             .into_iter()
-            .filter_map(|(key, component)| {
-                (component.environment_id == environment_id).then_some(key)
+            .filter_map(|(key, fetched)| {
+                (fetched.metadata.environment_id == environment_id).then_some(key)
             })
             .collect::<Vec<_>>();
 
@@ -387,6 +374,54 @@ struct ComponentKey {
 }
 
 impl ComponentServiceDefault {
+    /// Looks up the metadata of one revision through the cache. A lookup that was in flight while
+    /// its environment was invalidated, for example because the environment was deleted, does
+    /// not keep its answer: the answer is removed from the cache and the result is `None`.
+    async fn fresh_revision_metadata(
+        &self,
+        key: ComponentKey,
+    ) -> Result<Option<Component>, WorkerExecutorError> {
+        let ComponentKey {
+            component_id,
+            component_revision,
+        } = key.clone();
+        let client = self.registry_client.clone();
+        let generations = self.current_metadata_generations.clone();
+        let fetched = self
+            .component_metadata_cache
+            .get_or_insert_simple(&key, || {
+                Box::pin(async move {
+                    let generation = generations.current();
+                    let metadata = client
+                        .get_component_metadata(component_id, component_revision)
+                        .await
+                        .map_err(|error| {
+                            registry_error(
+                                RegistryCall::Metadata,
+                                component_id,
+                                Some(component_revision),
+                                error,
+                            )
+                        })?;
+                    Ok(FetchedMetadata {
+                        generation,
+                        metadata,
+                    })
+                })
+            })
+            .await?;
+        if self
+            .current_metadata_generations
+            .is_current(fetched.metadata.environment_id, fetched.generation)
+        {
+            return Ok(Some(fetched.metadata));
+        }
+        self.component_metadata_cache
+            .remove_if_cached(&key, |cached| cached.generation == fetched.generation)
+            .await;
+        Ok(None)
+    }
+
     async fn load_component(
         &self,
         engine: &Engine,
@@ -465,7 +500,7 @@ impl std::hash::Hash for LoadedComponentKey {
 fn create_component_metadata_cache(
     max_capacity: usize,
     time_to_idle: Duration,
-) -> Cache<ComponentKey, (), Component, WorkerExecutorError> {
+) -> Cache<ComponentKey, (), FetchedMetadata, WorkerExecutorError> {
     Cache::new(
         Some(max_capacity),
         FullCacheEvictionMode::LeastRecentlyUsed(1),
@@ -480,7 +515,7 @@ fn create_component_metadata_cache(
 fn create_current_component_metadata_cache(
     max_capacity: usize,
     time_to_idle: Duration,
-) -> Cache<ComponentId, (), FetchedCurrentMetadata, WorkerExecutorError> {
+) -> Cache<ComponentId, (), FetchedMetadata, WorkerExecutorError> {
     Cache::new(
         Some(max_capacity),
         FullCacheEvictionMode::LeastRecentlyUsed(1),
@@ -642,6 +677,7 @@ mod tests {
         components: Mutex<HashMap<(ComponentId, ComponentRevision), Component>>,
         deployed_revisions: Mutex<HashMap<ComponentId, ComponentRevision>>,
         deployed_lookup_gates: Mutex<HashMap<ComponentId, VecDeque<Arc<MetadataLookupGate>>>>,
+        revision_lookup_gates: Mutex<VecDeque<Arc<MetadataLookupGate>>>,
         deployed_component_calls: Arc<std::sync::Mutex<HashMap<ComponentId, usize>>>,
         wasm: HashMap<ComponentId, Vec<u8>>,
         missing_wasm_gate: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
@@ -664,6 +700,7 @@ mod tests {
                         .collect(),
                 ),
                 deployed_lookup_gates: Mutex::default(),
+                revision_lookup_gates: Mutex::default(),
                 deployed_component_calls: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 wasm: HashMap::new(),
                 missing_wasm_gate: None,
@@ -689,6 +726,25 @@ mod tests {
                 .or_default()
                 .push_back(gate.clone());
             gate
+        }
+
+        /// Holds the next revision lookup after it has its answer.
+        fn gate_revision_lookup(&self) -> Arc<MetadataLookupGate> {
+            let gate = Arc::new(MetadataLookupGate::default());
+            self.revision_lookup_gates
+                .lock()
+                .unwrap()
+                .push_back(gate.clone());
+            gate
+        }
+
+        /// Hides every revision of the component, as the registry does for a deleted
+        /// environment.
+        fn hide_component(&self, component_id: ComponentId) {
+            self.components
+                .lock()
+                .unwrap()
+                .retain(|(id, _), _| *id != component_id);
         }
 
         fn deployed_component_calls(&self) -> Arc<std::sync::Mutex<HashMap<ComponentId, usize>>> {
@@ -776,12 +832,19 @@ mod tests {
             component_id: ComponentId,
             component_revision: ComponentRevision,
         ) -> Result<Component, RegistryServiceError> {
-            self.components
+            let answer = self
+                .components
                 .lock()
                 .unwrap()
                 .get(&(component_id, component_revision))
                 .cloned()
-                .ok_or_else(|| RegistryServiceError::NotFound("missing component".to_string()))
+                .ok_or_else(|| RegistryServiceError::NotFound("missing component".to_string()));
+            let gate = self.revision_lookup_gates.lock().unwrap().pop_front();
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
+            answer
         }
 
         async fn get_deployed_component_metadata(
@@ -1330,6 +1393,42 @@ mod tests {
             registry.deployed_component_calls.lock().unwrap()[&component_id],
             3
         );
+    }
+
+    #[test]
+    #[timeout("10s")]
+    async fn revision_lookup_in_flight_during_an_environment_invalidation_is_not_kept() {
+        let component_id = ComponentId::new();
+        let environment_id = EnvironmentId::new();
+        let component = make_component(component_id, environment_id);
+        let revision = component.revision;
+        let registry = Arc::new(MockRegistryService::new([component]));
+        let gate = registry.gate_revision_lookup();
+        let service = Arc::new(ComponentServiceDefault::new(
+            registry.clone(),
+            1,
+            8,
+            Duration::from_secs(60),
+            0,
+            Arc::new(CompiledComponentServiceDisabled::new()),
+        ));
+        let lookup = tokio::spawn({
+            let service = service.clone();
+            async move { service.get_metadata(component_id, Some(revision)).await }
+        });
+        // The lookup has the live answer when the environment is deleted.
+        gate.started.notified().await;
+        registry.hide_component(component_id);
+        service
+            .invalidate_all_metadata_for_environment(environment_id)
+            .await;
+        gate.release.notify_one();
+        let _ = lookup.await.unwrap();
+
+        assert!(matches!(
+            service.get_metadata(component_id, Some(revision)).await,
+            Err(WorkerExecutorError::ComponentNotFound { .. })
+        ));
     }
 
     #[test]

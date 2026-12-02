@@ -1887,6 +1887,31 @@ deletes no filesystem snapshot; the caller retries on the new owner. See `crash-
 failure modes and `services/active_agents/mod.rs` for the sweep that retires agents on an
 assignment change.
 
+### Deleted environments
+
+The executor runs no agent of a deleted environment, and it keeps no record of the deletion.
+The component metadata lookup does not find a revision of a component whose environment,
+application or account is deleted, so the deleted state is read from the registry each time it
+matters, and a restored environment is usable again without an event:
+
+- **No start.** Each start reads the component through `ComponentService::get`, which looks up
+  the metadata of the agent's revision. For a deleted environment the lookup fails with
+  `ComponentNotFound`, so the instance is not created. After an executor restart this is how the
+  executor learns of the deletion.
+- **Unload.** The `EnvironmentDeleted` and `ApplicationDeleted` events invalidate the component
+  metadata of the environment, then retire its resolved agents
+  (`ActiveAgents::unload_environment`, `Worker::retire_for_deleted_environment`). A revision
+  lookup that was in flight during the invalidation does not keep its answer
+  (`ComponentServiceDefault`, generations per environment), so no cached answer lets a start
+  through.
+- **Late construction.** An agent still being built is not in that snapshot. Construction
+  creates no instance: the start comes after the agent is published, and its lookup runs after
+  the invalidation, so the start fails.
+- **Failed unload.** A retirement whose stop failed keeps its generation cached. The retirement
+  for a deleted environment tries the stop again (`retry_failed_retirement`, which drops the
+  failed shared stop), with a delay that grows to 30 seconds, until it succeeds, the generation
+  is no longer cached, the shard moves, or the executor stops.
+
 ## Oplog model
 
 Entries are positional or hints (`OplogEntry::is_hint()`). Replay consumes positional entries in

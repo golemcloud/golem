@@ -1,0 +1,95 @@
+// Copyright 2024-2026 Golem Cloud
+//
+// Licensed under the Golem Source License v1.1 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://license.golem.cloud/LICENSE
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use test_r::test;
+use tokio_util::sync::CancellationToken;
+
+fn paused_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_failed_retirement_is_tried_again_until_it_succeeds() {
+    paused_runtime().block_on(async {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+
+        retry_while_failing(CancellationToken::new(), {
+            let attempts = attempts.clone();
+            move || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                async move { attempt < 3 }
+            }
+        })
+        .await;
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "the retries end at the first success"
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(100 + 200 + 400),
+            "each retry waits twice as long as the one before it"
+        );
+    });
+}
+
+#[test]
+fn the_retry_delay_stops_growing_at_30_seconds() {
+    let delays: Vec<Duration> = deleted_environment_retry_delays().take(11).collect();
+
+    assert_eq!(delays[0], Duration::from_millis(100));
+    assert_eq!(delays[8], Duration::from_millis(25_600));
+    assert_eq!(delays[9], Duration::from_secs(30));
+    assert_eq!(delays[10], Duration::from_secs(30));
+}
+
+#[test]
+fn the_retries_stop_when_the_executor_stops() {
+    paused_runtime().block_on(async {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let shutdown = CancellationToken::new();
+        let retries = tokio::spawn(retry_while_failing(shutdown.clone(), {
+            let attempts = attempts.clone();
+            move || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async { true }
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let before_shutdown = attempts.load(Ordering::SeqCst);
+
+        shutdown.cancel();
+        retries.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(120)).await;
+
+        assert_eq!(
+            before_shutdown, 2,
+            "two retries are due in the first 350 ms"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            before_shutdown,
+            "no retry runs after the executor stops"
+        );
+    });
+}
