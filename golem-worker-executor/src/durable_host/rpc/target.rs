@@ -27,6 +27,7 @@ use crate::durable_host::concurrent::ResolvedCall;
 use crate::durable_host::concurrent::finish_span_in_memory;
 use crate::durable_host::with_import_access;
 use crate::preview2::golem::agent::host::RpcError;
+use crate::services::HasWorker;
 use crate::services::rpc::ReplayedDemand;
 use crate::services::rpc::Rpc;
 use crate::services::rpc::RpcDemand;
@@ -203,6 +204,11 @@ where
     let agent_id = *ctx.agent_id();
     let caller = ctx.outgoing_caller();
     let ancestors = ctx.outgoing_ancestors();
+    // `upsert` is a synchronous import: the calling invocation's Store runs nothing else until
+    // the target's constructor ends, so a call back from that constructor must be refused.
+    let _held = ctx
+        .current_invocation_id()
+        .map(|invocation| ctx.public_state.worker().hold_invocation(invocation.id()));
     let stack = ctx.clone_as_inherited_stack(span.span_id());
     let key = handle
         .idempotency_key_position(ctx)

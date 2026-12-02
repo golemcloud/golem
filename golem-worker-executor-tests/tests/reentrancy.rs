@@ -867,12 +867,14 @@ async fn a_cycle_from_background_work_of_a_serial_agent_is_refused(
     Ok(())
 }
 
-/// A call that creates its target runs the constructor with the call's call tree: a constructor
-/// that calls its serial creator back is refused instead of hanging.
+/// A call that creates its target runs the constructor with the call's call tree. A creator
+/// that calls `upsert` waits in that synchronous import until the constructor ends, so a
+/// constructor that calls its creator back is refused, on a serial creator and on a creator that
+/// is not serial and has a free running slot, instead of hanging.
 #[test]
 #[timeout("180s")]
 #[tracing::instrument]
-async fn a_constructor_that_calls_its_serial_creator_back_is_refused(
+async fn a_constructor_that_calls_its_creator_back_is_refused(
     last_unique_id: &LastUniqueId,
     deps: &WorkerExecutorTestDependencies,
     #[tagged_as("agent_sdk_rust")] agent_sdk_rust: &PrecompiledComponent,
@@ -884,16 +886,30 @@ async fn a_constructor_that_calls_its_serial_creator_back_is_refused(
         .component_dep(&context.default_environment_id, agent_sdk_rust)
         .store()
         .await?;
-    let creator = HopAgent::start(&executor, &component, &context, "creator", false).await?;
-    let outcome: String = invoke(
-        &executor,
-        &component,
-        &creator,
-        "create_callback",
-        data_value!(format!("{}-callback", context.redis_prefix())),
-    )
-    .await?;
-    assert_eq!(outcome, "err:reentrant-call");
+    for shared in [false, true] {
+        let creator = HopAgent::start(
+            &executor,
+            &component,
+            &context,
+            &format!("creator-{shared}"),
+            shared,
+        )
+        .await?;
+        let outcome: String = invoke(
+            &executor,
+            &component,
+            &creator,
+            "create_callback",
+            data_value!(format!("{}-callback-{shared}", context.redis_prefix())),
+        )
+        .await?;
+        assert_eq!(outcome, "err:reentrant-call", "shared {shared}");
+        assert_eq!(
+            started(&executor, &creator, "total").await?,
+            0,
+            "shared {shared}"
+        );
+    }
 
     drop(executor);
     Ok(())

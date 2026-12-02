@@ -133,7 +133,8 @@ mod unload;
 
 use admission::{Admission, Occupancy};
 pub(crate) use admission::{
-    AdmissionPolicy, AppendCheck, AppendRequest, occupies, pending_bound_full,
+    AdmissionPolicy, AppendCheck, AppendRequest, HeldInvocation, HeldInvocations, occupies,
+    pending_bound_full,
 };
 use busy_period::BusyPeriod;
 use commands::apply_delayed_retry_commands_after_unload;

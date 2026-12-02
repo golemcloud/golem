@@ -1737,6 +1737,8 @@ pub(in crate::worker) struct AppendAdmission {
     pub operation: golem_common::model::InvocationOperation,
     /// Whether a snapshot load or save of the agent runs, read when the job runs.
     pub agent_work_runs: Arc<std::sync::atomic::AtomicBool>,
+    /// The invocations of the agent that wait in a synchronous import, read when the job runs.
+    pub held: Arc<crate::worker::invocation_loop::HeldInvocations>,
     pub pending_bound: std::num::NonZeroUsize,
     pub pending_bound_retry_after: std::time::Duration,
 }
@@ -1757,6 +1759,7 @@ impl AppendAdmission {
                     operation: &self.operation,
                 },
                 self.agent_work_runs.load(Ordering::Acquire),
+                &self.held,
                 self.pending_bound,
                 now,
             ),
