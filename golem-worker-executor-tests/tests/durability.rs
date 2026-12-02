@@ -33,9 +33,11 @@ use golem_common::model::oplog::{
 use golem_common::model::{AgentEvent, AgentStatus, OwnedAgentId};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
-use golem_test_framework::dsl::{AgentResult, CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, within};
+use golem_test_framework::dsl::{
+    AgentResult, CALL_TIMEOUT, SETTLE_TIMEOUT, TestDsl, WorkerLogEventStream, within,
+};
 use golem_test_framework::local_http::LocalHttpServer;
-use golem_test_framework::oplog::{Calls, OplogRules, OplogView};
+use golem_test_framework::oplog::{Calls, OplogRules, OplogShape, OplogView};
 use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::callers;
 use golem_worker_executor_test_utils::{
@@ -56,6 +58,10 @@ use tokio::sync::{Notify, Semaphore};
 
 inherit_test_dep!(WorkerExecutorTestDependencies);
 inherit_test_dep!(LastUniqueId);
+inherit_test_dep!(
+    #[tagged_as("snapshot_decline")]
+    PrecompiledComponent
+);
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
@@ -3340,5 +3346,90 @@ async fn monotonic_clock_now_replay_parity(
         recorded_live, recorded_after_replay,
         "monotonic_clock::now() must replay to the same value recorded live"
     );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn declined_snapshots_continue_until_the_next_due_point(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("snapshot_decline")] snapshot_decline: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    let ExecutorTest {
+        executor,
+        component,
+        ..
+    } = ExecutorTest::start_with_snapshot_policy(
+        deps,
+        last_unique_id,
+        snapshot_decline,
+        SnapshotPolicy::EveryNInvocation { count: 2 },
+    )
+    .await?;
+    let key = agent_key!("SnapshotDecline");
+    let worker = executor.start_agent(&component.id, key.clone()).await?;
+    let before = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    let restarts = before.count_of(|entry| matches!(entry, PublicOplogEntry::Restart(_)));
+    let mut output = executor.make_worker_log_event_stream(&worker).await?;
+
+    for expected in 1..=4 {
+        assert_eq!(
+            executor
+                .invoke_and_await_typed::<u32>(&component, &key, "increment", data_value!())
+                .await?,
+            expected
+        );
+        if expected % 2 == 1 {
+            output
+                .wait_for_stdout("snapshot deliberately declined\n", SNAPSHOT_TIMEOUT)
+                .await?;
+        }
+    }
+    let declined = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+    assert!(
+        declined.snapshot_indexes().is_empty(),
+        "declines must not persist snapshots"
+    );
+    assert_eq!(
+        declined.count_of(|entry| matches!(entry, PublicOplogEntry::Restart(_))),
+        restarts,
+        "declines must not reconstruct the instance"
+    );
+
+    executor
+        .invoke_and_await_agent(&component, &key, "allow", data_value!())
+        .await?;
+    // The constructor also counts: allowing is the sixth invocation and the next due point.
+    executor
+        .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SNAPSHOT_TIMEOUT)
+        .await?;
+    assert_eq!(snapshot_count(&executor, &worker).await?, 1);
+    drop(output);
+
+    check_declined_snapshot_recovery(
+        executor.restart(Teardown::Drop).await?,
+        &component,
+        &key,
+        &worker,
+    )
+    .await
+}
+
+async fn check_declined_snapshot_recovery(
+    executor: TestWorkerExecutor,
+    component: &ComponentDto,
+    key: &ParsedAgentKey,
+    worker: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    let mut events = executor.capture_output(worker).await?;
+    let result = executor
+        .invoke_and_await_typed::<u32>(component, key, "increment", data_value!())
+        .await?;
+    assert_snapshot_recovery_loaded(&mut events).await;
+    assert_eq!(result, 5, "the saved counter must survive reconstruction");
+    let oplog = executor.get_oplog(worker, OplogIndex::INITIAL).await?;
+    OplogShape::of(&oplog).assert_settled();
     Ok(())
 }

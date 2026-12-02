@@ -41,7 +41,7 @@ pub(crate) struct AgentHooks {
     pub get_definition: fn() -> agent::AgentType,
     pub discover: fn() -> Result<Vec<agent::AgentType>, agent::AgentError>,
     pub load: fn(load::Snapshot, SchemaValueTree) -> ExportFuture<Result<(), String>>,
-    pub save: fn() -> ExportFuture<save::Snapshot>,
+    pub save: fn() -> ExportFuture<Result<save::Snapshot, String>>,
 }
 
 #[allow(clippy::type_complexity)]
@@ -133,7 +133,7 @@ impl load::Guest for Component {
 }
 
 impl save::Guest for Component {
-    async fn save() -> save::Snapshot {
+    async fn save() -> Result<save::Snapshot, String> {
         (AGENT
             .get()
             .expect("component has no agent snapshot support")

@@ -369,7 +369,25 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                         )
                         .await);
                 };
-                Ok(snapshot)
+                match snapshot {
+                    Ok(snapshot) => Ok(snapshot),
+                    Err(message) => {
+                        crate::metrics::workers::record_agent_snapshot_declined();
+                        warn!(
+                            agent_id = %self.owned_agent_id.agent_id,
+                            %message,
+                            "Snapshot save declined; failing the manual update"
+                        );
+                        Err(self
+                            .fail_update(
+                                target_revision,
+                                update_attempt_index,
+                                format!("snapshot save declined: {message}"),
+                                UpdateFailureClass::Other,
+                            )
+                            .await)
+                    }
+                }
             }
 
             Ok(InvokeResult::Failed { error, .. } | InvokeResult::MethodFailed { error, .. }) => {
@@ -590,7 +608,7 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
                     warn!("Periodic snapshot returned unexpected result format");
                     return Err(CommandOutcome::Continue);
                 };
-                Ok(snapshot)
+                periodic_snapshot_data(snapshot, &self.owned_agent_id.agent_id)
             }
             Ok(InvokeResult::Exited { .. }) => {
                 warn!("Worker exited during periodic snapshot save");
@@ -605,6 +623,21 @@ impl<Ctx: WorkerCtx> Invocation<'_, Ctx> {
             }
         }
     }
+}
+
+pub(super) fn periodic_snapshot_data(
+    snapshot: Result<golem_common::model::oplog::RawSnapshotData, String>,
+    agent_id: &AgentId,
+) -> Result<golem_common::model::oplog::RawSnapshotData, CommandOutcome> {
+    snapshot.map_err(|message| {
+        crate::metrics::workers::record_agent_snapshot_declined();
+        warn!(
+            %agent_id,
+            %message,
+            "Snapshot save declined; skipping the automatic snapshot"
+        );
+        CommandOutcome::Continue
+    })
 }
 
 pub(super) fn periodic_snapshot_failure_outcome(
