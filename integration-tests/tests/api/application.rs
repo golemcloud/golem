@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use golem_client::api::RegistryServiceClient;
+use golem_common::model::api::error_code;
 use golem_common::model::application::{ApplicationCreation, ApplicationUpdate};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
 use test_r::{inherit_test_dep, test};
@@ -59,7 +60,7 @@ async fn can_get_and_list_applications(deps: &EnvBasedTestDependencies) -> anyho
         let result = client
             .get_account_application(&user.account_id.0, &app_2.name.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     {
@@ -92,12 +93,12 @@ async fn other_users_cannot_get_applications(
         let result = client
             .get_account_application(&user_1.account_id.0, &app.name.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
     }
 
     {
         let result = client.list_account_applications(&user_1.account_id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
     }
 
     Ok(())
@@ -125,14 +126,14 @@ async fn deleting_account_hides_applications(
         let result = admin_client
             .list_account_applications(&user.account_id.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
     }
 
     {
         let result = admin_client
             .get_account_application(&user.account_id.0, &app.name.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
     }
     Ok(())
 }
@@ -158,7 +159,7 @@ async fn cannot_create_two_applications_with_same_name(
                 },
             )
             .await;
-        assert_api_status(&result, 409);
+        assert_api_error(&result, 409, error_code::APPLICATION_ALREADY_EXISTS);
     }
 
     // try to rename application to conflicting name
@@ -173,7 +174,7 @@ async fn cannot_create_two_applications_with_same_name(
             )
             .await;
 
-        assert_api_status(&result, 409);
+        assert_api_error(&result, 409, error_code::APPLICATION_ALREADY_EXISTS);
     }
 
     // delete the application, now creating a new one will succeed

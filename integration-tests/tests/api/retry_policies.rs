@@ -18,6 +18,7 @@ use golem_common::base_model::retry_policy::{
     ApiPropertyComparison, ApiRetryPolicy, ApiTextValue,
 };
 use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::api::error_code;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::retry_policy::{
@@ -27,7 +28,7 @@ use golem_common::model::{Predicate, RetryPolicy, UntypedJsonBody};
 use golem_common::{agent_key, data_value};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until};
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{RegistryEnv, env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use std::time::Duration;
@@ -182,7 +183,7 @@ async fn create_and_get_retry_policy(deps: &EnvBasedTestDependencies) -> anyhow:
         let other_result = other_client
             .get_environment_retry_policy(&env.id.0, &created.name)
             .await;
-        assert_api_status(&other_result, 404);
+        assert_api_error(&other_result, 404, error_code::RETRY_POLICY_NOT_FOUND);
     }
 
     {
@@ -216,7 +217,7 @@ async fn granted_retry_policy_view_works_without_environment_view(
     let before = grantee_client
         .get_environment_retry_policy(&env.id.0, &created.name)
         .await;
-    assert_api_status(&before, 404);
+    assert_api_error(&before, 404, error_code::RETRY_POLICY_NOT_FOUND);
 
     // Grant view on this ONE retry policy only — no environment-view permission.
     share_permissions(

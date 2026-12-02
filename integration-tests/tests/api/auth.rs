@@ -16,7 +16,7 @@ use golem_client::api::RegistryServiceClient;
 use golem_common::model::api::error_code;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test};
 
@@ -95,12 +95,12 @@ async fn deleting_account_revokes_tokens(deps: &EnvBasedTestDependencies) -> any
 
     {
         let result = client.current_login_token().await;
-        assert_api_status(&result, 401);
+        assert_api_error(&result, 401, error_code::AUTH_UNAUTHORIZED);
     }
 
     {
         let result = client.get_account(&user.account_id.0).await;
-        assert_api_status(&result, 401);
+        assert_api_error(&result, 401, error_code::AUTH_UNAUTHORIZED);
     }
 
     Ok(())

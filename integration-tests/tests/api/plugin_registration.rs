@@ -13,13 +13,14 @@
 // limitations under the License.
 
 use golem_client::api::RegistryServiceClient;
+use golem_common::model::api::error_code;
 use golem_common::model::base64::Base64;
 use golem_common::model::plugin_registration::{
     OplogProcessorPluginSpec, PluginRegistrationCreation, PluginSpecDto,
 };
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{RegistryEnv, env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
@@ -72,19 +73,19 @@ async fn can_create_and_fetch_plugins(deps: &EnvBasedTestDependencies) -> anyhow
         let user_2 = deps.user().await?;
         let client_2 = user_2.registry_service_client().await;
         let result = client_2.get_plugin_by_id(&plugin.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::PLUGIN_REGISTRATION_NOT_FOUND);
 
         let result = client_2
             .get_account_plugin(&user.account_id.0, &plugin.name, &plugin.version)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::PLUGIN_REGISTRATION_NOT_FOUND);
 
         // The by-email scope form (as used by the CLI `--account <email>`) is likewise not
         // visible before the grant.
         let result = client_2
             .get_account_plugin_by_email(user.account_email.as_str(), &plugin.name, &plugin.version)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::PLUGIN_REGISTRATION_NOT_FOUND);
 
         share_permissions(
             &user,
@@ -122,7 +123,7 @@ async fn can_create_and_fetch_plugins(deps: &EnvBasedTestDependencies) -> anyhow
     // fetching plugin after deletion fails with 404
     {
         let result = client.get_plugin_by_id(&plugin.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::PLUGIN_REGISTRATION_NOT_FOUND);
     }
 
     Ok(())
@@ -214,7 +215,11 @@ async fn fails_with_bad_request_if_user_creates_oplog_processor_from_invalid_com
         )
         .await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(
+        &result,
+        400,
+        error_code::OPLOG_PROCESSOR_COMPONENT_NOT_FOUND,
+    );
 
     Ok(())
 }
@@ -265,7 +270,7 @@ async fn fails_with_conflict_when_creating_two_plugins_with_same_name(
         )
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::PLUGIN_REGISTRATION_ALREADY_EXISTS);
 
     Ok(())
 }
@@ -304,7 +309,11 @@ async fn fails_with_bad_request_when_creating_plugin_if_component_user_does_not_
         )
         .await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(
+        &result,
+        400,
+        error_code::OPLOG_PROCESSOR_COMPONENT_NOT_FOUND,
+    );
 
     Ok(())
 }

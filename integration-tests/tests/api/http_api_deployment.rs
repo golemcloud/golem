@@ -29,7 +29,7 @@ use golem_common::model::mcp_deployment::{McpDeploymentAgentOptions, McpDeployme
 use golem_common::schema::{AgentTypeSchema, InputSchema, NamedField, SchemaType};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update};
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{ManualDeployEnv, RegistryEnv, http_api_deployment_creation};
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
@@ -232,7 +232,7 @@ async fn create_http_api_deployment_for_nonexitant_domain(
         )
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::DOMAIN_NOT_REGISTERED);
 
     Ok(())
 }
@@ -428,14 +428,14 @@ async fn delete_http_api_deployment(deps: &EnvBasedTestDependencies) -> anyhow::
         let result = client
             .get_http_api_deployment(&http_api_deployment.id.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::DEPLOYMENT_NOT_FOUND);
     }
 
     {
         let result = client
             .get_environment_http_api_deployment(&test.env.id.0, &http_api_deployment.domain.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::DEPLOYMENT_NOT_FOUND);
     }
 
     {
@@ -466,7 +466,7 @@ async fn cannot_create_two_http_api_deployments_for_same_domain(
         .create_http_api_deployment(&test.env.id.0, &http_api_deployment_creation)
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::HTTP_API_DEPLOYMENT_ALREADY_EXISTS);
 
     Ok(())
 }
@@ -493,7 +493,7 @@ async fn updates_with_wrong_revision_number_are_rejected(
         .update_http_api_deployment(&http_api_deployment.id.0, &http_api_deployment_update)
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
@@ -601,7 +601,7 @@ async fn cannot_access_http_api_deployment_from_another_user(
 
     let result = other_client.get_http_api_deployment(&deployment.id.0).await;
 
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::DEPLOYMENT_NOT_FOUND);
 
     Ok(())
 }
@@ -626,7 +626,7 @@ async fn cannot_delete_http_api_deployment_from_another_user(
         .delete_http_api_deployment(&deployment.id.0, deployment.revision.into())
         .await;
 
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::DEPLOYMENT_NOT_FOUND);
 
     Ok(())
 }
@@ -651,7 +651,7 @@ async fn delete_with_wrong_revision_is_rejected(
         .delete_http_api_deployment(&deployment.id.0, wrong_revision.into())
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
@@ -676,7 +676,7 @@ async fn deleting_twice_returns_404(deps: &EnvBasedTestDependencies) -> anyhow::
         .delete_http_api_deployment(&deployment.id.0, deployment.revision.into())
         .await;
 
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::DEPLOYMENT_NOT_FOUND);
 
     Ok(())
 }
@@ -756,7 +756,7 @@ async fn equivalent_domain_spellings_cannot_hold_another_deployment_kind(
                 },
             )
             .await;
-        assert_api_status(&result, 400);
+        assert_api_error(&result, 400, error_code::DOMAIN_NOT_CANONICAL);
         let error = client
             .create_mcp_deployment(
                 &test.env.id.0,

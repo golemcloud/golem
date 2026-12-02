@@ -50,7 +50,7 @@ use golem_service_base::storage::blob::{
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::{assert_api_error, assert_api_status};
 use integration_tests::registry::{ManualDeployEnv, config_entry, grpc_registry};
 use pretty_assertions::{assert_eq, assert_ne};
 use serde_json::json;
@@ -455,7 +455,7 @@ async fn create_rejects_a_wrong_layer_digest(
         )
         .await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
     let Err(golem_client::Error::Item(RegistryServiceCreateComponentError::Error400(body))) =
         &result
     else {
@@ -532,7 +532,7 @@ async fn update_rejects_a_wrong_layer_digest_and_a_wasm_upload_clears_metadata(
             None::<Vec<u8>>,
         )
         .await;
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::COMPONENT_PROCESSING_ERROR);
     let Err(golem_client::Error::Item(RegistryServiceUpdateComponentError::Error400(body))) =
         &result
     else {
@@ -843,7 +843,7 @@ async fn component_update_with_wrong_revision_is_rejected(
         )
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
@@ -891,7 +891,11 @@ async fn component_update_rejects_reset_override_when_compatibility_check_enable
 ) -> anyhow::Result<()> {
     let ResetOverride { result, .. } = update_with_reset_override(deps, true).await?;
 
-    assert_api_status(&result, 409);
+    assert_api_error(
+        &result,
+        409,
+        error_code::RESET_OVERRIDE_REQUIRES_COMPATIBILITY_CHECK_DISABLED,
+    );
 
     Ok(())
 }
@@ -927,14 +931,14 @@ async fn delete_component(deps: &EnvBasedTestDependencies) -> anyhow::Result<()>
 
     {
         let result = client.get_component(&component.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::COMPONENT_NOT_FOUND);
     }
 
     {
         let result = client
             .get_environment_component(&test.env.id.0, &component.component_name.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::COMPONENT_NOT_FOUND);
     }
 
     {
@@ -1461,6 +1465,9 @@ async fn create_component_with_duplicate_plugin_priorities_fails(
         )
         .await;
 
+    // The creation has no provision config for the agent types of the component, so the
+    // registry rejects it with AGENT_TYPE_NOT_DECLARED and not with a plugin conflict. The check
+    // thus covers only the status.
     assert_api_status(&result, 400);
 
     Ok(())
@@ -1536,6 +1543,9 @@ async fn create_component_with_duplicate_plugin_installation_names_fails(
         )
         .await;
 
+    // The creation has no provision config for the agent types of the component, so the
+    // registry rejects it with AGENT_TYPE_NOT_DECLARED and not with a plugin conflict. The check
+    // thus covers only the status.
     assert_api_status(&result, 400);
 
     Ok(())
@@ -1644,7 +1654,7 @@ async fn update_component_with_duplicate_plugin_priorities_fails(
         )
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::PLUGIN_PRIORITY_CONFLICT);
 
     Ok(())
 }
@@ -1726,7 +1736,7 @@ async fn update_component_with_duplicate_plugin_installation_names_fails(
         )
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::PLUGIN_INSTALLATION_NAME_CONFLICT);
 
     Ok(())
 }
@@ -1772,7 +1782,7 @@ async fn agent_config_with_invalid_type_fails_with_400(
                 .unwrap()
         });
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::AGENT_CONFIG_TYPE_MISMATCH);
 
     Ok(())
 }
@@ -1800,7 +1810,7 @@ async fn agent_config_with_undeclared_path_fails_with_409(
                 .unwrap()
         });
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::AGENT_CONFIG_NOT_DECLARED);
 
     Ok(())
 }
@@ -1880,7 +1890,7 @@ async fn updating_agent_with_invalid_config_entry_fails_with_409(
                 .unwrap()
         });
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::AGENT_CONFIG_TYPE_MISMATCH);
 
     Ok(())
 }

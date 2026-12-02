@@ -16,10 +16,11 @@ use super::context::{TestContext, echoed_config};
 use crate::Tracing;
 use golem_common::agent_key;
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::api::error_code;
 use golem_common::model::component::AgentTypeProvisionConfigUpdate;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::config_entry;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -326,7 +327,7 @@ async fn missing_agent_config_key(
         )
         .await?;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::VALIDATION_ERROR);
 
     Ok(())
 }
@@ -367,7 +368,7 @@ async fn mistyped_agent_config_key(
         )
         .await?;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::VALIDATION_ERROR);
 
     Ok(())
 }

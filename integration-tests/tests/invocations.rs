@@ -39,7 +39,7 @@ use golem_test_framework::components::worker_service::{
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, component_update, poll_until, within};
-use integration_tests::api_error::{assert_api_error, assert_api_status};
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{env_path, share_permissions};
 use jiff::Timestamp;
 use pretty_assertions::assert_eq;
@@ -241,7 +241,7 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
     verify_standalone_result_after_service_restart(&service, &client, env.id.0, &id).await?;
     let other_client = service.invocation_http_client(&other.token).await;
     // Same external key, other caller scope → not found, then a distinct invocation.
-    assert_api_status(
+    assert_api_error(
         &other_client
             .lookup_invocations(
                 &env.id.0,
@@ -253,6 +253,7 @@ async fn standalone_tool_invocations_survive_service_restart_and_keep_caller_sco
             )
             .await,
         404,
+        error_code::INVOCATION_NOT_FOUND,
     );
     let ToolInvocationReceipt {
         invocation_id: other_id,
@@ -656,7 +657,7 @@ async fn check_filters(
             "since {since:?}, until {until:?}"
         );
     }
-    assert_api_status(
+    assert_api_error(
         &list_invocations(
             client,
             env_id,
@@ -668,6 +669,7 @@ async fn check_filters(
         )
         .await,
         400,
+        error_code::VALIDATION_ERROR,
     );
     Ok(())
 }
@@ -793,14 +795,16 @@ async fn check_resolution_and_access(
     let (client, env_id, agent_uuid) = (&seeded.client, &seeded.env_id(), &seeded.agent_uuid());
     let waiting_id = &seeded.waiting.invocation_id;
     let (_, other_env) = seeded.user.app_and_env().await?;
-    assert_api_status(
+    assert_api_error(
         &client.get_invocation(&other_env.id.0, waiting_id).await,
         404,
+        error_code::AGENT_NOT_FOUND,
     );
     // A caller cannot read agents in an environment it cannot view, including a missing one.
-    assert_api_status(
+    assert_api_error(
         &client.get_invocation(&Uuid::new_v4(), waiting_id).await,
         403,
+        error_code::AUTH_FORBIDDEN,
     );
     assert_api_error(
         &client
@@ -819,9 +823,10 @@ async fn check_resolution_and_access(
         404,
         error_code::INVOCATION_NOT_FOUND,
     );
-    assert_api_status(
+    assert_api_error(
         &client.get_invocation(env_id, "not-an-invocation-id").await,
         400,
+        error_code::VALIDATION_ERROR,
     );
 
     let other = deps.user().await?;
@@ -830,7 +835,11 @@ async fn check_resolution_and_access(
         .worker_service()
         .invocation_http_client(&other.token)
         .await;
-    assert_api_status(&other_client.get_invocation(env_id, waiting_id).await, 403);
+    assert_api_error(
+        &other_client.get_invocation(env_id, waiting_id).await,
+        403,
+        error_code::AUTH_FORBIDDEN,
+    );
     Ok(())
 }
 

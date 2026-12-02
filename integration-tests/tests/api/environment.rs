@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use golem_client::api::{RegistryServiceClient, RegistryServiceClientLive};
+use golem_common::model::api::error_code;
 use golem_common::model::environment::{EnvironmentCreation, EnvironmentId, EnvironmentUpdate};
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDslExtended, environment_update};
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
@@ -76,7 +77,7 @@ async fn create_and_get_environments(deps: &EnvBasedTestDependencies) -> anyhow:
         let result = client
             .get_application_environment(&app.id.0, &env_2.name.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::ENVIRONMENT_NOT_FOUND);
     }
 
     {
@@ -109,12 +110,12 @@ async fn other_users_cannot_get_environments(
         let result = client
             .get_application_environment(&app.id.0, &env.name.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     {
         let result = client.list_application_environments(&app.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     Ok(())
@@ -140,14 +141,14 @@ async fn deleting_account_hides_environments(
 
     {
         let result = admin_client.list_application_environments(&app.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     {
         let result = admin_client
             .get_application_environment(&app.id.0, &env.name.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
     Ok(())
 }
@@ -169,14 +170,14 @@ async fn deleting_application_hides_environments(
 
     {
         let result = client.list_application_environments(&app.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
 
     {
         let result = client
             .get_application_environment(&app.id.0, &env.name.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::APPLICATION_NOT_FOUND);
     }
     Ok(())
 }
@@ -206,7 +207,7 @@ async fn cannot_create_two_environments_with_same_name(
                 },
             )
             .await;
-        assert_api_status(&result, 409);
+        assert_api_error(&result, 409, error_code::ENVIRONMENT_ALREADY_EXISTS);
     }
 
     // try to rename environment to conflicting name
@@ -221,7 +222,7 @@ async fn cannot_create_two_environments_with_same_name(
             )
             .await;
 
-        assert_api_status(&result, 409);
+        assert_api_error(&result, 409, error_code::ENVIRONMENT_ALREADY_EXISTS);
     }
 
     // delete the environment, now creating a new one will succeed

@@ -19,6 +19,7 @@ use assert2::let_assert;
 use golem_client::api::{AgentError, RegistryServiceClient, RegistryServiceClientLive};
 use golem_client::model::{AgentSecretCreation, AgentSecretDto, AgentSecretUpdate};
 use golem_common::model::agent_secret::AgentSecretPath;
+use golem_common::model::api::error_code;
 use golem_common::model::deployment::DeploymentAgentSecretDefault;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::optional_field_update::OptionalFieldUpdate;
@@ -28,7 +29,7 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::config::EnvBasedTestDependencies;
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use golem_test_framework::oplog::OplogView;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::ManualDeployEnv;
 use integration_tests::secrets::external;
 use pretty_assertions::assert_eq;
@@ -355,7 +356,7 @@ async fn agent_fails_on_deleted_environment_secret(
 
     let result: Result<(), golem_client::Error<AgentError>> = Err(error.downcast().unwrap());
 
-    assert_api_status(&result, 500);
+    assert_api_error(&result, 500, error_code::INTERNAL_AGENT_EXECUTION_FAILED);
 
     Ok(())
 }

@@ -13,12 +13,13 @@
 // limitations under the License.
 
 use golem_client::api::RegistryServiceClient;
+use golem_common::model::api::error_code;
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName, PermissionShareUpdate,
 };
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test};
 
@@ -111,7 +112,7 @@ async fn create_list_update_and_delete_permission_share(
         .await?;
 
     let deleted_get = client.get_permission_share(&updated.id.0).await;
-    assert_api_status(&deleted_get, 404);
+    assert_api_error(&deleted_get, 404, error_code::PERMISSION_SHARE_NOT_FOUND);
 
     let owned = client
         .list_owned_permission_shares(&owner.account_id.0)
@@ -157,7 +158,7 @@ async fn permission_share_names_are_unique_per_owner(
     let result = client
         .create_permission_share(&owner.account_id.0, &duplicate)
         .await;
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::PERMISSION_SHARE_ALREADY_EXISTS);
 
     Ok(())
 }
@@ -187,7 +188,7 @@ async fn permission_share_rejects_third_party_recipient(
         .create_permission_share(&owner.account_id.0, &creation)
         .await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::INVALID_PERMISSION_SHARE_GRANT);
 
     Ok(())
 }
@@ -217,7 +218,7 @@ async fn permission_share_rejects_non_derivable_grant(
         .create_permission_share(&owner.account_id.0, &creation)
         .await;
 
-    assert_api_status(&result, 403);
+    assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
 
     Ok(())
 }

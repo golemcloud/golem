@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use golem_client::api::{RegistryServiceClient, RegistryServiceDeployEnvironmentError};
+use golem_common::model::api::error_code;
 use golem_common::model::quota::{
     EnforcementAction, ResourceCapacityLimit, ResourceConcurrencyLimit, ResourceDefinitionCreation,
     ResourceDefinitionRevision, ResourceDefinitionUpdate, ResourceLimit, ResourceName,
@@ -20,7 +21,7 @@ use golem_common::model::quota::{
 };
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{ManualDeployEnv, RegistryEnv};
 use pretty_assertions::{assert_eq, assert_ne};
 use test_r::inherit_test_dep;
@@ -102,7 +103,7 @@ async fn cannot_create_duplicate_resource_name(
 
     let result = client.create_resource(&env.id.0, &creation).await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::RESOURCE_DEFINITION_ALREADY_EXISTS);
 
     Ok(())
 }
@@ -188,7 +189,7 @@ async fn update_with_wrong_revision_is_rejected(
 
     let result = client.update_resource(&resource.id.0, &update).await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
@@ -208,7 +209,11 @@ async fn delete_resource_definition(deps: &EnvBasedTestDependencies) -> anyhow::
 
     {
         let fetched_resource = client.get_resource(&resource.id.0).await;
-        assert_api_status(&fetched_resource, 404);
+        assert_api_error(
+            &fetched_resource,
+            404,
+            error_code::RESOURCE_DEFINITION_NOT_FOUND,
+        );
     }
 
     {
@@ -236,7 +241,7 @@ async fn delete_with_wrong_revision_is_rejected(
         .delete_resource(&resource.id.0, wrong_revision.into())
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
@@ -258,7 +263,7 @@ async fn deleting_twice_returns_404(deps: &EnvBasedTestDependencies) -> anyhow::
         .delete_resource(&resource.id.0, resource.revision.into())
         .await;
 
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::RESOURCE_DEFINITION_NOT_FOUND);
 
     Ok(())
 }
@@ -325,7 +330,7 @@ async fn cannot_access_resource_from_another_user(
 
     let result = client_b.get_resource(&resource.id.0).await;
 
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::RESOURCE_DEFINITION_NOT_FOUND);
 
     Ok(())
 }
@@ -372,7 +377,7 @@ async fn deployment_with_duplicate_resources_should_fail(
                 .unwrap()
         });
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::deployment_validation::FAILED);
 
     Ok(())
 }

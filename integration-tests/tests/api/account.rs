@@ -19,12 +19,13 @@ use golem_common::model::account::{
     AccountCreation, AccountEmail, AccountRevision, AccountSetPlan,
 };
 use golem_common::model::account_usage::StorageResourceLimitValue;
+use golem_common::model::api::error_code;
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName,
 };
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::share_permissions;
 use pretty_assertions::{assert_eq, assert_matches};
 use test_r::{inherit_test_dep, test};
@@ -55,7 +56,7 @@ async fn get_account(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
     let result = other_client
         .get_account_by_email(user.account_email.as_str())
         .await;
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
     Ok(())
 }
@@ -153,7 +154,11 @@ async fn create_account_with_duplicate_email_fails(
             })
             .await;
 
-        assert_api_status(&failed_account_creation, 409);
+        assert_api_error(
+            &failed_account_creation,
+            409,
+            error_code::ACCOUNT_EMAIL_ALREADY_IN_USE,
+        );
     }
 
     Ok(())
@@ -198,7 +203,7 @@ async fn owner_cannot_change_the_plan_of_the_own_account(
             },
         )
         .await;
-    assert_api_status(&result, 403);
+    assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
 
     let account = client.get_account(&user.account_id.0).await?;
     assert_eq!(account.plan_id, deps.registry_service().default_plan());
@@ -255,7 +260,7 @@ async fn set_plan_permission_share_lets_the_recipient_change_a_plan(
     let before_share = billing_client
         .set_account_plan(&customer.account_id.0, &set_plan)
         .await;
-    assert_api_status(&before_share, 404);
+    assert_api_error(&before_share, 404, error_code::ACCOUNT_NOT_FOUND);
 
     share_permissions(
         &admin,
@@ -305,7 +310,7 @@ async fn owner_cannot_share_set_plan_on_the_own_account(
             },
         )
         .await;
-    assert_api_status(&result, 403);
+    assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
 
     Ok(())
 }

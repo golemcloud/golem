@@ -39,7 +39,7 @@ use golem_test_framework::components::rdb::DbInfo;
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::grpc_registry;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -692,7 +692,7 @@ async fn account_storage_override_endpoints_hide_foreign_accounts(
     let client = user.registry_service_client().await;
 
     let result = client.get_account_limits(&foreign_user.account_id.0).await;
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
     let result = set_mode(
         &client,
@@ -700,17 +700,17 @@ async fn account_storage_override_endpoints_hide_foreign_accounts(
         MonthlyUsageMode::AllowOverage,
     )
     .await;
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
     let result = client
         .set_account_storage_override(&foreign_user.account_id.0, &SetStorageLimit { value: 1 })
         .await;
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
     let result = client
         .clear_account_storage_override(&foreign_user.account_id.0)
         .await;
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::ACCOUNT_NOT_FOUND);
 
     Ok(())
 }

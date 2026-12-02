@@ -18,7 +18,7 @@ use golem_common::model::domain_registration::{Domain, DomainRegistrationCreatio
 use golem_test_framework::components::registry_service::RESERVED_DOMAIN;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{RegistryEnv, env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test};
@@ -97,7 +97,7 @@ async fn granted_domain_view_works_without_environment_view(
     let before = grantee_client
         .get_environment_domain_registration(&env.id.0, &domain.0)
         .await;
-    assert_api_status(&before, 404);
+    assert_api_error(&before, 404, error_code::DOMAIN_REGISTRATION_NOT_FOUND);
 
     // Grant view on this ONE domain registration only — no environment-view permission.
     share_permissions(
@@ -140,7 +140,7 @@ async fn delete_domain(deps: &EnvBasedTestDependencies) -> anyhow::Result<()> {
 
     {
         let result = client.get_domain_registration(&domain.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::DOMAIN_REGISTRATION_NOT_FOUND);
     }
 
     {
@@ -175,21 +175,21 @@ async fn other_users_cannot_see_domain(deps: &EnvBasedTestDependencies) -> anyho
 
     {
         let result = client_2.get_domain_registration(&domain.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::DOMAIN_REGISTRATION_NOT_FOUND);
     }
 
     {
         let result = client_2
             .get_environment_domain_registration(&env.id.0, &domain.domain.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::DOMAIN_REGISTRATION_NOT_FOUND);
     }
 
     {
         let result = client_2
             .list_environment_domain_registrations(&env.id.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::ENVIRONMENT_NOT_FOUND);
     }
 
     Ok(())
@@ -229,7 +229,7 @@ async fn registering_domains_twice_fails(deps: &EnvBasedTestDependencies) -> any
         )
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::DOMAIN_ALREADY_EXISTS);
 
     Ok(())
 }

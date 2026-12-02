@@ -26,7 +26,7 @@ use golem_common::schema::{ExternalSchemaValue, SchemaGraph, SchemaType, SchemaV
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{ManualDeployEnv, env_path, share_permissions};
 use integration_tests::secrets::{external, read_secret_value};
 use pretty_assertions::assert_eq;
@@ -283,7 +283,7 @@ async fn create_agent_secret_with_value(deps: &EnvBasedTestDependencies) -> anyh
         let other_result = other_client
             .get_environment_agent_secret(&env.id.0, &result.path.0)
             .await;
-        assert_api_status(&other_result, 404);
+        assert_api_error(&other_result, 404, error_code::AGENT_SECRET_NOT_FOUND);
     }
 
     {
@@ -318,7 +318,7 @@ async fn granted_secret_view_works_without_environment_view(
     let before = grantee_client
         .get_environment_agent_secret(&env.id.0, &secret.path.0)
         .await;
-    assert_api_status(&before, 404);
+    assert_api_error(&before, 404, error_code::AGENT_SECRET_NOT_FOUND);
 
     // Grant view on this ONE secret only — no environment-view permission.
     agent_secret_grant(
@@ -424,7 +424,7 @@ async fn creating_same_path_twice_should_fail(
 
     let result = client.create_agent_secret(&env.id.0, &creation).await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::AGENT_SECRET_ALREADY_EXISTS);
 
     Ok(())
 }
@@ -443,7 +443,7 @@ async fn creating_same_path_in_different_casing_should_fail(
         .create_agent_secret(&env.id.0, &secret_creation(&["secretPath"], Some(true)))
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::AGENT_SECRET_ALREADY_EXISTS);
 
     Ok(())
 }
@@ -497,7 +497,7 @@ async fn update_with_stale_revision_should_fail(
         )
         .await;
 
-    assert_api_status(&stale_update, 409);
+    assert_api_error(&stale_update, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
@@ -568,7 +568,7 @@ async fn delete_with_stale_revision_should_fail(
         .delete_agent_secret(&created.id.0, created.revision.into())
         .await;
 
-    assert_api_status(&stale_delete, 409);
+    assert_api_error(&stale_delete, 409, error_code::CONCURRENT_UPDATE);
 
     Ok(())
 }
@@ -606,7 +606,7 @@ async fn create_agent_secret_with_value_type_mismatch_should_fail(
 
     let result = client.create_agent_secret(&env.id.0, &creation).await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::AGENT_SECRET_VALUE_TYPE_MISMATCH);
 
     let all = client.list_environment_agent_secrets(&env.id.0).await?;
 
@@ -633,7 +633,7 @@ async fn update_agent_secret_with_wrong_type_should_fail(
 
     let result = client.update_agent_secret(&created.id.0, &update).await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::AGENT_SECRET_VALUE_TYPE_MISMATCH);
 
     Ok(())
 }

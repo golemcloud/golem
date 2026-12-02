@@ -14,6 +14,7 @@
 
 use golem_client::api::RegistryServiceClient;
 use golem_common::model::agent::AgentTypeName;
+use golem_common::model::api::error_code;
 use golem_common::model::http_api_deployment::{
     HttpApiDeploymentAgentOptions, HttpApiDeploymentAgentSecurity, HttpApiDeploymentCreation,
     SecuritySchemeAgentSecurity,
@@ -25,7 +26,7 @@ use golem_common::model::security_scheme::{
 use golem_schema::Empty;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{
     ManualDeployEnv, RegistryEnv, env_path, http_api_deployment_creation, share_permissions,
 };
@@ -121,7 +122,7 @@ async fn granted_security_scheme_view_works_without_environment_view(
     let before = grantee_client
         .get_environment_security_scheme(&env.id.0, &security_scheme.name.0)
         .await;
-    assert_api_status(&before, 404);
+    assert_api_error(&before, 404, error_code::SECURITY_SCHEME_NOT_FOUND);
 
     // Grant view on this ONE security scheme only — no environment-view permission.
     share_permissions(
@@ -163,7 +164,7 @@ async fn delete_security_scheme(deps: &EnvBasedTestDependencies) -> anyhow::Resu
 
     {
         let result = client.get_security_scheme(&security_scheme.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::SECURITY_SCHEME_NOT_FOUND);
     }
 
     {
@@ -190,7 +191,7 @@ async fn invalid_redirect_url_fails_with_bad_request(
         .create_security_scheme(&env.id.0, &security_scheme_creation)
         .await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::INVALID_REDIRECT_URL);
 
     Ok(())
 }
@@ -248,7 +249,7 @@ async fn localhost_lookalike_http_redirect_url_fails_with_bad_request(
         .create_security_scheme(&env.id.0, &security_scheme_creation)
         .await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::INVALID_REDIRECT_URL);
 
     Ok(())
 }
@@ -306,7 +307,7 @@ async fn invalid_pkce_login_configuration_fails_with_bad_request(
                 },
             )
             .await;
-        assert_api_status(&result, 400);
+        assert_api_error(&result, 400, error_code::INVALID_SECURITY_SCHEME_LOGIN);
     }
 
     Ok(())
@@ -392,19 +393,19 @@ async fn other_users_cannot_see_security_scheme(
 
     {
         let result = client_2.get_security_scheme(&security_scheme.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::SECURITY_SCHEME_NOT_FOUND);
     }
 
     {
         let result = client_2
             .get_environment_security_scheme(&env.id.0, &security_scheme.name.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::SECURITY_SCHEME_NOT_FOUND);
     }
 
     {
         let result = client_2.list_environment_security_schemes(&env.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::ENVIRONMENT_NOT_FOUND);
     }
 
     Ok(())
@@ -427,7 +428,7 @@ async fn creating_two_security_schemes_with_same_name_fails(
         .create_security_scheme(&env.id.0, &security_scheme_creation)
         .await;
 
-    assert_api_status(&result, 409);
+    assert_api_error(&result, 409, error_code::SECURITY_SCHEME_ALREADY_EXISTS);
 
     Ok(())
 }
@@ -575,7 +576,7 @@ async fn security_scheme_update_rejects_collision_with_active_deployment(
             },
         )
         .await;
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::INVALID_SECURITY_SCHEME_LOGIN);
     assert_eq!(
         client
             .get_security_scheme(&security_scheme.id.0)

@@ -18,11 +18,12 @@ use golem_client::api::RegistryServiceClient;
 use golem_client::model::AgentSecretCreation;
 use golem_common::agent_key;
 use golem_common::model::agent_secret::AgentSecretPath;
+use golem_common::model::api::error_code;
 use golem_common::model::deployment::DeploymentAgentSecretDefault;
 use golem_common::schema::{SchemaGraph, SchemaType};
 use golem_test_framework::config::EnvBasedTestDependencies;
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::ManualDeployEnv;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -159,7 +160,7 @@ async fn agent_fails_on_missing_environment_secret_value(
         .try_start_agent(&component.id, agent_id.clone())
         .await?;
 
-    assert_api_status(&response, 400);
+    assert_api_error(&response, 400, error_code::VALIDATION_ERROR);
 
     Ok(())
 }

@@ -13,10 +13,11 @@
 // limitations under the License.
 
 use golem_client::api::RegistryServiceClient;
+use golem_common::model::api::error_code;
 use golem_common::model::auth::AccountRole;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::TestDslExtended;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use test_r::{inherit_test_dep, test};
 
 inherit_test_dep!(EnvBasedTestDependencies);
@@ -29,12 +30,12 @@ async fn normal_user_cannot_see_reports(deps: &EnvBasedTestDependencies) -> anyh
 
     {
         let result = client.get_account_summaries_report().await;
-        assert_api_status(&result, 403);
+        assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
     }
 
     {
         let result = client.get_account_count_report().await;
-        assert_api_status(&result, 403);
+        assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
     }
 
     Ok(())

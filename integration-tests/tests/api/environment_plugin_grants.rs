@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use golem_client::api::{RegistryServiceClient, RegistryServiceClientLive};
+use golem_common::model::api::error_code;
 use golem_common::model::base64::Base64;
 use golem_common::model::environment::{Environment, EnvironmentId};
 use golem_common::model::environment_plugin_grant::{
@@ -24,7 +25,7 @@ use golem_common::model::plugin_registration::{
 use golem_test_framework::config::dsl_impl::TestUserContext;
 use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::{env_path, share_permissions};
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test};
@@ -88,7 +89,7 @@ async fn can_grant_plugin_to_shared_env(deps: &EnvBasedTestDependencies) -> anyh
             )
             .await;
 
-        assert_api_status(&result, 400);
+        assert_api_error(&result, 400, error_code::REFERENCED_PLUGIN_NOT_FOUND);
     }
 
     let plugin_grant = test
@@ -113,7 +114,7 @@ async fn can_grant_plugin_to_shared_env(deps: &EnvBasedTestDependencies) -> anyh
             .client_1
             .delete_environment_plugin_grant(&plugin_grant.id.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
     }
 
     check_no_user_sees_deleted_grant(deps, &test, &plugin_grant).await?;
@@ -228,7 +229,7 @@ async fn check_no_user_sees_deleted_grant(
         let result = client
             .get_environment_plugin_grant(&plugin_grant.id.0)
             .await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
     }
 
     Ok(())
@@ -279,7 +280,7 @@ async fn fail_with_404_when_sharing_plugin_to_env_you_are_not_member_of(
             )
             .await;
 
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::ENVIRONMENT_NOT_FOUND);
     }
 
     Ok(())
@@ -348,7 +349,7 @@ async fn member_of_env_cannot_see_plugin_or_plugin_component(
     // User 2 cannot directly see plugin
     {
         let result = client_2.get_plugin_by_id(&plugin.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::PLUGIN_REGISTRATION_NOT_FOUND);
     }
 
     // But can see it via the grant
@@ -364,7 +365,7 @@ async fn member_of_env_cannot_see_plugin_or_plugin_component(
     // User 2 cannot see the underlying component
     {
         let result = client_2.get_component(&plugin_component.id.0).await;
-        assert_api_status(&result, 404);
+        assert_api_error(&result, 404, error_code::COMPONENT_NOT_FOUND);
     }
 
     Ok(())
@@ -410,7 +411,7 @@ async fn cannot_grant_deleted_plugin(deps: &EnvBasedTestDependencies) -> anyhow:
         )
         .await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::REFERENCED_PLUGIN_NOT_FOUND);
 
     Ok(())
 }
@@ -460,7 +461,7 @@ async fn environment_owner_cannot_grant_foreign_plugin(
         )
         .await;
 
-    assert_api_status(&result, 400);
+    assert_api_error(&result, 400, error_code::REFERENCED_PLUGIN_NOT_FOUND);
 
     Ok(())
 }
@@ -519,7 +520,7 @@ async fn shared_user_with_readonly_role_cannot_grant_plugin(
         )
         .await;
 
-    assert_api_status(&result, 403);
+    assert_api_error(&result, 403, error_code::AUTH_FORBIDDEN);
 
     Ok(())
 }
@@ -587,7 +588,7 @@ async fn shared_user_cannot_list_grants_after_share_revoked(
     let result_shared = client_shared
         .list_environment_environment_plugin_grants(&env.id.0)
         .await;
-    assert_api_status(&result_shared, 404);
+    assert_api_error(&result_shared, 404, error_code::ENVIRONMENT_NOT_FOUND);
 
     // Environment owner can still list plugin grants
     let result_owner = client_owner
@@ -668,7 +669,7 @@ async fn revoked_user_cannot_fetch_grant(deps: &EnvBasedTestDependencies) -> any
     let result = client_revoked
         .get_environment_plugin_grant(&grant.id.0)
         .await;
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
 
     Ok(())
 }

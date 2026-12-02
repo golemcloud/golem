@@ -18,6 +18,7 @@ use axum::routing::post;
 use golem_client::api::{
     AgentError, RegistryServiceClient, RegistryServiceClientLive, WorkerError,
 };
+use golem_common::model::api::error_code;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::environment::Environment;
 use golem_common::model::{AgentStatus, PromiseId};
@@ -29,7 +30,7 @@ use golem_test_framework::config::{
 };
 use golem_test_framework::dsl::{TestDsl, TestDslExtended, poll_until, within};
 use golem_test_framework::local_http::LocalHttpServer;
-use integration_tests::api_error::assert_api_status;
+use integration_tests::api_error::assert_api_error;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
@@ -350,7 +351,7 @@ async fn invoke_existing_agent_in_deleted_environment_fails(
         .unwrap_err();
 
     let result: Result<(), _> = Err(error.downcast::<golem_client::Error<AgentError>>().unwrap());
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
 
     Ok(())
 }
@@ -383,7 +384,7 @@ async fn invoke_new_agent_in_deleted_environment_fails(
         .unwrap_err();
 
     let result: Result<(), _> = Err(error.downcast::<golem_client::Error<AgentError>>().unwrap());
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::RESOURCE_NOT_FOUND);
 
     Ok(())
 }
@@ -461,7 +462,7 @@ async fn complete_promise_in_deleted_environment_results_in_404(
     let result: Result<(), _> = Err(error
         .downcast::<golem_client::Error<WorkerError>>()
         .unwrap());
-    assert_api_status(&result, 404);
+    assert_api_error(&result, 404, error_code::AGENT_NOT_FOUND);
 
     Ok(())
 }
