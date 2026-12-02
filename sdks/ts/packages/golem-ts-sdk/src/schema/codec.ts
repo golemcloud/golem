@@ -74,6 +74,23 @@ import { schemaLeafValueMatches } from '../internal/tool/validation';
 /** An SDK codec rejected a value because its outer source shape does not match. */
 export class CodecShapeMismatchError extends TypeError {}
 
+/** Declared fields can come from custom prototypes, but not Object.prototype. */
+export function hasDeclaredField(value: unknown, name: string): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  for (
+    let owner = value;
+    owner !== null && owner !== Object.prototype;
+    owner = Object.getPrototypeOf(owner)
+  ) {
+    if (Object.hasOwn(owner, name)) return true;
+  }
+  return false;
+}
+
+export function readDeclaredField(value: unknown, name: string): unknown {
+  return hasDeclaredField(value, name) ? (value as Record<string, unknown>)[name] : undefined;
+}
+
 /**
  * A stable schema graph paired with deterministic value conversions. Codecs are
  * immutable once compiled: conversions must not mutate the codec, its graph, or
@@ -102,7 +119,12 @@ export interface SchemaCodec {
    * (each fetched by its full multi-segment path). Absent for non-object codecs
    * (including `z.record(k, v)` maps, which are read whole).
    */
-  readonly fields?: ReadonlyArray<{ readonly name: string; readonly codec: SchemaCodec }>;
+  readonly fields?: ReadonlyArray<{
+    readonly name: string;
+    readonly codec: SchemaCodec;
+    /** Omit the property when its decoded native value is undefined. */
+    readonly optional?: boolean;
+  }>;
   /** JavaScript absence convention for a codec whose root is a WIT `option`. */
   readonly optionKind?: 'optional' | 'nullable' | 'nullish';
   /**
@@ -325,7 +347,11 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
   if (codec.fields && !codec.optionInner) {
     // Other vendors may omit absent optional properties when decoding records.
     if (invocation && codec.sourceSchema?.['~standard'].vendor !== 'zod') return undefined;
-    const fields = codec.fields.map((field) => ({ name: field.name, direct: child(field.codec) }));
+    const fields = codec.fields.map((field) => ({
+      name: field.name,
+      optional: field.optional,
+      direct: child(field.codec),
+    }));
     if (fields.some((field) => !field.direct)) return undefined;
     return finish(
       {
@@ -334,7 +360,7 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
             tag: 'record-value',
             val: fields.map((field) =>
               requiredIndex(
-                field.direct!.write((value as Record<string, unknown>)[field.name], writer),
+                field.direct!.write(readDeclaredField(value, field.name), writer),
                 'record field',
               ),
             ),
@@ -344,9 +370,12 @@ function buildDirect(codec: SchemaCodec, invocation = false): DirectSchemaCodec 
             const indices = (node as Extract<WireValueNode, { tag: 'record-value' }>).val;
             if (invocation ? indices.length < fields.length : indices.length !== fields.length)
               throw new TypeError('record field count does not match schema');
-            return Object.fromEntries(
-              fields.map((field, i) => [field.name, field.direct!.read(reader, indices[i]!)]),
-            );
+            const entries: [string, unknown][] = [];
+            fields.forEach((field, i) => {
+              const value = field.direct!.read(reader, indices[i]!);
+              if (!field.optional || value !== undefined) entries.push([field.name, value]);
+            });
+            return Object.fromEntries(entries);
           }),
       },
       'record-value',

@@ -210,9 +210,9 @@ describe('Zod walker', () => {
     const nullable = compileSchema(z.number().nullable());
     expect(nullable.fromValue(nullable.toValue(null))).toBeNull();
 
-    const nested = compileSchema(z.number().nullable().optional());
-    expect(nested.fromValue(nested.toValue(undefined))).toBeUndefined();
-    expect(nested.fromValue(nested.toValue(null))).toBeNull();
+    const nullish = compileSchema(z.number().nullable().optional());
+    expect(nullish.toValue(null)).toEqual({ tag: 'option', value: undefined });
+    expect(nullish.fromValue(nullish.toValue(null))).toBeUndefined();
     // `.default()` is transparent at the wire level.
     expect(compileSchema(z.number().int().default(1)).graph.root.body).toMatchObject({
       tag: 'f64',
@@ -618,11 +618,12 @@ describe('numeric restrictions', () => {
   });
 
   it('z.number() publishes the tightest inclusive bounds', () => {
-    const body = compileSchema(z.number().min(5).min(2).max(3).max(9)).graph.root.body as {
+    expect(() => compileSchema(z.number().min(5).max(3))).toThrow(/invalid-numeric-restriction/);
+    const body = compileSchema(z.number().min(5).min(2).max(8).max(9)).graph.root.body as {
       restrictions?: { min?: unknown; max?: unknown };
     };
     expect(body.restrictions?.min).toEqual(f64(5));
-    expect(body.restrictions?.max).toEqual(f64(3));
+    expect(body.restrictions?.max).toEqual(f64(8));
   });
 
   it('plain z.number() has no restrictions', () => {

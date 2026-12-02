@@ -292,7 +292,7 @@ function schemas(vendor: string): Record<string, StandardSchemaV1> {
         bool: type('boolean'),
         f64: type('number'),
         string: type('string'),
-        enum: type("'disabled' | 'enabled'"),
+        enum: s.enum(['disabled', 'enabled']),
         'optional-list': type('string[] | undefined'),
         recursive: type
           .scope({ node: { displayName: 'string', next: 'node | undefined' } })

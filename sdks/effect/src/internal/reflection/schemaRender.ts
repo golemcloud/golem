@@ -1106,7 +1106,7 @@ function discriminatorMatches(rule: { tag: string; val?: unknown }, value: JsonV
       value !== null &&
       !Array.isArray(value) &&
       typeof value === "object" &&
-      field.fieldName in value &&
+      Object.hasOwn(value, field.fieldName) &&
       (field.literal === undefined ||
         (value as Record<string, JsonValue>)[field.fieldName] === field.literal)
     )
@@ -1116,7 +1116,7 @@ function discriminatorMatches(rule: { tag: string; val?: unknown }, value: JsonV
       value !== null &&
       !Array.isArray(value) &&
       typeof value === "object" &&
-      !((rule.val as string) in value)
+      !Object.hasOwn(value, rule.val as string)
     )
   }
   return false

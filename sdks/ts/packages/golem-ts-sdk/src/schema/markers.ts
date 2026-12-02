@@ -76,7 +76,8 @@ import type {
   Secret as RawSecret,
   QuotaToken as RawQuotaToken,
 } from 'golem:core/types@2.0.0';
-import { SchemaCodec } from './codec';
+import { hasDeclaredField, readDeclaredField, SchemaCodec, sourceValueIsCanonical } from './codec';
+import { schemaValueConforms } from '../internal/tool/validation';
 import { compileSchema } from './adapter';
 import { discriminatorMatches, toCanonicalJson } from './render';
 import { buildResultCodec } from './result';
@@ -1417,19 +1418,17 @@ export const s = {
       (input) => {
         if (input === null || typeof input !== 'object' || Array.isArray(input))
           return fail('Expected a record');
-        if (
-          Object.keys(input).length !== Object.keys(fields).length ||
-          Object.keys(fields).some((name) => !Object.hasOwn(input, name))
-        )
+        if (Object.keys(input).some((name) => !Object.hasOwn(fields, name)))
           return fail('Expected the declared record fields');
-        const output: Record<string, unknown> = {};
+        const output: [string, unknown][] = [];
         for (const [name, schema] of Object.entries(fields)) {
-          const result = schema['~standard'].validate((input as Record<string, unknown>)[name]);
+          const value = readDeclaredField(input, name);
+          const result = schema['~standard'].validate(value);
           if (result instanceof Promise) return fail('Record validation must be synchronous');
           if (result.issues) return result;
-          output[name] = result.value;
+          output.push([name, result.value]);
         }
-        return ok(output as never);
+        return ok(Object.fromEntries(output) as never);
       },
       (recurse) => {
         const entries = Object.entries(fields).map(([name, schema]) => ({
@@ -1444,9 +1443,7 @@ export const s = {
           fields: entries,
           toValue: (input) =>
             v.record(
-              entries.map((entry) =>
-                entry.codec.toValue((input as Record<string, unknown>)[entry.name]),
-              ),
+              entries.map((entry) => entry.codec.toValue(readDeclaredField(input, entry.name))),
             ),
           fromValue: (value) => {
             if (value.tag !== 'record' || value.fields.length !== entries.length)
@@ -1507,6 +1504,13 @@ export const s = {
       new Set(branches.map((branch) => branch.tag)).size !== branches.length
     )
       throw new TypeError('A union requires distinct branch names');
+    // A candidate must not add or remove the field that makes its discriminator match.
+    const matchesFieldPresence = (input: unknown, rule: DiscriminatorRule): boolean => {
+      if (rule.tag !== 'field-equals' && rule.tag !== 'field-absent') return true;
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) return false;
+      const name = rule.tag === 'field-equals' ? rule.val.fieldName : rule.val;
+      return hasDeclaredField(input, name) === (rule.tag === 'field-equals');
+    };
     const authored: MarkerSchema<
       StandardSchemaV1.InferOutput<Branches[number]['schema']>,
       'rich'
@@ -1515,6 +1519,7 @@ export const s = {
         const codec = compileSchema(authored);
         const matches: unknown[] = [];
         for (const branch of branches) {
+          if (!matchesFieldPresence(input, branch.discriminator)) continue;
           const result = branch.schema['~standard'].validate(input);
           if (result instanceof Promise || result.issues) continue;
           try {
@@ -1531,18 +1536,26 @@ export const s = {
       },
       (recurse) => {
         const codecs = branches.map((branch) => recurse(branch.schema));
+        const selectsBranch = (index: number, body: SchemaValue): boolean => {
+          if (!schemaValueConforms(codecs[index].graph, codecs[index].graph.root, body))
+            return false;
+          const json = toCanonicalJson(codecs[index].graph, codecs[index].graph.root, body);
+          const selected = branches.filter((branch) =>
+            discriminatorMatches(branch.discriminator, json),
+          );
+          return selected.length === 1 && selected[0] === branches[index];
+        };
         const encode = (input: unknown) => {
           const matches: SchemaValue[] = [];
           branches.forEach((branch, index) => {
-            const validation = branch.schema['~standard'].validate(input);
-            if (validation instanceof Promise || validation.issues) return;
-            const body = codecs[index].toValue(input);
-            const json = toCanonicalJson(codecs[index].graph, codecs[index].graph.root, body);
-            const selected = branches.filter((candidate) =>
-              discriminatorMatches(candidate.discriminator, json),
-            );
-            if (selected.length === 1 && selected[0] === branch)
-              matches.push(v.union(branch.tag, body));
+            if (!matchesFieldPresence(input, branch.discriminator)) return;
+            try {
+              const body = codecs[index].toValue(input);
+              if (selectsBranch(index, body) && sourceValueIsCanonical(codecs[index], input, body))
+                matches.push(v.union(branch.tag, body));
+            } catch {
+              // A native output can have the shape of a different branch.
+            }
           });
           if (matches.length !== 1)
             throw new TypeError('A union value must match exactly one discriminator');
@@ -1566,7 +1579,29 @@ export const s = {
             if (value.tag !== 'union') throw new TypeError('Expected a union value');
             const index = branches.findIndex((branch) => branch.tag === value.unionTag);
             if (index < 0) throw new TypeError('Unknown union branch');
-            const output = codecs[index].fromValue(value.body);
+            if (!selectsBranch(index, value.body))
+              throw new TypeError('Union tag does not match its discriminator');
+            let output = codecs[index].fromValue(value.body);
+            const rule = branches[index].discriminator;
+            const fields = codecs[index].fields;
+            // Vendor record decoders can omit an undefined field that selects this Union.
+            if (
+              rule.tag === 'field-equals' &&
+              value.body.tag === 'record' &&
+              fields &&
+              output !== null &&
+              typeof output === 'object' &&
+              !Object.hasOwn(output, rule.val.fieldName)
+            ) {
+              const fieldIndex = fields.findIndex((field) => field.name === rule.val.fieldName);
+              if (fieldIndex >= 0)
+                output = {
+                  ...output,
+                  [rule.val.fieldName]: fields[fieldIndex].codec.fromValue(
+                    value.body.fields[fieldIndex],
+                  ),
+                };
+            }
             const encoded = encode(output);
             if (encoded.tag !== 'union' || encoded.unionTag !== value.unionTag)
               throw new TypeError('Union tag does not match its discriminator');

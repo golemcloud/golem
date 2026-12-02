@@ -27,11 +27,21 @@ import { isStandardSchema, type StandardSchemaV1 } from './standardSchema';
 import { isMarkerSchema, WIT_MARKER } from './markers';
 import { RecursionRegistry } from './recursion';
 import {
+  validateSchemaGraph,
+  type SchemaValidationError,
+} from '../internal/schema-model/validation';
+import {
   isolateCapabilityRoot,
   withCapabilityAdoptionTransaction,
 } from '../internal/schema-model/capabilityTransaction';
 
 const walkers = new Map<string, SchemaWalker>();
+
+export class SchemaCompilationError extends TypeError {
+  constructor(readonly errors: readonly SchemaValidationError[]) {
+    super(errors.map((error) => `${error.code}: ${error.message}`).join('; '));
+  }
+}
 
 export function registerSchemaWalker(vendor: string, walker: SchemaWalker): void {
   walkers.set(vendor, walker);
@@ -50,6 +60,8 @@ export function registeredVendors(): string[] {
  */
 export function compileSchema(schema: unknown): SchemaCodec {
   const codec = compileSchemaWith(schema, new RecursionRegistry());
+  const errors = validateSchemaGraph(codec.graph);
+  if (errors.length) throw new SchemaCompilationError(errors);
   return freezeSchemaCodec(
     withDirectCodec({ ...codec, toValue: isolateCapabilityRoot(codec.toValue) }),
   );

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { SchemaCodec } from './codec';
+import { readDeclaredField, SchemaCodec } from './codec';
 import { field, mergeGraphDefs, SchemaValue, t, v, variantCase } from '../internal/schema-model';
 
 /** A literal discriminator names the case; all other properties remain a record payload. */
@@ -60,14 +60,18 @@ export function buildDiscriminatedVariantCodec(
       if (input === null || typeof input !== 'object')
         throw new TypeError('Expected a tagged object');
       const value = input as Record<string, unknown>;
-      const index = names.indexOf(value[key] as string);
+      const index = names.indexOf(readDeclaredField(value, key) as string);
       if (index < 0) throw new TypeError(`Unknown ${key} case`);
       return isEnum
         ? v.enum(index)
         : v.variant(
             index,
             payloads[index] &&
-              v.record(payloads[index]!.map((entry) => entry.codec.toValue(value[entry.name]))),
+              v.record(
+                payloads[index]!.map((entry) =>
+                  entry.codec.toValue(readDeclaredField(value, entry.name)),
+                ),
+              ),
           );
     },
     fromValue: (value) => {

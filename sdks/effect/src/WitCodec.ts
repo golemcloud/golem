@@ -628,6 +628,21 @@ const encodedShapeOf = (a: SchemaAST.AST): EncodedShape => {
 const variantCaseNameOf = (a: SchemaAST.AST): string | undefined =>
   annotationOf<string>(a, variantCaseNameAnnotationKey)
 
+const hasDeclaredField = (value: unknown, name: string): boolean => {
+  if (value === null || typeof value !== "object") return false
+  for (
+    let owner = value;
+    owner !== null && owner !== Object.prototype;
+    owner = Object.getPrototypeOf(owner)
+  ) {
+    if (Object.hasOwn(owner, name)) return true
+  }
+  return false
+}
+
+const readDeclaredField = (value: unknown, name: string): unknown =>
+  hasDeclaredField(value, name) ? (value as Record<string, unknown>)[name] : undefined
+
 const discriminatorMatches = (rule: UnionBranch["discriminator"], value: unknown): boolean => {
   switch (rule.tag) {
     case "prefix":
@@ -642,12 +657,12 @@ const discriminatorMatches = (rule: UnionBranch["discriminator"], value: unknown
       return (
         typeof value === "object" &&
         value !== null &&
-        rule.val.fieldName in value &&
+        hasDeclaredField(value, rule.val.fieldName) &&
         (rule.val.literal === undefined ||
           (value as Record<string, unknown>)[rule.val.fieldName] === rule.val.literal)
       )
     case "field-absent":
-      return typeof value === "object" && value !== null && !(rule.val in value)
+      return typeof value === "object" && value !== null && !hasDeclaredField(value, rule.val)
   }
 }
 
@@ -859,34 +874,36 @@ const walk = (
         const type = t.record(fields.map((f) => field(f.name, f.type, f.type.metadata)))
         const pair: ValuePair = {
           toValue: (obj: Record<string, unknown>) =>
-            v.record(fields.map((f) => f.pair.toValue(obj[f.name]))),
+            v.record(fields.map((f) => f.pair.toValue(readDeclaredField(obj, f.name)))),
           fromValue: (sv) => {
             const rv = sv as { fields: ReadonlyArray<SchemaValue> }
-            const out: Record<string, unknown> = {}
+            const entries: Array<[string, unknown]> = []
             for (let i = 0; i < fields.length; i++) {
               const f = fields[i]!
               const val = f.pair.fromValue(rv.fields[i]!)
-              if (!f.optional || val !== undefined) out[f.name] = val
+              if (!f.optional || val !== undefined) entries.push([f.name, val])
             }
-            return out
+            return Object.fromEntries(entries)
           },
           wire: fields.every((f) => f.pair.wire)
             ? {
                 write: (obj, writer) =>
                   writer.add({
                     tag: "record-value",
-                    val: fields.map((f) => f.pair.wire!.write(obj[f.name], writer)),
+                    val: fields.map((f) =>
+                      f.pair.wire!.write(readDeclaredField(obj, f.name), writer),
+                    ),
                   }),
                 read: (nodes, index) => {
                   const indices = wireNode(nodes, index, "record-value").val
                   if (indices.length !== fields.length)
                     throw new Error(`value: expected record with ${fields.length} fields`)
-                  const out: Record<string, unknown> = {}
+                  const entries: Array<[string, unknown]> = []
                   fields.forEach((f, i) => {
                     const val = f.pair.wire!.read(nodes, indices[i]!)
-                    if (!f.optional || val !== undefined) out[f.name] = val
+                    if (!f.optional || val !== undefined) entries.push([f.name, val])
                   })
-                  return out
+                  return Object.fromEntries(entries)
                 },
               }
             : undefined,

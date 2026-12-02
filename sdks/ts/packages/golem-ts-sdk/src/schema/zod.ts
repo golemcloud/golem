@@ -29,7 +29,7 @@ import {
   t,
   v,
 } from '../internal/schema-model';
-import { SchemaCodec, SchemaWalker } from './codec';
+import { readDeclaredField, SchemaCodec, SchemaWalker } from './codec';
 import { StandardSchemaV1 } from './standardSchema';
 import { buildDiscriminatedVariantCodec } from './union';
 
@@ -106,6 +106,7 @@ const V3_TYPE_NAMES: Record<string, string> = {
   ZodReadonly: 'readonly',
   ZodCatch: 'catch',
   ZodEffects: 'effects',
+  ZodPipeline: 'pipe',
   ZodVoid: 'void',
   ZodUndefined: 'undefined',
   ZodNull: 'null',
@@ -142,7 +143,9 @@ function normalize(schema: any): NormalizedDef {
       // In Zod v4 a discriminated union reports `type: 'union'` but carries a
       // `discriminator`; distinguish it from a plain union here.
       kind: def.type === 'union' && def.discriminator ? 'discriminatedUnion' : def.type,
-      inner: def.innerType ?? def.in,
+      inner:
+        def.innerType ??
+        (def.type === 'pipe' && def.out?._zod?.def?.type !== 'transform' ? def.out : def.in),
       element: def.element,
       shape: def.shape,
       items: def.items,
@@ -163,7 +166,7 @@ function normalize(schema: any): NormalizedDef {
     const kind = V3_TYPE_NAMES[def.typeName] ?? def.typeName;
     return {
       kind,
-      inner: def.innerType ?? def.schema,
+      inner: def.innerType ?? def.schema ?? def.out,
       element: def.type,
       shape,
       items: def.items,
@@ -218,15 +221,25 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
   }
 
   if (OPTIONAL.has(kind)) {
-    const innerCodec = recurse(inner);
+    let mode = kind as 'optional' | 'nullable' | 'nullish';
+    let valueSchema = inner;
+    let nested = normalize(valueSchema);
+    // Zod represents nullish values with adjacent optional/nullable wrappers,
+    // not distinct nested option states.
+    while (OPTIONAL.has(nested.kind)) {
+      if (nested.kind !== kind) mode = 'nullish';
+      valueSchema = nested.inner;
+      nested = normalize(valueSchema);
+    }
+    const innerCodec = recurse(valueSchema);
     const root: SchemaType = t.option(innerCodec.graph.root);
-    const noneValue = kind === 'nullable' ? null : undefined;
+    const noneValue = mode === 'nullable' ? null : undefined;
     const isNone = (value: unknown) =>
       value === noneValue ||
       ((value === null || value === undefined) && innerCodec.graph.root.body.tag !== 'option');
     const optionCodec: SchemaCodec = {
       graph: { defs: innerCodec.graph.defs, root },
-      optionKind: kind as 'optional' | 'nullable',
+      optionKind: mode,
       optionInner: innerCodec,
       toValue: (value) =>
         isNone(value) ? v.option(undefined) : v.option(innerCodec.toValue(value)),
@@ -240,7 +253,7 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
     // object's per-field codecs so the config surface can descend it into
     // per-leaf declarations, and flag it optional so descended leaves are
     // declared as `option<leaf>` (safe unset reads) with required-child presence.
-    if (kind === 'optional' && innerCodec.fields !== undefined) {
+    if (mode !== 'nullable' && innerCodec.fields !== undefined) {
       return { ...optionCodec, fields: innerCodec.fields, optionalGroup: true };
     }
     return optionCodec;
@@ -305,16 +318,12 @@ const zodWalker: SchemaWalker = (schema, recurse): SchemaCodec => {
       return {
         graph: { defs, root: t.record(fields) },
         toValue: (value) =>
-          v.record(
-            fieldCodecs.map((f) => f.codec.toValue((value as Record<string, unknown>)[f.name])),
-          ),
+          v.record(fieldCodecs.map((f) => f.codec.toValue(readDeclaredField(value, f.name)))),
         fromValue: (sv) => {
           const recFields = (sv as Extract<SchemaValue, { tag: 'record' }>).fields;
-          const out: Record<string, unknown> = {};
-          fieldCodecs.forEach((f, i) => {
-            out[f.name] = f.codec.fromValue(recFields[i]);
-          });
-          return out;
+          return Object.fromEntries(
+            fieldCodecs.map((f, i) => [f.name, f.codec.fromValue(recFields[i])]),
+          );
         },
         // Expose per-field codecs so the config surface can flatten nested config.
         fields: fieldCodecs,
