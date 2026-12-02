@@ -922,8 +922,6 @@ fn resolve_owner(owner: &OwnerPattern, holder: &Holder) -> Option<OwnerPattern> 
 }
 
 fn narrow_for_holder(grant: &Grant, holder: &Holder) -> Result<Grant, ContainmentError> {
-    let owner =
-        resolve_owner(grant.owner(), holder).ok_or(ContainmentError::PlaceholderHasNoValue)?;
     let recipient = match holder {
         Holder::External(pair) => {
             if pair.issuer.contains('*') || pair.subject.contains('*') {
@@ -945,10 +943,22 @@ fn narrow_for_holder(grant: &Grant, holder: &Holder) -> Result<Grant, Containmen
             tool_name: tool_name.clone(),
         }),
     };
+    resolve_for_holder(grant, holder, Recipient::Set(vec![recipient]))
+}
+
+/// The grant with each placeholder of its owner replaced by the holder's value, and with
+/// `recipient` as its recipient.
+fn resolve_for_holder(
+    grant: &Grant,
+    holder: &Holder,
+    recipient: Recipient,
+) -> Result<Grant, ContainmentError> {
+    let owner =
+        resolve_owner(grant.owner(), holder).ok_or(ContainmentError::PlaceholderHasNoValue)?;
     let mut narrowed = Grant::new(
         grant.class(),
         owner,
-        Recipient::Set(vec![recipient]),
+        recipient,
         grant.verb(),
         grant.resource().clone(),
     )?;
@@ -1080,7 +1090,8 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
 
 /// Whether the child's own exceptions remove the part of `child_grant` that the source
 /// exception removes. A child grant that serves one principal only needs the exception for
-/// that principal.
+/// that principal: with its placeholders resolved for the principal, and with its recipient
+/// unchanged or, when the recipient admits the principal, narrowed to the principal.
 fn except_kept(
     except: &Grant,
     child_grant: &Grant,
@@ -1094,12 +1105,19 @@ fn except_kept(
         return true;
     }
     single_holder(child_grant, directory).is_some_and(|holder| {
-        recipient_admits(except, &holder, directory)
-            && narrow_for_holder(except, &holder).is_ok_and(|narrowed| {
+        let kept_in_child = |form: Result<Grant, ContainmentError>| {
+            form.is_ok_and(|form| {
                 child_except
                     .iter()
-                    .any(|kept| kept.contains(&narrowed, directory))
+                    .any(|kept| kept.contains(&form, directory))
             })
+        };
+        kept_in_child(resolve_for_holder(
+            except,
+            &holder,
+            except.recipient().clone(),
+        )) || (recipient_admits(except, &holder, directory)
+            && kept_in_child(narrow_for_holder(except, &holder)))
     })
 }
 

@@ -722,6 +722,61 @@ fn exceptions_apply_before_containment() {
         Err(ContainmentError::ExceptNotKept { .. })
     ));
 
+    let shop = "/acme/customer-1/-/shop/prod";
+    let staging = w.id(2);
+    let check = |owner: &str, recipient: &str, child_grant: &str, kept: Grant| {
+        let source = w.card(
+            1,
+            &[&format!("filesystem({owner}) @ * : read : /data/**")],
+            &[&format!(
+                "filesystem({owner}) @ {recipient} : read : /data/secret/**"
+            )],
+        );
+        source.contains(
+            &Card {
+                ancestors: vec![source.id.clone()],
+                except: vec![kept],
+                ..w.card(2, &[child_grant], &[])
+            },
+            &w,
+        )
+    };
+    let only_k = format!("filesystem({k}) @ {k} : read : /data/**");
+    let secret = |owner: &str, recipient: &str| {
+        w.grant(&format!(
+            "filesystem({owner}) @ {recipient} : read : /data/secret/**"
+        ))
+    };
+    assert!(check("?agent", &a, &only_k, secret(&k, &a)).is_ok());
+    assert!(
+        check(
+            "?env",
+            &staging,
+            &format!("filesystem({shop}) @ {k} : read : /data/**"),
+            secret(shop, &staging)
+        )
+        .is_ok()
+    );
+    let mut earlier = secret(&k, &a);
+    earlier
+        .agent_fingerprints
+        .insert(w.agents[1].id, AgentFingerprint(Uuid::from_u128(999)));
+    for kept in [secret(&staging, &a), secret(&k, &k), earlier] {
+        assert!(matches!(
+            check("?agent", &a, &only_k, kept),
+            Err(ContainmentError::ExceptNotKept { .. })
+        ));
+    }
+    assert!(matches!(
+        check(
+            "?agent",
+            &a,
+            &format!("filesystem(?agent) @ [{k}, {staging}] : read : /data/**"),
+            secret(&k, &a)
+        ),
+        Err(ContainmentError::ExceptNotKept { .. })
+    ));
+
     let account = |n: u128| {
         Pair::new(
             GOLEM,
@@ -1616,24 +1671,39 @@ mod generated {
     /// A source that excepts something of agent 0 at its current lifetime, and a child that
     /// gives each source grant and exception to one principal, the shape that `narrow_for`
     /// gives a held card. For agent 0 at the earlier lifetime, the child's copy of the
-    /// exception names the earlier lifetime and does not keep the source exception.
+    /// exception names the earlier lifetime and does not keep the source exception. For
+    /// agent 0 or 1, the child can instead keep each exception's recipient and resolve its
+    /// placeholders for the agent.
     fn for_one_principal() -> BoxedStrategy<(CardSpec, CardSpec)> {
         let position = |list: &[&str], text: &str| list.iter().position(|x| *x == text).unwrap();
         (
             card_spec(),
             grant_spec(),
             prop_oneof![2 => Just("@0~"), 1 => Just("@0"), 1 => Just("@1")],
+            any::<bool>(),
         )
-            .prop_map(move |(mut source, except, recipient)| {
+            .prop_map(move |(mut source, except, holder, resolve)| {
                 source.except.push(GrantSpec {
                     owner: position(OWNERS, "@0"),
                     ..except
                 });
-                let recipient = position(RECIPIENTS, recipient);
+                let recipient = position(RECIPIENTS, holder);
                 let only = |g: &GrantSpec| GrantSpec { recipient, ..*g };
+                let resolved = |g: &GrantSpec| GrantSpec {
+                    owner: match OWNERS[g.owner] {
+                        "?agent" => position(OWNERS, holder),
+                        "?env" => position(OWNERS, "/acme/customer-1/-/shop/prod"),
+                        _ => g.owner,
+                    },
+                    ..*g
+                };
                 let child = CardSpec {
                     grants: source.grants.iter().map(only).collect(),
-                    except: source.except.iter().map(only).collect(),
+                    except: if resolve && holder != "@0~" {
+                        source.except.iter().map(resolved).collect()
+                    } else {
+                        source.except.iter().map(only).collect()
+                    },
                     ..source.clone()
                 };
                 (source, child)
