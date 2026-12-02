@@ -49,7 +49,8 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub struct CallTree {
     pub root: CallTreeNode,
-    /// `false` when the walk reached its node limit: the nodes in state `not-read` were not read.
+    /// `false` when the tree reached its node limit: a node in state `partial` can have more calls
+    /// than it shows.
     pub complete: bool,
 }
 
@@ -95,8 +96,6 @@ pub enum CallTreeNodeState {
     /// The oplog of the agent has no start of the invocation: it is pending or scheduled, or the
     /// `End` of the trigger or the schedule records that the callee did not accept the call.
     NotStarted,
-    /// The walk reached its node limit before it read the node.
-    NotRead,
 }
 
 /// The oplog reads of a walk in one environment. `reads` may retry; `range_reads` must not,
@@ -105,7 +104,8 @@ pub struct CallTreeWalk<'a, C: WorkerClient> {
     pub reads: &'a C,
     pub range_reads: &'a C,
     pub environment_id: Uuid,
-    /// The largest number of nodes that the walk reads.
+    /// The largest number of nodes in the tree. The walk stops reading the calls of a node when
+    /// the tree is full.
     pub max_nodes: usize,
     /// The number of oplog entries per page of a range read.
     pub page_size: u64,
@@ -127,6 +127,8 @@ struct Slot {
     node: CallTreeNode,
     target: Target,
     children: Vec<usize>,
+    /// The node has a call that the full tree had no place for.
+    truncated: bool,
 }
 
 /// A read that the server refused or did not find.
@@ -145,10 +147,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             node: root_node,
             target: Target::Invocation(root.clone()),
             children: vec![],
+            truncated: false,
         }];
         let mut queue = VecDeque::from([0]);
-        let mut read = 0;
-        let mut complete = true;
         while let Some(index) = queue.pop_front() {
             if matches!(slots[index].target, Target::Tool) {
                 // The step of the invocation that called the tool read the tool's calls.
@@ -166,17 +167,12 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 }
                 _ => {}
             }
-            if read == self.max_nodes {
-                complete = false;
-                continue;
-            }
-            read += 1;
             self.read_node(&mut slots, index).await?;
             queue.extend(slots[index].children.iter().copied());
         }
         Ok(CallTree {
+            complete: !slots.iter().any(|slot| slot.truncated),
             root: assemble(&mut slots, 0),
-            complete,
         })
     }
 
@@ -190,6 +186,7 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
             Err(Denied) => {
                 slots.truncate(len);
                 slots[index].children.clear();
+                slots[index].truncated = false;
                 slots[index].node = as_called;
                 CallTreeNodeState::Opaque
             }
@@ -360,8 +357,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                         if let Some(call) = AgentCall::from_start(start).map_err(|error| {
                             anyhow::anyhow!("oplog entry {entry_index}: {error}")
                         })? {
-                            let child = push_child(
+                            let Some(child) = push_child(
                                 slots,
+                                self.max_nodes,
                                 parent,
                                 node(
                                     Some(match call.kind {
@@ -373,7 +371,9 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                                     Some(call.method_name.clone()),
                                 ),
                                 Target::Unresolved,
-                            );
+                            ) else {
+                                return Ok(Ok(CallTreeNodeState::Partial));
+                            };
                             if call.kind == AgentCallKind::Await {
                                 slots[child].target = Target::Awaited(call);
                             } else {
@@ -383,7 +383,11 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                             let (call, operation) = entity_operation(&entry.attribution);
                             let mut tool = node(Some(call), *agent_id, operation);
                             tool.start_index = Some(entry_index);
-                            let child = push_child(slots, parent, tool, Target::Tool);
+                            let Some(child) =
+                                push_child(slots, self.max_nodes, parent, tool, Target::Tool)
+                            else {
+                                return Ok(Ok(CallTreeNodeState::Partial));
+                            };
                             anchors.insert(entry_index, child);
                         } else {
                             anchors.insert(entry_index, parent);
@@ -520,7 +524,7 @@ fn node(call: Option<CallTreeCall>, agent_id: AgentId, operation: Option<String>
         invocation_id: None,
         operation,
         start_index: None,
-        state: CallTreeNodeState::NotRead,
+        state: CallTreeNodeState::Partial,
         children: vec![],
     }
 }
@@ -535,15 +539,27 @@ fn set_tool_states(slots: &mut [Slot], index: usize, state: CallTreeNodeState) {
     }
 }
 
-fn push_child(slots: &mut Vec<Slot>, parent: usize, node: CallTreeNode, target: Target) -> usize {
+/// Adds a child to `parent`, or `None` when the tree has `max_nodes` nodes.
+fn push_child(
+    slots: &mut Vec<Slot>,
+    max_nodes: usize,
+    parent: usize,
+    node: CallTreeNode,
+    target: Target,
+) -> Option<usize> {
+    if slots.len() >= max_nodes {
+        slots[parent].truncated = true;
+        return None;
+    }
     slots.push(Slot {
         node,
         target,
         children: vec![],
+        truncated: false,
     });
     let child = slots.len() - 1;
     slots[parent].children.push(child);
-    child
+    Some(child)
 }
 
 /// The kind and the operation of the entity whose `Start` has `attribution`.

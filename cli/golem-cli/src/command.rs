@@ -2835,7 +2835,7 @@ pub mod invocation {
             /// It is resolved in the current environment; select another one with
             /// `--environment`.
             invocation_id: String,
-            /// The largest number of invocations to read, at most 1000
+            /// The largest number of nodes in the tree, at most 1000
             #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
             max_nodes: u32,
         },
