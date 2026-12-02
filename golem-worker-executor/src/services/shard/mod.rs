@@ -14,7 +14,6 @@
 
 use crate::metrics::sharding::*;
 use crate::model::ShardAssignmentCheck;
-use crate::services::golem_config::OplogConfig;
 use golem_common::model::{
     AgentId, ShardAssignment, ShardDeliveryOutcome, ShardEpoch, ShardId, ShardLeaseClock,
     ShardLeaseRevision,
@@ -117,7 +116,7 @@ pub trait ShardService: Send + Sync {
 
 pub struct ShardServiceDefault {
     shard_assignment: Arc<RwLock<Option<ShardAssignment>>>,
-    max_lease_ttl: Duration,
+    max_lease_ttl: Option<Duration>,
 }
 
 impl Default for ShardServiceDefault {
@@ -128,10 +127,10 @@ impl Default for ShardServiceDefault {
 
 impl ShardServiceDefault {
     pub fn new() -> Self {
-        Self::with_max_lease_ttl(OplogConfig::default().shard_lease_max_ttl)
+        Self::with_max_lease_ttl(None)
     }
 
-    pub fn with_max_lease_ttl(max_lease_ttl: Duration) -> Self {
+    pub fn with_max_lease_ttl(max_lease_ttl: Option<Duration>) -> Self {
         Self {
             shard_assignment: Arc::new(RwLock::new(None)),
             max_lease_ttl,
@@ -225,7 +224,7 @@ impl ShardService for ShardServiceDefault {
     }
 
     fn clamp_lease(&self, lease: ShardLeaseClock) -> ShardLeaseClock {
-        lease.clamped(self.max_lease_ttl)
+        self.max_lease_ttl.map_or(lease, |ttl| lease.clamped(ttl))
     }
 
     fn lease_valid_until(

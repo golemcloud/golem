@@ -209,6 +209,9 @@ type = "EveryNInvocation"
 [advanced.worker_executor.oplog.oplog_processor_snapshotting.config]
 count = 10
 
+[advanced.worker_executor.oplog.seal]
+mode = "on"
+
 [advanced.worker_executor.oplog.sweep]
 enabled = true
 interval = "1m"
@@ -700,6 +703,9 @@ username = "golem"
 # [advanced.worker_executor.oplog.oplog_processor_snapshotting.config]
 # count = 10
 #
+# [advanced.worker_executor.oplog.seal]
+# mode = "on"
+#
 # [advanced.worker_executor.oplog.sweep]
 # enabled = true
 # interval = "1m"
@@ -1173,6 +1179,9 @@ username = "golem"
 # [advanced.worker_executor.oplog.oplog_processor_snapshotting.config]
 # count = 10
 #
+# [advanced.worker_executor.oplog.seal]
+# mode = "on"
+#
 # [advanced.worker_executor.oplog.sweep]
 # enabled = true
 # interval = "1m"
@@ -1615,6 +1624,9 @@ username = "golem"
 #
 # [advanced.worker_executor.oplog.oplog_processor_snapshotting.config]
 # count = 10
+#
+# [advanced.worker_executor.oplog.seal]
+# mode = "on"
 #
 # [advanced.worker_executor.oplog.sweep]
 # enabled = true

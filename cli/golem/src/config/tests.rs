@@ -3378,6 +3378,61 @@ fn postgres_stores_need_separate_schemas() {
 }
 
 #[test]
+fn seal_production_requires_a_lease_ceiling_at_least_the_managers_duration() {
+    Jail::expect_with(|jail| {
+        let args = RunArgs {
+            config: Some(PathBuf::from("golem.toml")),
+            ..run_args_with_data_dir("/data")
+        };
+        for (mode, layers, backend, ttl, accepted) in [
+            ("on", 1, "InMemory", 59, false),
+            ("on", 1, "InMemory", 60, true),
+            ("on", 1, "InMemory", 61, true),
+            ("read_only", 1, "InMemory", 59, true),
+            ("off", 1, "InMemory", 59, true),
+            ("on", 0, "InMemory", 59, true),
+            ("on", 1, "KVStoreMultiSqlite", 59, true),
+        ] {
+            jail.create_file(
+                "golem.toml",
+                &format!(
+                    r#"
+                    [advanced.worker_executor.indexed_storage]
+                    type = "{backend}"
+                    [advanced.worker_executor.indexed_storage.config]
+                    [advanced.worker_executor.oplog]
+                    shard_lease_max_ttl = "{ttl}s"
+                    blob_storage_layers = {layers}
+                    [advanced.worker_executor.oplog.seal]
+                    mode = "{mode}"
+                    [advanced.shard_manager]
+                    shard_lease_duration = "60s"
+                "#
+                ),
+            )?;
+            let result = load(None, &args);
+            if accepted {
+                assert!(
+                    result.is_ok(),
+                    "{mode}/{layers}/{backend}/{ttl}: {result:?}"
+                );
+            } else {
+                let error = jail_error(result);
+                assert!(
+                    error.contains("worker_executor.oplog.shard_lease_max_ttl"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("shard_manager.shard_lease_duration"),
+                    "{error}"
+                );
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
 fn webhook_keys_must_match() {
     Jail::expect_with(|jail| {
         jail.set_env(

@@ -781,7 +781,7 @@ pub enum UnsealAgentResult {
 /// around reads to detect release/unseal ABA. Resident appends keep their exact-epoch fence.
 /// PostgreSQL serializes whole-agent transitions and unfenced mutations with a per-agent
 /// transaction advisory lock; fenced writers retain their epoch-row lock. SQLite serializes
-/// writers and memory uses one state lock. Redis and multi-SQLite do not support release.
+/// writers and memory uses one state lock. Multi-SQLite does not support release.
 #[async_trait]
 pub trait IndexedStorage: Debug + Sync {
     /// Whether whole-agent transitions are atomic on this backend. Callers skip seal otherwise.
@@ -1013,7 +1013,7 @@ pub trait IndexedStorage: Debug + Sync {
     /// must contain exactly ids 1..=expected_last_id. On release-capable backends, when
     /// `fence` is `Epoch`, the target epoch must equal it and no target data may
     /// exist in any namespace. `Unfenced` retains the generic target-index absence check.
-    /// The move never claims an epoch. Redis and multi-SQLite ignore `fence`.
+    /// The move never claims an epoch. Multi-SQLite ignores `fence`.
     /// Returns false without mutation if the target exists.
     /// An indeterminate result must be reconciled against the target, not blindly retried.
     async fn move_if_absent(

@@ -333,7 +333,7 @@ fn make_service(
     mock: Arc<MockShardManager>,
     shutdown: Shutdown,
 ) -> (Arc<GrpcShardManagerService>, Arc<ShardServiceDefault>) {
-    let shard_service = Arc::new(ShardServiceDefault::with_max_lease_ttl(Duration::MAX));
+    let shard_service = Arc::new(ShardServiceDefault::new());
     let service = GrpcShardManagerService::new(
         mock,
         shard_service.clone(),
@@ -350,7 +350,7 @@ fn make_service_with_rpc_deadline_floor(
     shutdown: Shutdown,
     floor: Duration,
 ) -> (Arc<GrpcShardManagerService>, Arc<ShardServiceDefault>) {
-    let shard_service = Arc::new(ShardServiceDefault::with_max_lease_ttl(Duration::MAX));
+    let shard_service = Arc::new(ShardServiceDefault::new());
     let service = GrpcShardManagerService::new_with_rpc_deadline_floor(
         mock,
         shard_service.clone(),
@@ -2015,9 +2015,9 @@ async fn delayed_oversized_renewal_cannot_refresh_a_clamped_lease() {
             revision: revision_of(MANAGER, call as u64 + 1),
         })
     }));
-    let shard_service = Arc::new(ShardServiceDefault::with_max_lease_ttl(
+    let shard_service = Arc::new(ShardServiceDefault::with_max_lease_ttl(Some(
         Duration::from_secs(60),
-    ));
+    )));
     let service = GrpcShardManagerService::new(
         mock,
         shard_service.clone(),

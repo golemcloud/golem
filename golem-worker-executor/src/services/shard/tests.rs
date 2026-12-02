@@ -475,7 +475,7 @@ fn a_stale_renewal_still_moves_the_lease_clock() {
 
 #[test]
 fn write_deadlines_require_the_held_epoch_and_a_bounded_expiring_lease() {
-    let service = ShardServiceDefault::with_max_lease_ttl(Duration::from_secs(60));
+    let service = ShardServiceDefault::with_max_lease_ttl(Some(Duration::from_secs(60)));
     let agent = agent_on_shard(0);
     let margin = Duration::from_secs(3);
     assert_eq!(
@@ -526,4 +526,65 @@ fn write_deadlines_require_the_held_epoch_and_a_bounded_expiring_lease() {
         service.lease_valid_until(&agent, ShardEpoch(5), margin),
         None
     );
+}
+
+#[test]
+fn only_seal_producers_clamp_received_lease_ttls() {
+    use crate::services::golem_config::{OplogConfig, OplogSealConfig, OplogSealMode};
+
+    for (mode, blob_layers, supports_release, clamped) in [
+        (OplogSealMode::On, 1, true, true),
+        (OplogSealMode::ReadOnly, 1, true, false),
+        (OplogSealMode::Off, 1, true, false),
+        (OplogSealMode::On, 0, true, false),
+        (OplogSealMode::On, 1, false, false),
+    ] {
+        let config = OplogConfig {
+            seal: OplogSealConfig { mode },
+            blob_storage_layers: blob_layers,
+            shard_lease_max_ttl: Duration::from_secs(60),
+            ..OplogConfig::default()
+        };
+        let service =
+            ShardServiceDefault::with_max_lease_ttl(config.seal_lease_max_ttl(supports_release));
+        let lease = ShardLeaseClock {
+            sent_at: Instant::now(),
+            wall_anchor: SystemTime::now(),
+            ttl: Duration::from_secs(300),
+        };
+        service.register(
+            SHARDS,
+            &epochs([(0, 5)]),
+            Some(lease),
+            revision_of(MANAGER, 1),
+            NonZeroUsize::MIN,
+        );
+        let ttl = if clamped {
+            Duration::from_secs(60)
+        } else {
+            lease.ttl
+        };
+        assert_eq!(
+            service.current_assignment().unwrap().expires_at(),
+            Some(lease.sent_at + ttl),
+            "{mode:?}/{blob_layers}/{supports_release}",
+        );
+        let renewal = ShardLeaseClock {
+            ttl: Duration::from_secs(400),
+            ..lease
+        };
+        service
+            .update_lease(
+                &epochs([(0, 5)]),
+                renewal,
+                revision_of(MANAGER, 2),
+                NonZeroUsize::MIN,
+            )
+            .unwrap();
+        assert_eq!(
+            service.current_assignment().unwrap().expires_at(),
+            Some(renewal.sent_at + if clamped { ttl } else { renewal.ttl }),
+            "renewal {mode:?}/{blob_layers}/{supports_release}",
+        );
+    }
 }

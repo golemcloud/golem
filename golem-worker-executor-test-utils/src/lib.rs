@@ -178,10 +178,9 @@ use golem_worker_executor::worker::{
 pub use golem_worker_executor::workerctx::ReplayAdmissionStage;
 use golem_worker_executor::workerctx::{
     CallCountManagement, EntityInvocationBodyHook, EntityInvocationManagement, ExternalOperations,
-    FuelManagement, InvocationContextManagement,
-    InvocationHooks, InvocationManagement, LogEventEmitBehaviour, P3HttpBodyProducerHook,
-    PreparedInstance, ResultRecordedAt, StatusManagement, UpdateManagement, WorkerCtx,
-    WorkerFilesystemContext,
+    FuelManagement, InvocationContextManagement, InvocationHooks, InvocationManagement,
+    LogEventEmitBehaviour, P3HttpBodyProducerHook, PreparedInstance, ResultRecordedAt,
+    StatusManagement, UpdateManagement, WorkerCtx, WorkerFilesystemContext,
 };
 use golem_worker_executor::{
     Bootstrap, RunDetails, bootstrap_and_run_worker_executor, derive_disjoint_sqlite_config,
@@ -4999,10 +4998,9 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
         ))
     }
 
-    fn create_shard_service(&self, config: &OplogConfig) -> Arc<dyn ShardService> {
-        let shard_service: Arc<dyn ShardService> = Arc::new(
-            ShardServiceDefault::with_max_lease_ttl(config.shard_lease_max_ttl),
-        );
+    fn create_shard_service(&self, max_lease_ttl: Option<Duration>) -> Arc<dyn ShardService> {
+        let shard_service: Arc<dyn ShardService> =
+            Arc::new(ShardServiceDefault::with_max_lease_ttl(max_lease_ttl));
 
         if let Some(wrap) = &self.overrides.wrap_shard_service {
             wrap(shard_service)
@@ -5303,10 +5301,9 @@ impl Bootstrap<golem_worker_executor::workerctx::default::Context>
         ))
     }
 
-    fn create_shard_service(&self, config: &OplogConfig) -> Arc<dyn ShardService> {
-        let shard_service: Arc<dyn ShardService> = Arc::new(
-            ShardServiceDefault::with_max_lease_ttl(config.shard_lease_max_ttl),
-        );
+    fn create_shard_service(&self, max_lease_ttl: Option<Duration>) -> Arc<dyn ShardService> {
+        let shard_service: Arc<dyn ShardService> =
+            Arc::new(ShardServiceDefault::with_max_lease_ttl(max_lease_ttl));
 
         if let Some(wrap) = &self.wrap_shard_service {
             wrap(shard_service)

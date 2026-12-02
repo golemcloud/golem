@@ -93,9 +93,9 @@ impl SealService {
         config: OplogConfig,
         indexed_retry: RetryConfig,
     ) -> Self {
-        let enabled = config.seal.mode != OplogSealMode::Off && indexed.supports_release();
-        let sealing_enabled =
-            enabled && config.seal.mode == OplogSealMode::On && config.blob_storage_layers > 0;
+        let supports_release = indexed.supports_release();
+        let enabled = config.seal.mode != OplogSealMode::Off && supports_release;
+        let sealing_enabled = config.seal_lease_max_ttl(supports_release).is_some();
         Self {
             indexed,
             blobs,

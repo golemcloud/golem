@@ -45,8 +45,9 @@ pub struct OplogConfig {
     /// after the client times out. Tombstone collection must wait out such late commits.
     #[serde(with = "humantime_serde")]
     pub server_commit_bound: Duration,
-    /// Clamps received shard lease TTLs. Tombstone collection uses this bound to outwait writers
-    /// that held the shard before deletion. Must be at least the shard manager's lease duration.
+    /// Clamps received shard lease TTLs while this executor can produce seals. Tombstone collection
+    /// uses this bound to outwait writers that held the shard before deletion. Must be at least
+    /// the shard manager's lease duration.
     #[serde(with = "humantime_serde")]
     pub shard_lease_max_ttl: Duration,
     pub default_snapshotting: SnapshotPolicy,
@@ -65,6 +66,15 @@ pub struct OplogConfig {
     pub oplog_rate_limit_enabled: bool,
     /// Controls the background sweep that archives the oplogs of agents which have gone quiet.
     pub sweep: OplogSweepConfig,
+}
+
+impl OplogConfig {
+    pub fn seal_lease_max_ttl(&self, indexed_supports_release: bool) -> Option<Duration> {
+        (self.seal.mode == OplogSealMode::On
+            && self.blob_storage_layers > 0
+            && indexed_supports_release)
+            .then_some(self.shard_lease_max_ttl)
+    }
 }
 
 impl SafeDisplay for OplogConfig {

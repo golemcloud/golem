@@ -1337,6 +1337,25 @@ fn validate(config: &GolemServerConfig) -> anyhow::Result<()> {
             .map_err(|err| anyhow!("Invalid `router.management_host`: {err}"))?;
     }
 
+    let indexed_supports_release = matches!(
+        config.worker_executor.indexed_storage,
+        IndexedStorageConfig::Postgres(_)
+            | IndexedStorageConfig::Sqlite(_)
+            | IndexedStorageConfig::KVStoreSqlite(_)
+            | IndexedStorageConfig::InMemory(_)
+    );
+    if config
+        .worker_executor
+        .oplog
+        .seal_lease_max_ttl(indexed_supports_release)
+        .is_some_and(|ttl| ttl < config.shard_manager.shard_lease_duration)
+    {
+        bail!(
+            "`worker_executor.oplog.shard_lease_max_ttl` must be at least \
+             `shard_manager.shard_lease_duration` when the executor produces seals"
+        );
+    }
+
     // The store, its database and the schema it uses when the database sets none.
     let mut postgres: Vec<(&str, &DbPostgresConfig, &str)> = Vec::new();
     if let DbConfig::Postgres(db) = &config.registry_service.db {
