@@ -325,10 +325,12 @@ impl Grant {
     }
 
     /// Whether this grant, used as an exception, may remove an operation that `child` allows,
-    /// whatever the resources and recipients. Owner placeholders take the value of `child`'s
-    /// single principal. An owner that the patterns cannot settle may remove the operation.
+    /// whatever the resources and recipients. The verb `*` covers every verb of the class here,
+    /// including the verbs that a grant must name. Owner placeholders take the value of
+    /// `child`'s single principal. An owner that the patterns cannot settle may remove the
+    /// operation.
     pub(super) fn may_remove(&self, child: &Grant, directory: &dyn Directory) -> bool {
-        if self.class() != child.class() || !verb_contains(self, child) {
+        if self.class() != child.class() || (self.verb().is_some() && !verb_contains(self, child)) {
             return false;
         }
         let holder = single_holder(child, directory);
@@ -1098,6 +1100,8 @@ fn owners_disjoint(a: &Scope, b: &Scope, directory: &dyn Directory) -> bool {
         (Scope::Account(x), Scope::Agent(id, _)) | (Scope::Agent(id, _), Scope::Account(x)) => {
             agent_env(id).is_some_and(|agent| accts_disjoint(x, &agent.account))
         }
+        (Scope::Tool(..), Scope::Agent(..) | Scope::AgentType(..))
+        | (Scope::Agent(..) | Scope::AgentType(..), Scope::Tool(..)) => true,
         (Scope::Agent(x, _), Scope::Agent(y, _)) => x != y,
         (Scope::AgentType(e1, t1), Scope::AgentType(e2, t2)) => t1 != t2 || envs_disjoint(e1, e2),
         (Scope::Tool(e1, n1), Scope::Tool(e2, n2)) => n1 != n2 || envs_disjoint(e1, e2),

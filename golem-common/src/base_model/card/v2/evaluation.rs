@@ -25,11 +25,14 @@ use super::{
 use crate::base_model::account::AccountId;
 use crate::base_model::account_path::AccountPath;
 use crate::base_model::authority::{
-    ApplicationVerb, CardTokenId, CardVerb, Class, EntityIdText, SessionRef, Verb,
+    ApplicationVerb, CardTokenId, CardVerb, Class, EntityIdText, NetworkVerb, SessionRef, Verb,
 };
 use crate::base_model::caller::Pair;
 use crate::base_model::card::ResourcePattern as _;
-use crate::base_model::card::{NetworkResourcePattern, ToolPatternError, ToolResourcePattern};
+use crate::base_model::card::{
+    FilesystemPathSegmentPattern, FilesystemResourcePattern, NetworkResourcePattern,
+    ToolPatternError, ToolResourcePattern,
+};
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
 use crate::base_model::{AgentFingerprint, AgentId, Timestamp};
@@ -144,7 +147,8 @@ pub enum Evaluation<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// The first part, by index into [`Check::parts`], that no card covers or that a limit
-    /// removes. Parts of the `agent` class are checked before every other part.
+    /// removes. Parts whose target is an agent or an entity are checked before every other
+    /// part, each group in part order.
     NotCovered {
         part: usize,
     },
@@ -163,6 +167,10 @@ pub enum EvaluationError {
     TokenCard,
     #[error("the directory cannot place the authenticated principal")]
     UnplacedPrincipal,
+    /// A `connect` part that does not name a resolved socket address, or a filesystem path with
+    /// a `.` or `..` segment.
+    #[error("the part's resource is not in its checked form")]
+    PartResource,
 }
 
 /// Evaluates the check. The request authority is the union of the usable candidates, each
@@ -191,6 +199,9 @@ fn try_evaluate<'a>(
     if check.principal.is_some_and(|pair| !places(pair, directory)) {
         return Err(EvaluationError::UnplacedPrincipal);
     }
+    if !check.parts.iter().all(in_checked_form) {
+        return Err(EvaluationError::PartResource);
+    }
     let mut usable = Vec::new();
     for candidate in check.candidates {
         if is_usable(candidate, check, observations)? {
@@ -205,7 +216,12 @@ fn try_evaluate<'a>(
         None => Recipient::Any,
     };
     let mut order: Vec<usize> = (0..check.parts.len()).collect();
-    order.sort_by_key(|index| check.parts[*index].verb.class() != Class::Agent);
+    order.sort_by_key(|index| {
+        !matches!(
+            check.parts[*index].target,
+            PartTarget::Agent { .. } | PartTarget::Entity(_)
+        )
+    });
     let mut supports: Vec<Support<'a>> = Vec::new();
     for index in order {
         let part = &check.parts[index];
@@ -253,6 +269,25 @@ fn try_evaluate<'a>(
         }
     }
     Ok(Evaluation::Allow(supports))
+}
+
+/// Whether the part's resource is in the form that matching assumes: a `connect` names the
+/// address it resolved (D28), and a filesystem path has no `.` or `..` segment.
+fn in_checked_form(part: &Part) -> bool {
+    if part.verb == Verb::Network(NetworkVerb::Connect) {
+        return matches!(
+            part.resource,
+            ResourcePattern::Network(NetworkResourcePattern::SocketAddress { .. })
+        );
+    }
+    match &part.resource {
+        ResourcePattern::Filesystem(FilesystemResourcePattern::Path(path)) => {
+            !path.segments.iter().any(|segment| {
+                matches!(segment, FilesystemPathSegmentPattern::Literal(name) if name == "." || name == "..")
+            })
+        }
+        _ => true,
+    }
 }
 
 /// The directory, with the place of each agent that a part targets taken from that part.
@@ -471,6 +506,7 @@ fn resource_may_match(
             ResourcePattern::Tool(ToolResourcePattern::Invocation(except)),
             ResourcePattern::Tool(ToolResourcePattern::Request(target)),
         ) => except.possibly_matches(target)?,
+        (_, ResourcePattern::Any) => true,
         (ResourcePattern::Card(named), ResourcePattern::Card(target)) => {
             revoke_reaches(named, target, part.verb, observations)?
         }

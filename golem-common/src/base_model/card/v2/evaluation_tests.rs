@@ -155,6 +155,13 @@ impl World {
         }
     }
 
+    fn git(&self) -> PartTarget {
+        PartTarget::Tool {
+            environment: self.place(SHOP_PROD),
+            tool_name: ToolName::try_from("git").unwrap(),
+        }
+    }
+
     /// Adds a Chat agent to shop/prod. Its ID carries the same type tag as every other agent.
     fn add_chat_agent(&mut self) -> usize {
         self.agents.push(Agent {
@@ -355,6 +362,21 @@ fn except_subtracts_from_its_own_card_only() {
     assert!(allows(&w, Some(&me), &[wallet(&data)], &[], &public));
     assert!(!allows(&w, Some(&me), &[wallet(&data)], &[], &hidden));
     let facts = Facts::of(&w);
+    for path in ["/data/./secret.txt", "/data/x/../secret.txt"] {
+        assert_eq!(
+            run(
+                &w,
+                &facts,
+                Some(&me),
+                &[wallet(&data)],
+                &[],
+                &[w.files(0, "read", path)],
+                request(None)
+            ),
+            Evaluation::Deny(Refusal::Error(EvaluationError::PartResource)),
+            "{path}"
+        );
+    }
     let both = [wallet(&data), wallet(&secret)];
     let evaluation = run(&w, &facts, Some(&me), &both, &[], &hidden, request(None));
     assert_eq!(support_ids(&evaluation), vec![(secret.id.clone(), None)]);
@@ -414,6 +436,106 @@ fn except_subtracts_from_its_own_card_only() {
             "{except}"
         );
     }
+    let files = |target: PartTarget| {
+        [Part {
+            verb: verb(Class::Filesystem, "read"),
+            target,
+            resource: resource(Class::Filesystem, "/data/x"),
+        }]
+    };
+    for (except, target) in [
+        (
+            "filesystem(/acme/customer-1/-/shop/prod/git) @ * : read : /data/**",
+            w.agent_target(0),
+        ),
+        (
+            "filesystem(/acme/customer-1/-/shop/prod/Support(*)) @ * : read : /data/**",
+            w.git(),
+        ),
+    ] {
+        let card = w.card(
+            7,
+            &["filesystem(/acme/customer-1/**) @ * : read : /data/**"],
+            &[except],
+        );
+        assert!(
+            allows(&w, Some(&me), &[wallet(&card)], &[], &files(target)),
+            "{except}"
+        );
+    }
+
+    let git = "tool(/acme/customer-1/-/shop/prod/git) @ *";
+    let tool_wide = [Part {
+        verb: verb(Class::Tool, "invoke"),
+        target: w.git(),
+        resource: ResourcePattern::Any,
+    }];
+    let open = w.card(8, &[&format!("{git} : invoke : *")], &[]);
+    let no_push = w.card(
+        9,
+        &[&format!("{git} : invoke : *")],
+        &[&format!("{git} : invoke : push")],
+    );
+    let limit = Limit::new(
+        LimitTarget::Account(AccountId(Uuid::from_u128(1))),
+        vec![w.grant(&format!("{git} : invoke : *"))],
+        vec![w.grant(&format!("{git} : invoke : push"))],
+    )
+    .unwrap();
+    assert!(allows(&w, Some(&me), &[wallet(&open)], &[], &tool_wide));
+    assert!(!allows(&w, Some(&me), &[wallet(&no_push)], &[], &tool_wide));
+    assert!(!allows(
+        &w,
+        Some(&me),
+        &[wallet(&open)],
+        &[limit],
+        &tool_wide
+    ));
+
+    let prove = [Part {
+        verb: verb(Class::Network, "prove-identity"),
+        target: PartTarget::Account(customer()),
+        resource: connect("93.184.216.34", 443).resource,
+    }];
+    let limit_agent = [Part {
+        verb: verb(Class::Agent, "limit"),
+        target: w.agent_target(0),
+        resource: ResourcePattern::Empty,
+    }];
+    for (grant, except, parts) in [
+        (
+            "network(/acme/customer-1) @ * : prove-identity : *",
+            "network(/acme/customer-1) @ * : * : *",
+            &prove,
+        ),
+        (
+            &format!("agent({id}) @ * : limit :") as &str,
+            &format!("agent({id}) @ * : * : *") as &str,
+            &limit_agent,
+        ),
+    ] {
+        assert!(
+            allows(
+                &w,
+                Some(&me),
+                &[wallet(&w.card(10, &[grant], &[]))],
+                &[],
+                parts
+            ),
+            "{grant}"
+        );
+        assert!(
+            !allows(
+                &w,
+                Some(&me),
+                &[wallet(&w.card(11, &[grant], &[except]))],
+                &[],
+                parts
+            ),
+            "{except}"
+        );
+    }
+
     let card_id = CardId::Stored(Uuid::from_u128(900)).to_string();
     let inspect = [Part {
         verb: verb(Class::Card, "inspect"),
@@ -589,6 +711,11 @@ fn source_network_conditions_admit_only_the_range_and_give_no_execution_authorit
     assert!(decide(&mapped, request(Some("10.1.0.1"))));
     assert!(decide(&mapped, request(Some("::ffff:10.1.0.1"))));
     assert!(!decide(&mapped, request(Some("10.2.0.1"))));
+    let mut ipv6 = card.clone();
+    ipv6.conditions = vec![Condition::SourceNetworks(vec![network("::/0")])];
+    assert!(decide(&ipv6, request(Some("2001:db8::1"))));
+    assert!(!decide(&ipv6, request(Some("::ffff:192.0.2.1"))));
+    assert!(!decide(&ipv6, request(Some("192.0.2.1"))));
 
     let mut token = token_for(&plain, 1);
     token.source_networks = vec![network("192.0.2.0/24")];
@@ -1155,6 +1282,28 @@ fn wildcard_connects_reach_only_public_addresses() {
     assert!(reaches("connect : [fd00::1]:443", "fd00::1", 443));
     assert!(reaches("connect : 10.0.0.1:5432", "::ffff:10.0.0.1", 5432));
     assert!(!reaches("connect : 10.0.0.1:5432", "::ffff:10.0.0.1", 5433));
+
+    let card = w.card(1, &["network(/acme/customer-1) @ * : connect : *:443"], &[]);
+    let facts = Facts::of(&w);
+    for host in ["127.0.0.1", "93.184.216.34", "localhost"] {
+        let part = Part {
+            resource: resource(Class::Network, &format!("{host}:443")),
+            ..connect("93.184.216.34", 443)
+        };
+        assert_eq!(
+            run(
+                &w,
+                &facts,
+                Some(&me),
+                &[wallet(&card)],
+                &[],
+                &[part],
+                request(None)
+            ),
+            Evaluation::Deny(Refusal::Error(EvaluationError::PartResource)),
+            "{host}"
+        );
+    }
 }
 
 #[test]
@@ -1406,15 +1555,30 @@ fn each_target_kind_becomes_an_exact_owner_that_its_grant_covers() {
 }
 
 #[test]
-fn agent_parts_are_checked_first() {
+fn agent_and_entity_parts_are_checked_first() {
     let w = world();
     let me = w.agent_pair(0);
-    let parts = [w.files(0, "read", "/data/x"), w.invoke(1)];
     let facts = Facts::of(&w);
-    assert_eq!(
-        run(&w, &facts, Some(&me), &[], &[], &parts, request(None)),
-        Evaluation::Deny(Refusal::NotCovered { part: 1 })
-    );
+    let tool = Part {
+        verb: verb(Class::Tool, "invoke"),
+        target: w.git(),
+        resource: opaque_status(),
+    };
+    let invocation = Part {
+        verb: verb(Class::Invocation, "read"),
+        target: PartTarget::Entity(EntityIdText(Uuid::from_u128(4242).to_string())),
+        resource: ResourcePattern::Empty,
+    };
+    for (parts, first) in [
+        (vec![tool.clone(), w.invoke(1)], 1),
+        (vec![tool, invocation.clone()], 1),
+        (vec![invocation, w.invoke(1)], 0),
+    ] {
+        assert_eq!(
+            run(&w, &facts, Some(&me), &[], &[], &parts, request(None)),
+            Evaluation::Deny(Refusal::NotCovered { part: first })
+        );
+    }
 }
 
 /// A tool grant and a tool request that the matcher refuses to compare.
