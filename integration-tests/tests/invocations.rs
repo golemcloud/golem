@@ -559,9 +559,8 @@ async fn invocation_caller_claims_require_an_oplog_viewer(
             client
                 .get_invocation(&env.id.0, &invocation_id, Some(&OplogInclude::Claims))
                 .await
-        )
-        .0,
-        403,
+        ),
+        (404, error_code::INVOCATION_NOT_FOUND.to_string()),
         "invocation view permission does not authorize claims"
     );
     Ok(())

@@ -92,18 +92,13 @@ impl WorkerService {
         let agent_id = self
             .invocation_address(environment_id, invocation_id, &auth_ctx)
             .await?;
+        let read = AgentAccess::on_named_invocation(
+            CatalogOperation::ReadInvocation,
+            invocation_id,
+            AgentPermission::Agent(AgentVerb::View, AgentResourcePattern::Any),
+        );
         let agent = self
-            .agent_for_invocation_read(
-                environment_id,
-                &agent_id,
-                &auth_ctx,
-                &AgentAccess::on_named_invocation(
-                    CatalogOperation::ReadInvocation,
-                    invocation_id,
-                    AgentPermission::Agent(AgentVerb::View, AgentResourcePattern::Any),
-                ),
-                surface,
-            )
+            .agent_for_invocation_read(environment_id, &agent_id, &auth_ctx, &read, surface)
             .await?;
         let mut details = self
             .worker_client
@@ -145,7 +140,13 @@ impl WorkerService {
                 ),
                 surface,
             )
-            .await?;
+            .await
+            // The oplog read is decided on the agent, but the request names the invocation, so a
+            // denial answers as an unknown invocation, as a denial of the read itself does.
+            .map_err(|error| match error {
+                WorkerServiceError::AgentAccessDenied { agent_id, .. } => read.denied(agent_id),
+                error => error,
+            })?;
             authorized.push(index);
             details = self
                 .worker_client

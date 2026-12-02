@@ -12711,9 +12711,11 @@ mod tests {
         use golem_api_grpc::proto::golem::workerexecutor::v1::{
             InvocationKind, InvocationLifecycleState,
         };
+        use golem_common::model::authority::DesignatedKind;
         use golem_common::model::caller::{
             Claims, Pair, PrincipalRef, PublicCaller, TokenProvenance, UserPrincipal,
         };
+        use golem_service_base::model::auth::denial::UnknownId;
         let harness = RestHarness::new(AgentMode::Durable);
         harness
             .worker_client
@@ -12723,6 +12725,8 @@ mod tests {
             agent_id,
             golem_common::model::InvocationId(Uuid::from_u128(83)),
         );
+        // A claims denial answers as the invocation that the request names, not as its agent.
+        let unknown_invocation = UnknownId::new(DesignatedKind::Invocation, &id);
         *harness.worker_client.invocation_summary.lock().unwrap() = Some(invocation_summary_proto(
             id.id(),
             InvocationLifecycleState::Pending,
@@ -12793,7 +12797,11 @@ mod tests {
                 );
             } else {
                 assert!(
-                    matches!(shown, Err(WorkerServiceError::AgentAccessDenied { .. })),
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
                     "{shown:?}"
                 );
             }
@@ -12851,7 +12859,11 @@ mod tests {
                 );
             } else {
                 assert!(
-                    matches!(shown, Err(WorkerServiceError::AgentAccessDenied { .. })),
+                    matches!(
+                        &shown,
+                        Err(WorkerServiceError::AgentAccessDenied { target, .. })
+                            if *target == unknown_invocation
+                    ),
                     "{shown:?}"
                 );
             }
