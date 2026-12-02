@@ -1726,6 +1726,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             ancestors_here,
             operation,
             agent_work_runs: self.agent_work_window.clone(),
+            held: self.held_invocations.clone(),
             pending_bound: limits.max_pending_invocations_per_agent,
             pending_bound_retry_after: limits.pending_bound_retry_after,
         })
@@ -1745,7 +1746,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             .collect::<std::collections::BTreeSet<_>>();
         let agent_work_runs = self.agent_work_runs();
         let status = self.state_actor.try_status().await?;
-        if !super::invocation_loop::occupies(&ancestors_here, &status.running, agent_work_runs) {
+        if !super::invocation_loop::occupies(&ancestors_here, &status.running, agent_work_runs)
+            && !self.held_invocations.holds_any(&ancestors_here)
+        {
             return Ok(false);
         }
         let policy = super::invocation_loop::AdmissionPolicy::new(
@@ -1758,6 +1761,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             key,
             &ancestors_here,
             agent_work_runs,
+            &self.held_invocations,
             Timestamp::now_utc(),
         ))
     }
