@@ -1858,8 +1858,8 @@ mod tests {
         for (target_key, target, invocation_id) in [
             (
                 "golem.agent.id",
-                "counter(\"a\")",
-                "counter(\"a\").00000000-0000-0000-0000-000000000001",
+                "6f1c9a3e-2b7d-4e58-9a61-0c3d5e7f8a92",
+                "6f1c9a3e-2b7d-4e58-9a61-0c3d5e7f8a92.00000000-0000-0000-0000-000000000001",
             ),
             (
                 "golem.tool.name",
