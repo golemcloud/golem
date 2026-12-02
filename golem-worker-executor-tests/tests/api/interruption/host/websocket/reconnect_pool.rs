@@ -1,6 +1,6 @@
 use super::*;
-use golem_test_framework::oplog::OplogView;
-use golem_worker_executor_test_utils::callers;
+use golem_worker_executor::durable_host::websocket::WebSocketConnectionPool;
+use golem_worker_executor::worker::{CreateIntent, NewOwner};
 use test_r::test;
 
 const CLOSE: &str = "golem:websocket/client::close";
@@ -9,6 +9,17 @@ const CLOSE: &str = "golem:websocket/client::close";
 pub(super) enum Path {
     Accessor,
     Direct,
+}
+
+impl Path {
+    /// The target method that reconnects the persisted handle on this path.
+    pub(super) fn method(self) -> &'static str {
+        if self == Path::Accessor {
+            "receive_next_from_persisted"
+        } else {
+            "close_persisted_result"
+        }
+    }
 }
 
 macro_rules! reconnect_case {
@@ -171,20 +182,54 @@ pub(super) fn operation_start(
             _ => {}
         }
     }
-    let delivered: Vec<_> = entries.iter().filter(|entry| matches!(&entry.entry, PublicOplogEntry::CompletionDelivered(marker) if marker.start_index == start)).collect();
+    let call = entries.call(start);
     ensure!(
-        delivered.len() == deliveries,
+        call.deliveries.len() == deliveries,
         "operation marker count {}",
-        delivered.len()
+        call.deliveries.len()
     );
     if terminals == 1 {
-        let end = entries.iter().find(|entry| matches!(&entry.entry, PublicOplogEntry::End(end) if end.start_index == start)).context("operation must end, not cancel")?;
+        let end = call
+            .ends
+            .first()
+            .context("operation must end, not cancel")?;
         ensure!(start < end.oplog_index);
         if deliveries == 1 {
-            ensure!(end.oplog_index < delivered[0].oplog_index);
+            ensure!(end.oplog_index < call.deliveries[0].oplog_index);
         }
     }
     Ok(start)
+}
+
+/// A durable target whose fresh operation on its persisted handle must reconnect while the
+/// only WebSocket pool slot is taken, when a monthly quota stop arrives. `reconnect_handshake`
+/// shares the setup, the first phases and the cleanup.
+pub(super) struct PendingReconnect {
+    pub(super) quota: QuotaHarness,
+    pub(super) component: ComponentDto,
+    pub(super) name: ParsedAgentKey,
+    pub(super) path: Path,
+    pub(super) seed: Arc<Worker<WorkerContext>>,
+    pub(super) target: QuotaTarget,
+    pub(super) holder: Arc<Worker<WorkerContext>>,
+    pub(super) holder_id: OwnedAgentId,
+    pub(super) pool: WebSocketConnectionPool,
+    pub(super) peer: Peer,
+    pub(super) invocation: Option<JoinHandle<anyhow::Result<AgentResult>>>,
+    pub(super) holder_invocation: Option<JoinHandle<anyhow::Result<AgentResult>>>,
+    pub(super) target_joined: bool,
+    pub(super) holder_joined: bool,
+}
+
+/// The window when the target's fresh operation Start is committed.
+pub(super) struct OpenOperation {
+    pub(super) key: IdempotencyKey,
+    pub(super) stored_key: InvocationId,
+    pub(super) stored_first_key: InvocationId,
+    pub(super) start: OplogIndex,
+    pub(super) initial: MonthlyCapacity,
+    pub(super) account: Arc<AtomicResourceEntry>,
+    pub(super) target_updates_start: usize,
 }
 
 async fn pending_reconnect(
@@ -195,394 +240,656 @@ async fn pending_reconnect(
     path: Path,
     completion_first: bool,
 ) -> anyhow::Result<()> {
-    let mut policy = resource.policy();
-    if resource == Resource::Compute {
-        policy.available_fuel = 2 * FUEL_BUDGET;
-    }
-    let registry = Arc::new(MutableResourceLimitsRegistry::new(policy.clone()));
-    let metering = resource.metering();
-    let shutdown = CancellationToken::new();
-    let _shutdown_guard = shutdown.clone().drop_guard();
-    let limits = ResourceLimitsGrpc::new(
-        registry.clone(),
-        Duration::from_secs(3600),
-        Duration::ZERO,
-        metering,
-        shutdown,
-    );
-    let context = TestContext::new(last_unique_id);
-    let filesystem = managed_filesystem_config(metering)?;
-    let executor = start_with_resource_limits_and_configure(
-        deps,
-        &context,
-        limits.clone(),
-        Arc::new(move |config| {
-            config.resource_usage_metering = metering;
-            if let Some(filesystem) = &filesystem {
-                config.filesystem_storage.mode = filesystem.clone();
-            }
-            config.limits.fuel_to_borrow = FUEL_BUDGET;
-            config.max_websocket_connections = 1;
-        }),
-    )
-    .await?;
-    let component = executor
-        .component_dep(&context.default_environment_id, host_api_tests)
-        .store()
-        .await?;
-    let name = agent_key!("WebsocketTest", "monthly-ws-reconnect-target");
-    let id = crate::agent::keyed_agent_id(component.environment_id, &name).agent_id;
-    let seed_id = executor
-        .start_agent(
-            &component.id,
-            agent_key!("WebsocketTest", "monthly-ws-reconnect-seed"),
-        )
-        .await?;
-    let seed = executor
-        .production_active_agent(&seed_id.clone())
-        .await
-        .context("seed missing")?
-        .primary();
-    wait_for_invocation_pair(&executor, &seed_id.agent_id, OplogIndex::INITIAL).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !seed.stop_if_idle().await {
-            tokio::task::yield_now().await;
+    let mut scenario =
+        PendingReconnect::start(last_unique_id, deps, host_api_tests, resource, path, false)
+            .await?;
+    let result = scenario.run(completion_first).await;
+    scenario.finish(result).await
+}
+
+impl PendingReconnect {
+    /// Starts the executor, the idle seed, the suspended keyed target and its peer, and the
+    /// holder agent. With `hold_third` the peer withholds the Upgrade response of the third
+    /// connection.
+    pub(super) async fn start(
+        last_unique_id: &LastUniqueId,
+        deps: &WorkerExecutorTestDependencies,
+        host_api_tests: &PrecompiledComponent,
+        resource: Resource,
+        path: Path,
+        hold_third: bool,
+    ) -> anyhow::Result<Self> {
+        let mut policy = resource.policy();
+        if resource == Resource::Compute {
+            policy.available_fuel = 2 * FUEL_BUDGET;
         }
-    })
-    .await?;
-    if resource == Resource::Compute {
-        limits.run_batch_for_test().await;
+        let quota = QuotaSetup::managed(resource)
+            .policy(policy)
+            .configure(|config| config.max_websocket_connections = 1)
+            .start(deps, last_unique_id)
+            .await?;
+        let component = quota.store(host_api_tests).await?;
+        let name = agent_key!("WebsocketTest", "monthly-ws-reconnect-target");
+        let id = crate::agent::keyed_agent_id(component.environment_id, &name).agent_id;
+        let seed = quota
+            .idle_seed(
+                &component,
+                agent_key!("WebsocketTest", "monthly-ws-reconnect-seed"),
+            )
+            .await?;
+        let owned = OwnedAgentId::new(quota.context.default_environment_id, &id);
+        let target = quota
+            .suspended_target_with(
+                &seed,
+                owned,
+                AgentMode::Durable,
+                CreateIntent::Create {
+                    owner: NewOwner::keyed(component.id, name.clone()),
+                    idempotency_key: None,
+                    exclusive: false,
+                },
+            )
+            .await?;
+        let pool = target.worker.websocket_connection_pool();
+        let peer = if hold_third {
+            Peer::start_holding_third(path == Path::Direct).await?
+        } else if path == Path::Direct {
+            Peer::start_allowing_close().await?
+        } else {
+            Peer::start().await?
+        };
+        let holder_id = quota
+            .executor
+            .start_agent(
+                &component.id,
+                agent_key!("WebsocketTest", "monthly-ws-reconnect-holder"),
+            )
+            .await?;
+        let holder = quota
+            .executor
+            .production_active_agent(&holder_id.clone())
+            .await
+            .context("holder missing")?
+            .primary();
+        Ok(Self {
+            quota,
+            component,
+            name,
+            path,
+            seed,
+            target,
+            holder,
+            holder_id,
+            pool,
+            peer,
+            invocation: None,
+            holder_invocation: None,
+            target_joined: false,
+            holder_joined: false,
+        })
     }
-    let owned = OwnedAgentId::new(context.default_environment_id, &id);
-    let worker = Worker::get_or_create_suspended_with_freshness(
-        seed.all(),
-        &owned,
-        None,
-        vec![],
-        None,
-        None,
-        &InvocationContextStack::fresh(),
-        callers::anonymous(),
-        golem_common::model::agent::InvocationFreshnessDisposition::MayExist,
-        golem_worker_executor::worker::CreateIntent::Create {
-            owner: golem_worker_executor::worker::NewOwner::keyed(component.id, name.clone()),
-            idempotency_key: None,
-            exclusive: false,
-        },
-    )
-    .await?;
-    let pool = worker.websocket_connection_pool();
-    let mut peer = if path == Path::Direct {
-        Peer::start_allowing_close().await?
-    } else {
-        Peer::start().await?
-    };
-    let holder_id = executor
-        .start_agent(
-            &component.id,
-            agent_key!("WebsocketTest", "monthly-ws-reconnect-holder"),
+
+    /// Retires the target first, and the holder only when the target released its Store;
+    /// never frees the holder merely to mask a stuck target acquire.
+    pub(super) async fn finish(self, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        let PendingReconnect {
+            quota,
+            seed,
+            target,
+            holder,
+            holder_id,
+            pool,
+            mut peer,
+            mut invocation,
+            mut holder_invocation,
+            target_joined,
+            holder_joined,
+            ..
+        } = self;
+        let executor = &quota.executor;
+        let mut cleanup_errors = Vec::new();
+        retire(
+            executor,
+            &target.worker,
+            &target.owned,
+            invocation
+                .as_ref()
+                .is_some_and(|handle| !target_joined && !handle.is_finished()),
+            &target.id,
+            &mut cleanup_errors,
         )
-        .await?;
-    let holder = executor
-        .production_active_agent(&holder_id.clone())
-        .await
-        .context("holder missing")?
-        .primary();
-    let mut invocation: Option<tokio::task::JoinHandle<anyhow::Result<_>>> = None;
-    let mut holder_invocation: Option<tokio::task::JoinHandle<anyhow::Result<_>>> = None;
-    let mut target_joined = false;
-    let mut holder_joined = false;
-    let result = async {
-        // Persist a genuine completed Connect and the saved guest handle, then discard its Store.
+        .await;
+        if let Some(handle) = invocation.as_mut().filter(|_| !target_joined) {
+            pool::settle_invocation("target", handle, &mut cleanup_errors).await;
+        }
+        let target_cleanup_error_count = cleanup_errors.len();
+        if target_cleanup_error_count == 0 && !target.worker.is_loaded().await {
+            retire(
+                executor,
+                &holder,
+                &holder_id,
+                holder_invocation
+                    .as_ref()
+                    .is_some_and(|handle| !holder_joined && !handle.is_finished()),
+                &holder_id.agent_id,
+                &mut cleanup_errors,
+            )
+            .await;
+            if let Some(handle) = holder_invocation.as_mut().filter(|_| !holder_joined) {
+                pool::settle_invocation("holder", handle, &mut cleanup_errors).await;
+            }
+            match tokio::time::timeout(POOL_TIMEOUT, pool.acquire()).await {
+                Ok(Ok(slot)) => drop(slot),
+                other => cleanup_errors.push(format!("pool permit: {other:?}")),
+            }
+        } else {
+            cleanup_errors.push(format!(
+                "holder retained: target cleanup had {target_cleanup_error_count} error(s) or Store release could not be verified"
+            ));
+            if let Some(handle) = holder_invocation.as_mut().filter(|_| !holder_joined) {
+                pool::settle_invocation("holder", handle, &mut cleanup_errors).await;
+            }
+        }
+        if let Err(error) = peer.finish().await {
+            cleanup_errors.push(format!("peer shutdown: {error:#}"));
+        }
+        drop((peer, pool, holder, target, seed));
+        drop(quota);
+        if cleanup_errors.is_empty() {
+            result
+        } else {
+            let failures = cleanup_errors.join("; ");
+            match result {
+                Ok(()) => Err(anyhow::anyhow!("cleanup failed: {failures}")),
+                Err(error) => Err(error.context(format!("cleanup failed: {failures}"))),
+            }
+        }
+    }
+
+    async fn run(&mut self, completion_first: bool) -> anyhow::Result<()> {
+        let stored_first_key = self.complete_original().await?;
+        let target_updates_start = self.complete_holder().await?;
+        {
+            let acquire = self.pool.acquire();
+            tokio::pin!(acquire);
+            ensure!(
+                futures::poll!(acquire).is_pending(),
+                "holder must own the real socket pool slot"
+            );
+        }
+        let open = self
+            .reach_open_operation(stored_first_key, target_updates_start)
+            .await?;
+        if completion_first {
+            return self.complete_before_exhaustion(&open).await;
+        }
+        self.stop_on_quota(&open).await?;
+        evict_holder(&self.holder, &self.pool, &mut self.peer, true).await?;
+        let mut grant = self.quota.policy.clone();
+        grant.available_durable_storage_byte_seconds = u64::MAX;
+        self.quota
+            .grant_and_resume(grant, &self.target.owned)
+            .await?;
+        self.repair_and_replay(&open).await
+    }
+
+    /// Persists a genuine completed Connect and the saved guest handle, then discards the
+    /// target's Store. Returns the stored key of that first invocation.
+    pub(super) async fn complete_original(&mut self) -> anyhow::Result<InvocationId> {
+        let quota = &self.quota;
+        let executor = &quota.executor;
+        let owned = &self.target.owned;
         let first_key = IdempotencyKey::fresh();
-        let stored_first_key = executor.external_invocation_key(&id, &first_key, "connect_and_receive_first").await?;
-        let first_call = executor.invoke_and_await_agent_with_key(&component, &name, &first_key, "connect_and_receive_first", data_value!(peer.url.clone()));
+        let stored_first_key = executor
+            .external_invocation_key(&self.target.id, &first_key, METHOD)
+            .await?;
+        let first_call = executor.invoke_and_await_agent_with_key(
+            &self.component,
+            &self.name,
+            &first_key,
+            METHOD,
+            data_value!(self.peer.url.clone()),
+        );
+        let peer = &mut self.peer;
         let first_frame = async {
             let first = peer.handshake().await?;
             ensure!(first.number == 1);
-            first.send.send("original".to_owned()).map_err(|_| anyhow::anyhow!("first frame gate closed"))?;
+            first
+                .send
+                .send("original".to_owned())
+                .map_err(|_| anyhow::anyhow!("first frame gate closed"))?;
             Ok::<_, anyhow::Error>(())
         };
-        let (first_result, ()) = tokio::time::timeout(Duration::from_secs(15), async { tokio::try_join!(first_call, first_frame) }).await??;
+        let (first_result, ()) = within(WEBSOCKET_CALL_TIMEOUT, "original invocation", async {
+            tokio::try_join!(first_call, first_frame)
+        })
+        .await??;
         ensure!(first_result.into_typed::<String>()? == "original");
-        let original = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        let original = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
         pool::connect_start(&original, 1, 1)?;
         assert_receive_terminal(&original, starts_named(&original, RECEIVE)[0], 1)?;
         assert_invocation(&original, &stored_first_key, 1)?;
         ensure!(count_agent_invocation_pair_since(&original, OplogIndex::INITIAL) == (2, 2));
-        tokio::time::timeout(Duration::from_secs(10), async { while !worker.stop_if_idle().await { tokio::task::yield_now().await; } }).await.context("target idle eviction")?;
-        peer.closed(1).await?;
-        tokio::time::timeout(Duration::from_secs(10), async { while worker.is_loaded().await { tokio::task::yield_now().await; } }).await?;
-        tokio::time::timeout(Duration::from_secs(10), worker.join_accepted_stops_for_test()).await??;
-        tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
-        let slot = tokio::time::timeout(Duration::from_secs(5), pool.acquire()).await??;
+        stop_when_idle(&self.target.worker, "target idle eviction").await?;
+        self.peer.closed(1).await?;
+        self.target.wait_unloaded("target idle unload").await?;
+        self.target.settle_stops().await?;
+        let slot = within(POOL_TIMEOUT, "released pool slot", self.pool.acquire()).await??;
         drop(slot);
-        limits.run_batch_for_test().await;
-        if resource == Resource::Memory {
-            registry.set_policy(policy.clone());
-            applied_refresh(&limits, &registry, context.account_id).await?.await?;
-            limits.run_batch_for_test().await;
+        quota.limits.run_batch_for_test().await;
+        if quota.resource == Resource::Memory {
+            quota.set_policy(quota.policy.clone()).await?.await?;
+            quota.limits.run_batch_for_test().await;
         }
-        let target_updates_start = registry.applied_updates().len();
+        Ok(stored_first_key)
+    }
+
+    /// Completes the holder's method and waits until the holder Worker is idle and loaded;
+    /// its live socket keeps the only pool slot. Returns the first update of the target's accounting interval.
+    pub(super) async fn complete_holder(&mut self) -> anyhow::Result<usize> {
+        let executor = &self.quota.executor;
+        let target_updates_start = self.quota.registry.applied_updates().len();
         let holder_key = IdempotencyKey::fresh();
-        holder_invocation = Some(tokio::spawn({
-            let executor = executor.clone(); let component = component.clone(); let key = holder_key.clone(); let url = peer.url.clone();
-            async move { executor.invoke_and_await_agent_with_key(&component, &agent_key!("WebsocketTest", "monthly-ws-reconnect-holder"), &key, "connect_and_receive_first", data_value!(url)).await }
-        }));
-        let second = peer.handshake().await?;
-        ensure!(second.number == 2);
-        second.send.send("holder".to_owned()).map_err(|_| anyhow::anyhow!("holder frame gate closed"))?;
-        let held = tokio::time::timeout(Duration::from_secs(15), holder_invocation.as_mut().unwrap()).await??;
-        holder_joined = true;
-        ensure!(held?.into_typed::<String>()? == "holder");
-        executor.wait_for_status(&holder_id, AgentStatus::Idle, Duration::from_secs(10)).await?;
-        ensure!(holder.is_loaded().await, "holder must stay loaded idle");
-        {
-            let acquire = pool.acquire(); tokio::pin!(acquire);
-            ensure!(futures::poll!(acquire).is_pending(), "holder must own the real socket pool slot");
-        }
-        let key = IdempotencyKey::fresh();
-        let method = if path == Path::Accessor { "receive_next_from_persisted" } else { "close_persisted_result" };
-        let stored_key = executor.external_invocation_key(&id, &key, method).await?;
-        invocation = Some(tokio::spawn({
-            let executor = executor.clone(); let component = component.clone(); let key = key.clone(); let name = name.clone();
-            async move { executor.invoke_and_await_agent_with_key(&component, &name, &key, method, data_value!()).await }
-        }));
-        let open = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                executor.commit_oplog(&id).await?;
-                let entries = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-                if operation_start(&entries, path, 0, 0).is_ok() { break Ok::<_, anyhow::Error>(entries); }
-                tokio::task::yield_now().await;
+        self.holder_invocation = Some(tokio::spawn({
+            let executor = executor.clone();
+            let component = self.component.clone();
+            let key = holder_key.clone();
+            let url = self.peer.url.clone();
+            async move {
+                executor
+                    .invoke_and_await_agent_with_key(
+                        &component,
+                        &agent_key!("WebsocketTest", "monthly-ws-reconnect-holder"),
+                        &key,
+                        METHOD,
+                        data_value!(url),
+                    )
+                    .await
             }
-        }).await??;
+        }));
+        let second = self.peer.handshake().await?;
+        ensure!(second.number == 2);
+        second
+            .send
+            .send("holder".to_owned())
+            .map_err(|_| anyhow::anyhow!("holder frame gate closed"))?;
+        let held = within(
+            WEBSOCKET_CALL_TIMEOUT,
+            "holder method completion",
+            self.holder_invocation.as_mut().unwrap(),
+        )
+        .await??;
+        self.holder_joined = true;
+        ensure!(held?.into_typed::<String>()? == "holder");
+        executor
+            .wait_for_status(&self.holder_id, AgentStatus::Idle, GATE_TIMEOUT)
+            .await?;
+        ensure!(
+            self.holder.is_loaded().await,
+            "holder must stay loaded idle"
+        );
+        Ok(target_updates_start)
+    }
+
+    /// Starts the target's fresh operation and waits until its Start is committed while the
+    /// holder owns the only socket.
+    async fn reach_open_operation(
+        &mut self,
+        stored_first_key: InvocationId,
+        target_updates_start: usize,
+    ) -> anyhow::Result<OpenOperation> {
+        let path = self.path;
+        let method = path.method();
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let key = IdempotencyKey::fresh();
+        let stored_key = executor
+            .external_invocation_key(&self.target.id, &key, method)
+            .await?;
+        self.invocation = Some(tokio::spawn({
+            let executor = executor.clone();
+            let component = self.component.clone();
+            let key = key.clone();
+            let name = self.name.clone();
+            async move {
+                executor
+                    .invoke_and_await_agent_with_key(&component, &name, &key, method, data_value!())
+                    .await
+            }
+        }));
+        let open = spin_until(
+            OPEN_CALL_TIMEOUT,
+            "committed fresh operation Start",
+            move || async move {
+                let entries = executor.committed_oplog(owned).await?;
+                Ok(match operation_start(&entries, path, 0, 0) {
+                    Ok(_) => Ok(entries),
+                    Err(error) => Err(format!("{error:#}")),
+                })
+            },
+        )
+        .await?;
         let start = operation_start(&open, path, 0, 0)?;
         assert_invocation(&open, &stored_key, 0)?;
         assert_invocation(&open, &stored_first_key, 1)?;
         ensure!(count_agent_invocation_pair_since(&open, OplogIndex::INITIAL) == (3, 2));
-        let initial = worker.owner_runtime_resources().with_monthly_capacity(AgentMode::Durable, |capacity| capacity);
+        let initial = self
+            .target
+            .worker
+            .owner_runtime_resources()
+            .with_monthly_capacity(AgentMode::Durable, |capacity| capacity);
         ensure!(initial.exhaustion.is_none());
-        ensure!(worker.is_loaded().await && holder.is_loaded().await);
-        let account = limits.initialize_account(context.account_id).await?;
-        peer.assert_counts(2, 2)?;
-        info!(?path, ?resource, %start, ?key, "reconnect operation recorded while holder owns sole socket");
-        if completion_first {
-            evict_holder(&holder, &pool, &mut peer, false).await?;
-            let third = peer.handshake().await?;
-            ensure!(third.number == 3);
-            if path == Path::Accessor { third.send.send("completed".into()).map_err(|_| anyhow::anyhow!("frame gate closed"))?; }
-            let done = tokio::time::timeout(Duration::from_secs(15), invocation.as_mut().unwrap()).await??;
-            target_joined = true;
-            if path == Path::Accessor { ensure!(done?.into_typed::<String>()? == "completed"); }
-            else { ensure!(done?.into_typed::<Result<(), String>>()?.is_ok()); }
-            if path == Path::Direct { peer.closed(3).await?; }
-            let completed = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-            ensure!(operation_start(&completed, path, 1, 1)? == start);
-            if path == Path::Accessor {
-                assert_receive_terminal(&completed, start, 1)?;
-            }
-            assert_invocation(&completed, &stored_key, 1)?;
-            peer.assert_effects(3, 3, if path == Path::Accessor { 3 } else { 2 })?;
-            let mut exhausted = policy;
-            exhausted.available_memory_gb_seconds = 0;
-            registry.set_policy(exhausted);
-            applied_refresh(&limits, &registry, context.account_id).await?.await?;
-            let cached = executor.invoke_and_await_agent_with_key(&component, &name, &key, method, data_value!()).await?;
-            if path == Path::Accessor { ensure!(cached.into_typed::<String>()? == "completed"); }
-            else { ensure!(cached.into_typed::<Result<(), String>>()?.is_ok()); }
-            peer.assert_effects(3, 3, if path == Path::Accessor { 3 } else { 2 })?;
-            return Ok::<_, anyhow::Error>(());
+        ensure!(self.target.worker.is_loaded().await && self.holder.is_loaded().await);
+        let account = self
+            .quota
+            .limits
+            .initialize_account(self.quota.context.account_id)
+            .await?;
+        self.peer.assert_counts(2, 2)?;
+        info!(?path, resource = ?self.quota.resource, %start, ?key, "reconnect operation recorded while holder owns sole socket");
+        Ok(OpenOperation {
+            key,
+            stored_key,
+            stored_first_key,
+            start,
+            initial,
+            account,
+            target_updates_start,
+        })
+    }
+
+    /// Evicts the holder before any quota change, so the fresh operation reconnects and
+    /// completes; its cached result survives a later exhaustion.
+    async fn complete_before_exhaustion(&mut self, open: &OpenOperation) -> anyhow::Result<()> {
+        let path = self.path;
+        let method = path.method();
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let start = open.start;
+        evict_holder(&self.holder, &self.pool, &mut self.peer, false).await?;
+        let third = self.peer.handshake().await?;
+        ensure!(third.number == 3);
+        if path == Path::Accessor {
+            third
+                .send
+                .send("completed".into())
+                .map_err(|_| anyhow::anyhow!("frame gate closed"))?;
         }
-        let mut raw = worker.raw_interrupt_for_test();
+        let done = within(
+            WEBSOCKET_CALL_TIMEOUT,
+            "completed fresh operation",
+            self.invocation.as_mut().unwrap(),
+        )
+        .await??;
+        self.target_joined = true;
+        if path == Path::Accessor {
+            ensure!(done?.into_typed::<String>()? == "completed");
+        } else {
+            ensure!(done?.into_typed::<Result<(), String>>()?.is_ok());
+        }
+        if path == Path::Direct {
+            self.peer.closed(3).await?;
+        }
+        let completed = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        ensure!(operation_start(&completed, path, 1, 1)? == start);
+        if path == Path::Accessor {
+            assert_receive_terminal(&completed, start, 1)?;
+        }
+        assert_invocation(&completed, &open.stored_key, 1)?;
+        self.peer
+            .assert_effects(3, 3, if path == Path::Accessor { 3 } else { 2 })?;
+        self.quota.exhaust().await?.await?;
+        let cached = executor
+            .invoke_and_await_agent_with_key(
+                &self.component,
+                &self.name,
+                &open.key,
+                method,
+                data_value!(),
+            )
+            .await?;
+        if path == Path::Accessor {
+            ensure!(cached.into_typed::<String>()? == "completed");
+        } else {
+            ensure!(cached.into_typed::<Result<(), String>>()?.is_ok());
+        }
+        self.peer
+            .assert_effects(3, 3, if path == Path::Accessor { 3 } else { 2 })?;
+        Ok(())
+    }
+
+    /// Exhausts the quota of the harness's resource while the fresh operation is open, and
+    /// waits for the suspend signal. Returns the signal and the policy refresh task.
+    pub(super) async fn exhaust_and_signal(
+        &self,
+        open: &OpenOperation,
+    ) -> anyhow::Result<(InterruptKind, Option<JoinHandle<()>>)> {
+        let resource = self.quota.resource;
+        let initial = open.initial;
+        let account = &open.account;
+        let mut raw = self.target.worker.raw_interrupt_for_test();
         if resource == Resource::Compute {
-            ensure!(initial.fuel_generation.is_some() && !account.prepaid_fuel_is_exhausted(AgentMode::Durable, initial.fuel_generation));
+            ensure!(
+                initial.fuel_generation.is_some()
+                    && !account
+                        .prepaid_fuel_is_exhausted(AgentMode::Durable, initial.fuel_generation)
+            );
         }
         if resource == Resource::Storage {
-            allocate_storage_with_billing_refresh(&owned, &limits, &registry, &policy, true).await?;
+            allocate_storage_with_billing_refresh(
+                &self.target.owned,
+                &self.quota.limits,
+                &self.quota.registry,
+                &self.quota.policy,
+                true,
+            )
+            .await?;
         }
-        let mut exhausted = policy.clone();
+        let mut exhausted = self.quota.policy.clone();
         match resource {
             Resource::Memory => exhausted.available_memory_gb_seconds = 0,
             Resource::Compute => exhausted.available_fuel = 0,
             Resource::Storage => exhausted.available_durable_storage_byte_seconds = 0,
         }
-        registry.set_policy(exhausted);
-        let refresh = Some(applied_refresh(&limits, &registry, context.account_id).await?);
-        let signal = tokio::time::timeout(Duration::from_secs(10), raw.recv()).await??;
+        let refresh = Some(self.quota.set_policy(exhausted).await?);
+        let signal = within(GATE_TIMEOUT, "suspend signal", raw.recv()).await??;
         ensure!(matches!(signal, InterruptKind::Suspend(_)));
-        ensure!(holder.is_loaded().await);
-        peer.assert_counts(2, 2)?;
-        info!(?path, ?resource, %start, ?signal, "monthly stop while holder still owns socket");
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while worker.is_loaded().await { tokio::task::yield_now().await; }
-        }).await.context("target physical unload before holder eviction")?;
-        tokio::time::timeout(Duration::from_secs(10), worker.join_accepted_stops_for_test()).await??;
-        tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
-        if let Some(refresh) = refresh { refresh.await?; }
-        ensure!(holder.is_loaded().await);
-        {
-            let acquire = pool.acquire(); tokio::pin!(acquire);
-            ensure!(futures::poll!(acquire).is_pending(), "holder socket released before target teardown");
-        }
-        peer.assert_counts(2, 2)?;
-        let stopped = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        ensure!(operation_start(&stopped, path, 0, 0)? == start);
-        assert_invocation(&stopped, &stored_key, 0)?;
-        let entries = worker.oplog().read_exact(OplogIndex::INITIAL, worker.oplog().current_oplog_index().await.as_u64()).await?;
-        ensure!(entries.values().filter(|entry| matches!(entry, OplogEntry::Suspend { .. })).count() == 1);
-        ensure!(!entries.values().any(|entry| matches!(entry, OplogEntry::Error { .. } | OplogEntry::Interrupted { .. } | OplogEntry::Exited { .. })));
-        ensure!(!invocation.as_ref().unwrap().is_finished());
-        executor.wait_for_status(&owned, AgentStatus::Suspended, Duration::from_secs(10)).await?;
-        flush_stopped_usage(&limits, &registry, resource).await?;
-        let updates = registry.applied_updates();
-        check_accounting(&updates[target_updates_start..], resource, true, initial.policy_revision + u64::from(resource == Resource::Storage), initial.period)?;
-        let count = updates.len();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        limits.run_batch_for_test().await;
-        if resource == Resource::Storage { assert_storage_deleted(&owned)?; }
-        for update in &registry.applied_updates()[count..] {
-            ensure!(update.fuel_delta == 0 && update.memory_gb_seconds_delta == 0 && update.memory_byte_nanoseconds_remainder == 0 && update.durable_storage_byte_seconds_delta == 0 && update.durable_storage_byte_nanoseconds_remainder == 0 && update.ephemeral_storage_byte_seconds_delta == 0 && update.ephemeral_storage_byte_nanoseconds_remainder == 0, "closed window accrued: {update:?}");
-        }
-        if resource == Resource::Storage { ensure!(!account.monthly_capacity_is_exhausted_for_test(AgentMode::Ephemeral)); }
+        Ok((signal, refresh))
+    }
 
-        evict_holder(&holder, &pool, &mut peer, true).await?;
-        let mut grant = policy;
-        grant.available_durable_storage_byte_seconds = u64::MAX;
-        registry.set_policy(grant);
-        applied_refresh(&limits, &registry, context.account_id).await?.await?;
-        executor.resume(&owned, false).await?;
-        let third = peer.handshake().await?;
+    /// Exhausts the quota while the holder still owns the socket, and checks that the stop
+    /// suspends the target with the operation open and settles its closed window.
+    async fn stop_on_quota(&mut self, open: &OpenOperation) -> anyhow::Result<()> {
+        let path = self.path;
+        let resource = self.quota.resource;
+        let start = open.start;
+        let (signal, refresh) = self.exhaust_and_signal(open).await?;
+        ensure!(self.holder.is_loaded().await);
+        self.peer.assert_counts(2, 2)?;
+        info!(?path, ?resource, %start, ?signal, "monthly stop while holder still owns socket");
+        self.target
+            .wait_unloaded("target physical unload before holder eviction")
+            .await?;
+        self.target.settle_stops().await?;
+        if let Some(refresh) = refresh {
+            refresh.await?;
+        }
+        ensure!(self.holder.is_loaded().await);
+        {
+            let acquire = self.pool.acquire();
+            tokio::pin!(acquire);
+            ensure!(
+                futures::poll!(acquire).is_pending(),
+                "holder socket released before target teardown"
+            );
+        }
+        self.peer.assert_counts(2, 2)?;
+        self.check_stopped_and_settled(open).await
+    }
+
+    /// The stopped target keeps its operation open and its invocation unfinished, is
+    /// suspended with no error, and its closed window is charged and stops accruing.
+    pub(super) async fn check_stopped_and_settled(
+        &self,
+        open: &OpenOperation,
+    ) -> anyhow::Result<()> {
+        let path = self.path;
+        let resource = self.quota.resource;
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let start = open.start;
+        let initial = open.initial;
+        let account = &open.account;
+        let stopped = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
+        ensure!(operation_start(&stopped, path, 0, 0)? == start);
+        assert_invocation(&stopped, &open.stored_key, 0)?;
+        let history = self.target.raw_history().await?;
+        ensure!(history.suspends() == 1);
+        ensure!(
+            history.count(|entry| matches!(
+                entry,
+                OplogEntry::Error { .. }
+                    | OplogEntry::Interrupted { .. }
+                    | OplogEntry::Exited { .. }
+            )) == 0
+        );
+        ensure!(!self.invocation.as_ref().unwrap().is_finished());
+        executor
+            .wait_for_status(owned, AgentStatus::Suspended, GATE_TIMEOUT)
+            .await?;
+        let quota = &self.quota;
+        flush_stopped_usage(&quota.limits, &quota.registry, resource).await?;
+        let updates = quota.registry.applied_updates();
+        check_accounting(
+            &updates[open.target_updates_start..],
+            resource,
+            true,
+            initial.policy_revision + u64::from(resource == Resource::Storage),
+            initial.period,
+        )?;
+        let count = updates.len();
+        tokio::time::sleep(ACCRUAL_SETTLE).await;
+        quota.limits.run_batch_for_test().await;
+        if resource == Resource::Storage {
+            assert_storage_deleted(owned)?;
+        }
+        ensure_closed_window_stops_accruing(&quota.registry.applied_updates()[count..])?;
+        if resource == Resource::Storage {
+            ensure!(!account.monthly_capacity_is_exhausted_for_test(AgentMode::Ephemeral));
+        }
+        Ok(())
+    }
+
+    /// After the holder is evicted and the target resumes, the operation is repaired under
+    /// the same Start, and the completed history replays offline.
+    async fn repair_and_replay(&mut self, open: &OpenOperation) -> anyhow::Result<()> {
+        let path = self.path;
+        let method = path.method();
+        let executor = &self.quota.executor;
+        let owned = &self.target.owned;
+        let start = open.start;
+        let third = self.peer.handshake().await?;
         ensure!(third.number == 3);
-        executor.commit_oplog(&id).await?;
-        let repairing = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
-        let intermediate_terminals = if path == Path::Accessor { 0 } else { repairing.call(start).terminal_count() };
-        let intermediate_deliveries = usize::from(repairing.iter().any(|entry| matches!(&entry.entry, PublicOplogEntry::CompletionDelivered(marker) if marker.start_index == start)));
-        ensure!(intermediate_terminals <= 1 && operation_start(&repairing, path, intermediate_terminals, intermediate_deliveries)? == start);
-        if path == Path::Accessor { assert_invocation(&repairing, &stored_key, 0)?; }
-        peer.assert_effects(3, 3, 2)?;
-        if path == Path::Accessor { third.send.send("repaired".into()).map_err(|_| anyhow::anyhow!("repair frame gate closed"))?; }
-        let done = tokio::time::timeout(Duration::from_secs(15), invocation.as_mut().unwrap()).await.context("retained target invocation")??;
-        target_joined = true;
-        if path == Path::Accessor { ensure!(done?.into_typed::<String>()? == "repaired"); }
-        else { ensure!(done?.into_typed::<Result<(), String>>()?.is_ok()); }
-        if path == Path::Direct { peer.closed(3).await?; }
-        let repaired = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        let repairing = executor.committed_oplog(owned).await?;
+        let intermediate_terminals = if path == Path::Accessor {
+            0
+        } else {
+            repairing.call(start).terminal_count()
+        };
+        let intermediate_deliveries = usize::from(!repairing.call(start).deliveries.is_empty());
+        ensure!(
+            intermediate_terminals <= 1
+                && operation_start(
+                    &repairing,
+                    path,
+                    intermediate_terminals,
+                    intermediate_deliveries
+                )? == start
+        );
+        if path == Path::Accessor {
+            assert_invocation(&repairing, &open.stored_key, 0)?;
+        }
+        self.peer.assert_effects(3, 3, 2)?;
+        if path == Path::Accessor {
+            third
+                .send
+                .send("repaired".into())
+                .map_err(|_| anyhow::anyhow!("repair frame gate closed"))?;
+        }
+        let done = within(
+            WEBSOCKET_CALL_TIMEOUT,
+            "retained target invocation",
+            self.invocation.as_mut().unwrap(),
+        )
+        .await??;
+        self.target_joined = true;
+        if path == Path::Accessor {
+            ensure!(done?.into_typed::<String>()? == "repaired");
+        } else {
+            ensure!(done?.into_typed::<Result<(), String>>()?.is_ok());
+        }
+        if path == Path::Direct {
+            self.peer.closed(3).await?;
+        }
+        let repaired = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
         ensure!(operation_start(&repaired, path, 1, 1)? == start);
         if path == Path::Accessor {
             assert_receive_terminal(&repaired, start, 1)?;
         }
         assert_settled_history(&repaired)?;
-        assert_invocation(&repaired, &stored_first_key, 1)?;
-        assert_invocation(&repaired, &stored_key, 1)?;
+        assert_invocation(&repaired, &open.stored_first_key, 1)?;
+        assert_invocation(&repaired, &open.stored_key, 1)?;
         ensure!(count_agent_invocation_pair_since(&repaired, OplogIndex::INITIAL) == (3, 3));
-        let cached = executor.invoke_and_await_agent_with_key(&component, &name, &key, method, data_value!()).await?;
-        if path == Path::Accessor { ensure!(cached.into_typed::<String>()? == "repaired"); }
-        else { ensure!(cached.into_typed::<Result<(), String>>()?.is_ok()); }
-        peer.assert_effects(3, 3, if path == Path::Accessor { 3 } else { 2 })?;
-        tokio::time::timeout(Duration::from_secs(10), async { while !worker.stop_if_idle().await { tokio::task::yield_now().await; } }).await?;
-        if path == Path::Accessor { peer.closed(3).await?; }
-        tokio::time::timeout(Duration::from_secs(10), async { while worker.is_loaded().await { tokio::task::yield_now().await; } }).await?;
-        tokio::time::timeout(Duration::from_secs(10), worker.join_accepted_stops_for_test()).await??;
-        tokio::time::timeout(Duration::from_secs(10), worker.retained_cleanup_for_test()).await??;
-        let noop_key = IdempotencyKey::fresh();
-        let stored_noop_key = executor.external_invocation_key(&id, &noop_key, "noop").await?;
-        let noop = tokio::time::timeout(Duration::from_secs(15), executor.invoke_and_await_agent_with_key(&component, &name, &noop_key, "noop", data_value!())).await??;
-        ensure!(noop.into_typed::<String>()? == "ok");
-        peer.assert_effects(3, 3, if path == Path::Accessor { 3 } else { 2 })?;
-        let replayed = executor.get_oplog(&owned, OplogIndex::INITIAL).await?;
+        let cached = executor
+            .invoke_and_await_agent_with_key(
+                &self.component,
+                &self.name,
+                &open.key,
+                method,
+                data_value!(),
+            )
+            .await?;
+        if path == Path::Accessor {
+            ensure!(cached.into_typed::<String>()? == "repaired");
+        } else {
+            ensure!(cached.into_typed::<Result<(), String>>()?.is_ok());
+        }
+        self.peer
+            .assert_effects(3, 3, if path == Path::Accessor { 3 } else { 2 })?;
+        let stored_noop_key = recover_after_idle_eviction(
+            executor,
+            &self.target,
+            &mut self.peer,
+            (path == Path::Accessor).then_some(3),
+            "idle target eviction",
+            &self.component,
+            &self.name,
+        )
+        .await?;
+        self.peer
+            .assert_effects(3, 3, if path == Path::Accessor { 3 } else { 2 })?;
+        let replayed = executor.get_oplog(owned, OplogIndex::INITIAL).await?;
         ensure!(operation_start(&replayed, path, 1, 1)? == start);
-        assert_invocation(&replayed, &stored_key, 1)?;
+        assert_invocation(&replayed, &open.stored_key, 1)?;
         assert_invocation(&replayed, &stored_noop_key, 1)?;
         assert_settled_history(&replayed)?;
         ensure!(count_agent_invocation_pair_since(&replayed, OplogIndex::INITIAL) == (4, 4));
-        Ok::<_, anyhow::Error>(())
-    }.await;
-    let mut cleanup_errors = Vec::new();
-    // Retire the target first; never free the holder merely to mask a stuck target acquire.
-    handshake::retire_handshake_worker(
-        &executor,
-        &worker,
-        &id,
-        invocation
-            .as_ref()
-            .is_some_and(|handle| !target_joined && !handle.is_finished()),
-        &mut cleanup_errors,
-    )
-    .await;
-    if let Some(handle) = invocation.as_mut().filter(|_| !target_joined) {
-        pool::settle_invocation("target", handle, &mut cleanup_errors).await;
-    }
-    let target_cleanup_error_count = cleanup_errors.len();
-    if target_cleanup_error_count == 0 && !worker.is_loaded().await {
-        handshake::retire_handshake_worker(
-            &executor,
-            &holder,
-            &holder_id.agent_id,
-            holder_invocation
-                .as_ref()
-                .is_some_and(|handle| !holder_joined && !handle.is_finished()),
-            &mut cleanup_errors,
-        )
-        .await;
-        if let Some(handle) = holder_invocation.as_mut().filter(|_| !holder_joined) {
-            pool::settle_invocation("holder", handle, &mut cleanup_errors).await;
-        }
-        match tokio::time::timeout(Duration::from_secs(5), pool.acquire()).await {
-            Ok(Ok(slot)) => drop(slot),
-            other => cleanup_errors.push(format!("pool permit: {other:?}")),
-        }
-    } else {
-        cleanup_errors.push(format!(
-            "holder retained: target cleanup had {target_cleanup_error_count} error(s) or Store release could not be verified"
-        ));
-        if let Some(handle) = holder_invocation.as_mut().filter(|_| !holder_joined) {
-            pool::settle_invocation("holder", handle, &mut cleanup_errors).await;
-        }
-    }
-    if let Err(error) = peer.finish().await {
-        cleanup_errors.push(format!("peer shutdown: {error:#}"));
-    }
-    if cleanup_errors.is_empty() {
-        result
-    } else {
-        let failures = cleanup_errors.join("; ");
-        match result {
-            Ok(()) => Err(anyhow::anyhow!("cleanup failed: {failures}")),
-            Err(error) => Err(error.context(format!("cleanup failed: {failures}"))),
-        }
+        Ok(())
     }
 }
 
 pub(super) async fn evict_holder(
-    holder: &Worker<golem_worker_executor::workerctx::default::Context>,
-    pool: &golem_worker_executor::durable_host::websocket::WebSocketConnectionPool,
+    holder: &Worker<WorkerContext>,
+    pool: &WebSocketConnectionPool,
     peer: &mut Peer,
     probe_pool: bool,
 ) -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !holder.stop_if_idle().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .context("holder idle eviction")?;
+    stop_when_idle(holder, "holder idle eviction").await?;
     peer.closed(2).await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while holder.is_loaded().await {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        holder.join_accepted_stops_for_test(),
-    )
-    .await??;
-    tokio::time::timeout(Duration::from_secs(10), holder.retained_cleanup_for_test()).await??;
+    wait_unloaded(holder, "holder unload").await?;
+    settle_stops(holder).await?;
     if probe_pool {
-        let released = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
-            .await
-            .context("holder pool release")??;
+        let released = within(POOL_TIMEOUT, "holder pool release", pool.acquire()).await??;
         drop(released);
     }
     Ok(())
