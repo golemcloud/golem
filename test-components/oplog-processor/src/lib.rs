@@ -305,6 +305,10 @@ impl OplogProcessorGuest for OplogProcessorComponent {
                         caller_roles(&process_params.caller),
                     ),
                     AgentInvocation::ManualUpdate(_) => ("manual-update".to_string(), None),
+                    AgentInvocation::WebhookDelivery(delivery_params) => (
+                        "webhook-delivery".to_string(),
+                        caller_roles(&delivery_params.caller),
+                    ),
                 };
                 CURRENT_INVOCATIONS.with(|ci| {
                     ci.borrow_mut().insert(
