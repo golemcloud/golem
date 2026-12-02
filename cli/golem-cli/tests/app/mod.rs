@@ -79,6 +79,7 @@ mod tool_metadata_conformance;
 mod tool_middleware;
 mod tool_middleware_conformance;
 mod trusted_ingress;
+mod typescript_a2a_handler;
 mod typescript_guest_streams;
 mod typescript_http_router;
 mod typescript_native_source;

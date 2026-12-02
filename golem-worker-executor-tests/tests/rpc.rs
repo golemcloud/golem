@@ -109,6 +109,7 @@ mod interrupted_open_input_session;
 mod invocation_result;
 mod kept_handle_deleting_child;
 mod replay_barrier_probe;
+mod task_updates;
 mod transient_remote_failures;
 mod websocket_crash_probe;
 
@@ -120,6 +121,14 @@ inherit_test_dep!(
 );
 inherit_test_dep!(
     #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_moonbit")]
+    PrecompiledComponent
+);
+inherit_test_dep!(
+    #[tagged_as("tool_streaming_scala")]
     PrecompiledComponent
 );
 inherit_test_dep!(

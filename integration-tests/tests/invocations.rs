@@ -800,11 +800,12 @@ async fn check_resolution_and_access(
         404,
         error_code::AGENT_NOT_FOUND,
     );
-    // A caller cannot read agents in an environment it cannot view, including a missing one.
+    // An environment that the caller cannot view, including a missing one, gives the answer of an
+    // unknown invocation, the target that the request names (5.3 Rule 21).
     assert_api_error(
         &client.get_invocation(&Uuid::new_v4(), waiting_id).await,
-        403,
-        error_code::AUTH_FORBIDDEN,
+        404,
+        error_code::INVOCATION_NOT_FOUND,
     );
     assert_api_error(
         &client
@@ -829,6 +830,8 @@ async fn check_resolution_and_access(
         error_code::VALIDATION_ERROR,
     );
 
+    // Another account without a grant on the environment gets the answer of an unknown invocation
+    // (5.3 Rule 21), so it cannot tell that the invocation or its agent exists.
     let other = deps.user().await?;
     let other_client = other
         .deps
@@ -837,8 +840,8 @@ async fn check_resolution_and_access(
         .await;
     assert_api_error(
         &other_client.get_invocation(env_id, waiting_id).await,
-        403,
-        error_code::AUTH_FORBIDDEN,
+        404,
+        error_code::INVOCATION_NOT_FOUND,
     );
     Ok(())
 }

@@ -15,6 +15,7 @@
 use super::*;
 use crate::durable_host::attribution::InvocationAttribution;
 use futures::FutureExt;
+use golem_service_base::error::worker_executor::OplogFailure;
 use test_r::test;
 
 #[test]
@@ -950,10 +951,17 @@ async fn a_required_claim_of_a_locally_live_store_names_the_surviving_history() 
     };
 
     // An ordinary claim of a Store that continued live is a new live call of that Store.
-    let ordinary =
-        claims::claim_for_store(replay_state.clone(), claim(), true, false, |_, _| {}, None)
-            .await
-            .unwrap();
+    let ordinary = claims::claim_for_store(
+        replay_state.clone(),
+        claim(),
+        true,
+        false,
+        false,
+        |_, _| {},
+        None,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         ordinary,
         ReplayStartClaimOutcome::StoreAlreadyLive
@@ -961,7 +969,16 @@ async fn a_required_claim_of_a_locally_live_store_names_the_surviving_history() 
 
     // A required claim runs with historical admission and names the entry the cursor holds.
     let divergence = required_divergence(
-        claims::claim_for_store(replay_state.clone(), claim(), true, true, |_, _| {}, None).await,
+        claims::claim_for_store(
+            replay_state.clone(),
+            claim(),
+            true,
+            true,
+            false,
+            |_, _| {},
+            None,
+        )
+        .await,
     );
     assert_eq!(
         divergence.oplog_index,
@@ -1003,6 +1020,7 @@ async fn a_required_claim_at_the_end_of_the_history_has_end_of_history_as_expect
                 ),
                 store_continued_live,
                 true,
+                false,
                 |_, _| {},
                 None,
             )
@@ -1054,6 +1072,7 @@ async fn a_required_claim_of_a_deleted_start_keeps_its_index() {
                 ),
                 store_continued_live,
                 true,
+                false,
                 |_, _| {},
                 None,
             )
@@ -1096,8 +1115,7 @@ async fn an_undecodable_recorded_request_is_unreadable_at_its_start() {
 
     let WorkerExecutorError::OplogFailed {
         agent_id: failed,
-        details,
-        ..
+        failure: OplogFailure::Failed { details },
     } = &error
     else {
         panic!("expected an unreadable oplog, got {error:?}");

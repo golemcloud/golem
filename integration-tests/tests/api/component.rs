@@ -1263,6 +1263,7 @@ fn counter_agent_type_schema() -> AgentTypeSchema {
         http_mount: None,
         snapshotting: Snapshotting::Disabled(Empty {}),
         config: Vec::new(),
+        a2a: None,
     }
 }
 

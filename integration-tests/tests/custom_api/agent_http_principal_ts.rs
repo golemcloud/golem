@@ -400,10 +400,12 @@ async fn claims_need_the_oplog_read_permission(
         .worker_http_client(&viewer.token)
         .await;
     let result = claims_oplog(&viewer_client, agent, &agent_id).await;
+    // A denial on an agent named by its ID is the answer of an unknown ID, whatever the verb
+    // (5.3 Rule 21).
     assert!(
         matches!(
             result,
-            Err(golem_client::Error::Item(WorkerError::Error403(_)))
+            Err(golem_client::Error::Item(WorkerError::Error404(_)))
         ),
         "{result:?}"
     );

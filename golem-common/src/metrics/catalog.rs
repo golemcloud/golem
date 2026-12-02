@@ -535,6 +535,18 @@ catalog! {
             "Internal gRPC call attempts retried after a reconnectable error");
     }
 
+    section "Authorization" {
+        metric AUTHORIZATION_DECISIONS_TOTAL: IntCounterVec = Metric::new(
+            "golem_authorization_decisions_total", NoUnit, &["class", "outcome"],
+            "Authorization decisions, by the class of each decided part and the outcome");
+        metric AUTHORIZATION_DENIALS_TOTAL: IntCounterVec = Metric::new(
+            "golem_authorization_denials_total", NoUnit, &["class", "surface"],
+            "Authorization denials, by the class of the failing part and the surface");
+        metric AUDIT_RECORDS_LOST_TOTAL: IntCounterVec = Metric::new(
+            "golem_audit_records_lost_total", NoUnit, &["surface"],
+            "Denials whose audit record could not be written, by surface");
+    }
+
     section "External calls" {
         metric EXTERNAL_CALL_SUCCESS_SECONDS: HistogramVec = Metric::histogram(
             "golem_external_call_success_seconds", Seconds, &["target", "op"],

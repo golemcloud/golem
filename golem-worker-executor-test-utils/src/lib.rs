@@ -92,6 +92,7 @@ use golem_common::model::entity::{
     EntityInvocationScope, FilesystemCapability, InvocationExecutionMode, OwnerRuntime,
 };
 use golem_common::model::environment::EnvironmentId;
+use golem_common::model::golem_issuer::GolemIssuer;
 use golem_common::model::invocation_context::{InvocationContextStack, SpanId};
 use golem_common::model::oplog::{
     AgentError, HostResponse, HostResponseEntityInvocation,
@@ -1199,6 +1200,7 @@ impl TestWorkerExecutor {
                 upper: Vec::new(),
             },
             delegation_surface: None,
+            authenticated_by: None,
         })
     }
 
@@ -2778,6 +2780,20 @@ impl TestWorkerExecutor {
             .signal_next_direct_replay_wait(*agent_id, name_suffix.to_string())
     }
 
+    /// Signals while the Store queues the next HTTP contents-write acknowledgement.
+    pub fn signal_next_http_contents_write_ready(
+        &self,
+        agent_id: &AgentId,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.additional_test_deps
+            .http_contents_write_ready_signals
+            .lock()
+            .unwrap()
+            .insert(*agent_id, send);
+        receive
+    }
+
     /// Whether the owner has published live admission after reconstruction settlement.
     pub async fn owner_replay_is_live(
         &self,
@@ -3297,7 +3313,11 @@ impl TestExecutorOverrides {
 
 fn make_base_test_config(deps: &WorkerExecutorTestDependencies) -> GolemConfig {
     GolemConfig {
-        golem_issuer: Some("https://issuer.golem-test.example".parse().unwrap()),
+        golem_issuer: Arc::new(OnceLock::from(
+            "https://issuer.golem-test.example"
+                .parse::<GolemIssuer>()
+                .unwrap(),
+        )),
         blob_storage: BlobStorageConfig::LocalFileSystem(LocalFileSystemBlobStorageConfig {
             root: deps.data_dir.path().join("blobs"),
         }),
@@ -3398,6 +3418,84 @@ pub async fn take_agent_oplog_over_at_epoch(
         )
         .await?;
     Ok(())
+}
+
+/// Moves the retained start of the agent's oplog forward to `index`, in the persistent key-value
+/// storage that executors started with either storage config read it from. Call it while no
+/// executor runs; the next executor opens the oplog with the new start.
+pub async fn force_oplog_retained_start(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    index: OplogIndex,
+) -> anyhow::Result<()> {
+    use golem_worker_executor::services::oplog::retention::OplogRetention;
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
+
+    let storage =
+        golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage::configured(
+            &sqlite_storage_config(deps, context),
+        )
+        .await
+        .map_err(|err| anyhow!(err))?;
+    let retention = OplogRetention::at_boundary(index, ComponentRevision::INITIAL);
+    let encoded = golem_common::serialization::serialize(&retention).map_err(|err| anyhow!(err))?;
+    storage
+        .set(
+            "oplog",
+            "force_retained_start",
+            "oplog_retention",
+            KeyValueStorageNamespace::AgentOplogRetention {
+                owned_agent_id: owned_agent_id.clone(),
+            },
+            "Durable",
+            &encoded,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Removes the cached status and the invocation result index of the agent incarnation
+/// `fingerprint` from the key-value storage of executors started with the SQLite storage config.
+/// The clean status checkpoint stays. Call it while no executor runs; the next executor then
+/// answers the status and the results by key from the checkpoint and the oplog. Gives the number
+/// of status keys and the number of result index keys that it removed.
+pub async fn remove_cached_status_and_result_index(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    fingerprint: AgentFingerprint,
+) -> anyhow::Result<(usize, usize)> {
+    use golem_worker_executor::storage::keyvalue::KeyValueStorageNamespace;
+
+    let storage =
+        golem_worker_executor::storage::keyvalue::sqlite::SqliteKeyValueStorage::configured(
+            &sqlite_storage_config(deps, context),
+        )
+        .await
+        .map_err(|err| anyhow!(err))?;
+    let storage = &storage;
+    let namespaces = [
+        KeyValueStorageNamespace::AgentStatus {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        },
+        KeyValueStorageNamespace::AgentInvocationResultIndex {
+            owned_agent_id: owned_agent_id.clone(),
+            fingerprint,
+        },
+    ];
+    let [status, result_index] = namespaces.map(|namespace| async move {
+        let keys = storage
+            .keys("test", "remove_cached_status", namespace.clone())
+            .await?;
+        let count = keys.len();
+        storage
+            .del_many("test", "remove_cached_status", namespace, keys.into())
+            .await
+            .map(|_| count)
+    });
+    Ok(futures::future::try_join(status, result_index).await?)
 }
 
 /// The indexed storage of executors started with the SQLite storage config (`start`,
@@ -3611,6 +3709,40 @@ pub async fn copy_agent_oplog_to(
             .await?;
     }
     Ok(())
+}
+
+/// The entries from `first` to `last`, both included, that the primary oplog of the durable agent
+/// holds in storage. The read goes through no executor and no retention layer, so it also reads
+/// the entries below the retained start.
+pub async fn stored_primary_oplog_entries(
+    deps: &WorkerExecutorTestDependencies,
+    context: &TestContext,
+    owned_agent_id: &OwnedAgentId,
+    first: OplogIndex,
+    last: OplogIndex,
+) -> anyhow::Result<Box<[(OplogIndex, OplogEntry)]>> {
+    let storage = sqlite_indexed_storage(deps, context).await?;
+    storage
+        .read(
+            "oplog",
+            "test_read",
+            "entry",
+            IndexedStorageNamespace::OpLog {
+                owned_agent_id: owned_agent_id.clone(),
+                agent_mode: AgentMode::Durable,
+            },
+            &owned_agent_id.storage_key(),
+            first.as_u64(),
+            last.as_u64(),
+        )
+        .await?
+        .into_iter()
+        .map(|(index, bytes)| {
+            golem_common::serialization::deserialize(&bytes)
+                .map(|entry| (OplogIndex::from_u64(index), entry))
+                .map_err(|err| anyhow!(err))
+        })
+        .collect()
 }
 
 /// How many entries the agent's durable oplog holds in storage, read without going through any
@@ -4971,6 +5103,7 @@ impl Bootstrap<TestWorkerCtx> for TestServerBootstrap {
         _shard_manager_client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         _shard_service: Arc<dyn golem_worker_executor::services::shard::ShardService>,
         _shutdown: golem_worker_executor::services::shutdown::Shutdown,
+        _golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Arc<dyn golem_worker_executor::services::shard_manager::ShardManagerService> {
         Arc::new(golem_worker_executor::services::shard_manager::ShardManagerServiceSingleShard)
     }
@@ -5339,6 +5472,7 @@ impl Bootstrap<golem_worker_executor::workerctx::default::Context>
         _shard_manager_client: Arc<dyn golem_service_base::clients::shard_manager::ShardManager>,
         _shard_service: Arc<dyn golem_worker_executor::services::shard::ShardService>,
         _shutdown: golem_worker_executor::services::shutdown::Shutdown,
+        _golem_issuer: Arc<OnceLock<GolemIssuer>>,
     ) -> Arc<dyn golem_worker_executor::services::shard_manager::ShardManagerService> {
         Arc::new(golem_worker_executor::services::shard_manager::ShardManagerServiceSingleShard)
     }
@@ -7446,6 +7580,8 @@ pub struct AdditionalTestDeps {
     replay_admission_gates: Arc<std::sync::Mutex<HashMap<AgentId, Vec<Arc<ReplayAdmissionGate>>>>>,
     direct_replay_wait_signals:
         Arc<std::sync::Mutex<HashMap<AgentId, Arc<DirectReplayWaitSignal>>>>,
+    http_contents_write_ready_signals:
+        Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::oneshot::Sender<()>>>>,
     agent_invocation_success_gates:
         Arc<std::sync::Mutex<HashMap<AgentId, Arc<AgentInvocationSuccessGate>>>>,
     worker_deletion_hook: Arc<Mutex<Option<Arc<dyn WorkerDeletionHook>>>>,
@@ -7522,6 +7658,7 @@ impl AdditionalTestDeps {
             invocation_started_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             replay_admission_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             direct_replay_wait_signals: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            http_contents_write_ready_signals: Arc::default(),
             agent_invocation_success_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             worker_deletion_hook: Arc::new(Mutex::new(None)),
             active_agents: Arc::new(std::sync::OnceLock::new()),
@@ -7752,6 +7889,7 @@ impl AdditionalTestDeps {
             agent_id,
             gates: self.replay_admission_gates.clone(),
             signals: self.direct_replay_wait_signals.clone(),
+            http_contents_write_ready_signals: self.http_contents_write_ready_signals.clone(),
             card_audits: self.runtime_card_audit_gates.clone(),
         })
             as Arc<
@@ -8594,6 +8732,8 @@ struct TestReplayAdmissionHook {
     agent_id: AgentId,
     gates: Arc<std::sync::Mutex<HashMap<AgentId, Vec<Arc<ReplayAdmissionGate>>>>>,
     signals: Arc<std::sync::Mutex<HashMap<AgentId, Arc<DirectReplayWaitSignal>>>>,
+    http_contents_write_ready_signals:
+        Arc<std::sync::Mutex<HashMap<AgentId, tokio::sync::oneshot::Sender<()>>>>,
     card_audits: Arc<std::sync::Mutex<HashMap<(AgentId, OplogIndex), RuntimeCardAuditGate>>>,
 }
 
@@ -8666,6 +8806,18 @@ impl golem_worker_executor::workerctx::ReplayAdmissionHook for TestReplayAdmissi
 
     fn before_positional_replay_read(&self, expected: &str) {
         self.fire_direct_replay_wait(expected, OplogIndex::NONE);
+    }
+
+    fn http_request_write_ready(&self, function: &'static str) {
+        if function == "http::types::request::contents-write"
+            && let Some(send) = self
+                .http_contents_write_ready_signals
+                .lock()
+                .unwrap()
+                .remove(&self.agent_id)
+        {
+            let _ = send.send(());
+        }
     }
 }
 
@@ -8763,6 +8915,7 @@ mod replay_admission_gate_tests {
             agent_id,
             gates,
             signals,
+            http_contents_write_ready_signals: Default::default(),
             card_audits: Default::default(),
         };
 

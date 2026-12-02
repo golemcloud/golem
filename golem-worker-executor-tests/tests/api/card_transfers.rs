@@ -333,6 +333,7 @@ async fn conflicting_payloads_are_rejected(
         account_roles: context.account_roles.clone(),
         effective_surface: EffectiveSurface::default(),
         delegation_surface: None,
+        authenticated_by: None,
     });
     let non_system_transfer_id = Uuid::new_v4();
     assert!(

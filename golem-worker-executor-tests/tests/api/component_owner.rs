@@ -39,6 +39,7 @@ fn caller_auth_ctx(context: &TestContext, caller_account_id: AccountId) -> Proto
             upper: Vec::new(),
         },
         delegation_surface: None,
+        authenticated_by: None,
     })
     .into()
 }

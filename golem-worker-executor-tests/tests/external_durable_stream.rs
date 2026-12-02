@@ -21,21 +21,26 @@ use axum::response::Response;
 use axum::routing::get;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
+use golem_common::model::card::parse_polymorphic_permission;
 use golem_common::model::component::ComponentDto;
-use golem_common::model::oplog::host_functions::host_request_from_typed_schema_value;
+use golem_common::model::oplog::host_functions::{
+    HostFunctionName, host_request_from_typed_schema_value,
+};
 use golem_common::model::oplog::payload::{
     HostRequestDurableStreamAppend, HostRequestDurableStreamWriterNew,
 };
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-use golem_common::model::{IdempotencyKey, OwnedAgentId};
-use golem_common::schema::IntoTypedSchemaValue;
+use golem_common::model::{AgentEvent, IdempotencyKey, OwnedAgentId};
+use golem_common::schema::{IntoTypedSchemaValue, SchemaGraph, SchemaType, SchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::model::agent_secret::AgentSecret;
-use golem_test_framework::dsl::{AgentResult, TestDsl, poll_until};
+use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl, poll_until};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogView;
+use golem_worker_executor::services::golem_config::SnapshotPolicy;
 use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
 use golem_worker_executor_test_utils::{
     LastUniqueId, PrecompiledComponent, Teardown, TestContext, TestExecutorOverrides,
@@ -68,6 +73,9 @@ const DELIVERY_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// The delivery waits have no bound of their own; the test's `#[timeout]` bounds them.
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[path = "external_durable_stream_deadline.rs"]
+mod deadline;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AppendAttempt {
     producer: String,
@@ -80,6 +88,8 @@ struct AppendAttempt {
 struct Peer {
     reads: AtomicUsize,
     authenticated_requests: AtomicUsize,
+    read_authorization: Mutex<Vec<String>>,
+    append_authorization: Mutex<Vec<String>>,
     attempts: Mutex<Vec<AppendAttempt>>,
     effects: Mutex<Vec<AppendAttempt>>,
     hold_first_append: bool,
@@ -104,6 +114,8 @@ impl Server {
         let peer = Arc::new(Peer {
             reads: AtomicUsize::new(0),
             authenticated_requests: AtomicUsize::new(0),
+            read_authorization: Mutex::new(Vec::new()),
+            append_authorization: Mutex::new(Vec::new()),
             attempts: Mutex::new(Vec::new()),
             effects: Mutex::new(Vec::new()),
             hold_first_append,
@@ -128,14 +140,23 @@ async fn read(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    peer.reads.fetch_add(1, Ordering::SeqCst);
+    let first = peer.reads.fetch_add(1, Ordering::SeqCst) == 0;
+    peer.read_authorization.lock().unwrap().push(
+        headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string(),
+    );
     if headers
         .get("authorization")
         .is_some_and(|value| value == "Bearer test-ds-secret")
     {
         peer.authenticated_requests.fetch_add(1, Ordering::SeqCst);
     }
-    if query.get("hold").is_some_and(|hold| hold == "true") {
+    if query.get("hold").is_some_and(|hold| hold == "true")
+        || (first && query.get("hold_once").is_some_and(|hold| hold == "true"))
+    {
         peer.accepted.notify_one();
         peer.release.notified().await;
     }
@@ -182,6 +203,13 @@ async fn append(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    peer.append_authorization.lock().unwrap().push(
+        headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string(),
+    );
     if headers
         .get("authorization")
         .is_some_and(|value| value == "Bearer test-ds-secret")
@@ -858,21 +886,662 @@ async fn authentication_stays_on_wire_and_completed_replay_skips_secret_fetch(
             );
         }
     }
-    assert_eq!(secrets.agent_secret_revision_calls(), 2);
+    assert_eq!(secrets.agent_secret_revision_calls(), 4);
     assert_eq!(server.peer.authenticated_requests.load(Ordering::SeqCst), 2);
     let history = executor.get_oplog(&id, OplogIndex::INITIAL).await?;
     assert!(!serde_json::to_string(&history)?.contains("test-ds-secret"));
+    let owners_before_restart = secrets.environment_owner_calls();
     let executor = executor.restart(Teardown::Drop).await?;
     executor
         .invoke_and_await_agent(&component, &agent, "read", data_value!(server.url.clone()))
         .await?;
     assert_eq!(
         secrets.agent_secret_revision_calls(),
-        3,
-        "only the fresh read may fetch a secret"
+        6,
+        "only the fresh constructor selection and read may fetch a secret"
     );
     assert_eq!(server.peer.authenticated_requests.load(Ordering::SeqCst), 3);
     assert_eq!(server.peer.attempts.lock().unwrap().len(), 1);
+    assert_eq!(
+        secrets.environment_owner_calls(),
+        owners_before_restart + 2,
+        "only the fresh constructor and read may resolve current ownership"
+    );
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn foreign_stream_auth_uses_current_owner_and_replays_without_lookups(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    use golem_common::model::card::owner::EnvironmentOwnerPattern;
+    use golem_common::model::card::parse_polymorphic_permission;
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::schema::{NamedFieldType, SecretValuePayload, TypedSchemaValue};
+
+    let server = Server::start(false).await?;
+    let context = TestContext::new(last_unique_id);
+    let secrets = Arc::new(TestEnvironmentStateService::default());
+    let foreign = EnvironmentId::new();
+    let secret_id = AgentSecretId::new();
+    secrets.set_agent_secret(AgentSecret {
+        id: secret_id,
+        owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+        destinations: vec![],
+        environment_id: foreign,
+        path: CanonicalAgentSecretPath(vec!["bearer".into()]),
+        revision: AgentSecretRevision::INITIAL,
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: Some(SchemaValue::String("test-ds-secret".into())),
+    });
+    let owner = |application: &str| EnvironmentOwnerPattern::Environment {
+        account: "test@golem".into(),
+        application: application.try_into().unwrap(),
+        environment: "foreign-env".try_into().unwrap(),
+    };
+    secrets.set_environment_owner(foreign, owner("foreign-app"));
+    let overrides = TestExecutorOverrides {
+        environment_state_service: Some(secrets.clone()),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .update_agent_provision_config("ExternalDurableStreams", |config| {
+            for grant in [
+                "secret(test@golem/foreign-app/foreign-env) @ * : hold : bearer",
+                "secret(test@golem/renamed-app/foreign-env) @ * : hold : bearer",
+                "secret(test@golem/foreign-app/foreign-env) @ * : reveal : bearer",
+            ] {
+                config
+                    .initial_permissions
+                    .lower_bound
+                    .positive
+                    .push(parse_polymorphic_permission(grant).unwrap());
+            }
+            for target in ["test-app/test-env", "renamed-app/foreign-env"] {
+                config.initial_permissions.lower_bound.negative.push(
+                    format!("secret(test@golem/{target}) @ * : reveal : bearer")
+                        .parse()
+                        .unwrap(),
+                );
+            }
+        })
+        .store()
+        .await?;
+    let agent = agent_key!("ExternalDurableStreams", "foreign-auth");
+    let input = || {
+        TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::record(vec![
+                NamedFieldType {
+                    name: "url".into(),
+                    body: SchemaType::string(),
+                    metadata: Default::default(),
+                },
+                NamedFieldType {
+                    name: "auth".into(),
+                    body: SchemaType::secret(Default::default()),
+                    metadata: Default::default(),
+                },
+            ])),
+            SchemaValue::Record {
+                fields: vec![
+                    SchemaValue::String(server.url.clone()),
+                    SchemaValue::Secret(SecretValuePayload {
+                        secret_id: secret_id.0,
+                        environment_id: foreign.0.into(),
+                        owner: golem_common::schema::schema_value::SecretOwner::Environment,
+                        config_key: Some(vec!["bearer".into()]),
+                        resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                        category: None,
+                    }),
+                ],
+            },
+        )
+    };
+    let output = executor
+        .invoke_and_await_agent(&component, &agent, "consume_authenticated_json", input())
+        .await?
+        .into_typed::<Result<Vec<String>, String>>()?;
+    assert_eq!(
+        output,
+        Ok(vec![
+            "[7,3]".into(),
+            "9007199254740993".into(),
+            r#"{"a":false}"#.into()
+        ])
+    );
+    assert_eq!(secrets.agent_secret_revision_calls(), 2);
+    secrets.set_environment_owner(foreign, owner("renamed-app"));
+    let denied = executor
+        .invoke_and_await_agent(&component, &agent, "consume_authenticated_json", input())
+        .await?
+        .into_typed::<Result<Vec<String>, String>>()?;
+    assert_eq!(
+        denied,
+        Err("DurableStreamErrorKind::PermissionDenied: Durable stream access denied".into())
+    );
+    assert_eq!(
+        secrets.agent_secret_revision_calls(),
+        2,
+        "deny before material fetch"
+    );
+    assert_eq!(server.peer.authenticated_requests.load(Ordering::SeqCst), 1);
+    let owners_before_restart = secrets.environment_owner_calls();
+    drop(executor);
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let replay = executor
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "consume_json",
+            data_value!(server.url.clone(), "0", "catch-up", 0u32),
+        )
+        .await?
+        .into_typed::<Result<Vec<String>, String>>()?;
+    assert_eq!(replay, Ok(vec![]));
+    assert_eq!(secrets.environment_owner_calls(), owners_before_restart);
+    assert_eq!(secrets.agent_secret_revision_calls(), 2);
+    assert_eq!(server.peer.authenticated_requests.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn snapshot_loaded_reader_repairs_with_the_recorded_operation_revision(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for replace_identity in [false, true] {
+        let server = Server::start(false).await?;
+        let context = TestContext::new(last_unique_id);
+        let secrets = Arc::new(TestEnvironmentStateService::default());
+        let mut secret = AgentSecret {
+            id: AgentSecretId::new(),
+            owner: golem_common::model::agent_secret::AgentSecretOwner::Environment,
+            destinations: vec![],
+            environment_id: context.default_environment_id,
+            path: CanonicalAgentSecretPath(vec!["bearer".into()]),
+            revision: AgentSecretRevision::INITIAL,
+            secret_type: SchemaGraph::anonymous(SchemaType::string()),
+            secret_value: Some(SchemaValue::String("snapshot-old-credential".into())),
+        };
+        secrets.set_agent_secret(secret.clone());
+        let overrides = TestExecutorOverrides {
+            environment_state_service: Some(secrets.clone()),
+            configure: Some(Arc::new(|config| {
+                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation { count: 1 };
+            })),
+            ..Default::default()
+        };
+        let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .store()
+            .await?;
+        let agent = agent_key!("AuthenticatedDurableStreams", "snapshot-rotation-repair");
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let initial = executor
+            .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+            .await?;
+        let url = format!("{}?hold_once=true&load_writer=true", server.url);
+        executor
+            .invoke_and_await_agent(&component, &agent, "open_reader", data_value!(url.clone()))
+            .await?;
+        let snapshot = executor
+            .wait_for_snapshot_after(&worker, initial, SETTLE_TIMEOUT)
+            .await?;
+        let key = IdempotencyKey::fresh();
+        executor
+            .invoke_agent_with_key(&component, &agent, &key, "read_open_reader", data_value!())
+            .await?;
+        server.peer.accepted.notified().await;
+        executor.commit_oplog(&worker.agent_id).await?;
+        secret.revision = secret.revision.next()?;
+        secret.secret_value = Some(SchemaValue::String("snapshot-new-credential".into()));
+        if replace_identity {
+            secret.id = AgentSecretId::new();
+        }
+        secrets.set_agent_secret(secret.clone());
+        let before_restart = secrets.agent_secret_revision_lookups().len();
+        drop(executor);
+        server.peer.release.notify_one();
+        let mut recovery_overrides = overrides;
+        recovery_overrides.configure = Some(Arc::new(|config| {
+            config.oplog.default_snapshotting = SnapshotPolicy::Disabled;
+        }));
+        let executor = start_with_overrides(deps, &context, recovery_overrides.clone()).await?;
+        let mut events = executor.capture_output(&worker).await?;
+        let repaired = executor
+            .invoke_and_await_agent_with_key(
+                &component,
+                &agent,
+                &key,
+                "read_open_reader",
+                data_value!(),
+            )
+            .await;
+        if replace_identity {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Some(event) = events.recv().await {
+                    if let Ok(AgentEvent::SnapshotRecoveryFailed {
+                        snapshot_index,
+                        error,
+                        ..
+                    }) = AgentEvent::try_from(event)
+                        && snapshot_index == snapshot
+                    {
+                        assert!(error.contains("different stream read inputs"), "{error}");
+                        return;
+                    }
+                }
+                panic!("Missing rejection of the snapshot's different secret identity");
+            })
+            .await?;
+        }
+        let repaired = repaired?.into_typed::<Result<Vec<String>, String>>()?;
+        assert_eq!(
+            repaired,
+            Ok(vec![
+                "[7,3]".into(),
+                "9007199254740993".into(),
+                r#"{"a":false}"#.into()
+            ])
+        );
+        assert_eq!(
+            &secrets.agent_secret_revision_lookups()[before_restart..],
+            &[(
+                AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+                AgentSecretReadMode::Historical
+            )],
+            "snapshot load must not fetch; repair uses the pre-snapshot operation descriptor"
+        );
+        assert_eq!(
+            *server.peer.read_authorization.lock().unwrap(),
+            vec![
+                "Bearer snapshot-old-credential",
+                "Bearer snapshot-old-credential",
+            ]
+        );
+        if !replace_identity {
+            secrets.remove_environment_owner(context.default_environment_id);
+            let denied = executor
+                .invoke_and_await_agent(&component, &agent, "read_open_reader", data_value!())
+                .await?
+                .into_typed::<Result<Vec<String>, String>>()?;
+            assert_eq!(
+                denied,
+                Err(
+                    "DurableStreamErrorKind::PermissionDenied: Durable stream access denied".into()
+                )
+            );
+            assert_eq!(
+                secrets.agent_secret_revision_lookups().len(),
+                before_restart + 1
+            );
+            assert_eq!(server.peer.read_authorization.lock().unwrap().len(), 2);
+
+            secrets.set_agent_secret(secret.clone());
+            let before_selection = executor
+                .get_oplog(&worker, OplogIndex::INITIAL)
+                .await?
+                .last()
+                .expect("the completed read has an oplog")
+                .oplog_index;
+            let owners_before = secrets.environment_owner_calls();
+            secrets.fail_next_environment_owner_lookups(1);
+            let fresh_key = IdempotencyKey::fresh();
+            let fresh = executor
+                .invoke_and_await_agent_with_key(
+                    &component,
+                    &agent,
+                    &fresh_key,
+                    "read_open_reader",
+                    data_value!(),
+                )
+                .await?
+                .into_typed::<Result<Vec<String>, String>>()?;
+            assert!(fresh.is_ok(), "{fresh:?}");
+            assert!(secrets.environment_owner_calls() >= owners_before + 2);
+            let suffix: Vec<_> = executor
+                .get_oplog(&worker, OplogIndex::INITIAL)
+                .await?
+                .into_iter()
+                .filter(|entry| entry.oplog_index > before_selection)
+                .collect();
+            let starts: Vec<_> = suffix
+                .iter()
+                .filter_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Start(start)
+                        if start.function_name
+                            == HostFunctionName::GolemAgentDurableStreamReaderRead.to_string() =>
+                    {
+                        Some(entry.oplog_index)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(starts.len(), 1, "selection failure writes no Start");
+            let retry_error = suffix
+                .iter()
+                .find_map(|entry| match &entry.entry {
+                    PublicOplogEntry::Error(_) => Some(entry.oplog_index),
+                    _ => None,
+                })
+                .expect("the injected owner-lookup outage must record a retry error");
+            assert!(
+                retry_error < starts[0],
+                "the outage must occur during selection, before Start, not during send authorization"
+            );
+            assert_eq!(
+                &secrets.agent_secret_revision_lookups()[before_restart + 1..],
+                &[
+                    (
+                        AgentSecretRevisionSelector::Current,
+                        AgentSecretReadMode::Live
+                    ),
+                    (
+                        AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL.next()?),
+                        AgentSecretReadMode::Historical
+                    ),
+                ],
+                "a refused deferred selection must allow a later authorized selection"
+            );
+            assert_eq!(
+                server
+                    .peer
+                    .read_authorization
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap(),
+                "Bearer snapshot-new-credential"
+            );
+
+            secret.revision = secret.revision.next()?;
+            secret.secret_value = Some(SchemaValue::String("snapshot-later-credential".into()));
+            secrets.set_agent_secret(secret);
+            let owners_before = secrets.environment_owner_calls();
+            let fetches_before = secrets.agent_secret_revision_calls();
+            let sends_before = server.peer.read_authorization.lock().unwrap().len();
+            executor.commit_oplog(&worker.agent_id).await?;
+            drop(executor);
+            let executor = start_with_overrides(deps, &context, recovery_overrides).await?;
+            let restored = executor
+                .invoke_and_await_agent(&component, &agent, "open_reader_url", data_value!())
+                .await?
+                .into_typed::<Option<String>>()?;
+            assert_eq!(restored, Some(url));
+            let load_observations = executor
+                .invoke_and_await_agent(
+                    &component,
+                    &agent,
+                    "snapshot_load_observations",
+                    data_value!(),
+                )
+                .await?
+                .into_typed::<Vec<String>>()?;
+            assert_eq!(load_observations, vec!["reader and writer constructed"]);
+            assert_eq!(secrets.environment_owner_calls(), owners_before);
+            assert_eq!(secrets.agent_secret_revision_calls(), fetches_before);
+            assert_eq!(
+                server.peer.read_authorization.lock().unwrap().len(),
+                sends_before
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn snapshot_load_stream_constructors_authorize_only_in_live_manual_updates(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    for (manual_update, deny, replaying_suffix) in [
+        (false, false, true),
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        let server = Server::start(false).await?;
+        let context = TestContext::new(last_unique_id);
+        let secrets = Arc::new(TestEnvironmentStateService::default());
+        secrets.set_agent_secret(AgentSecret {
+            id: AgentSecretId::new(),
+            owner: AgentSecretOwner::Environment,
+            destinations: vec![],
+            environment_id: context.default_environment_id,
+            path: CanonicalAgentSecretPath(vec!["bearer".into()]),
+            revision: AgentSecretRevision::INITIAL,
+            secret_type: SchemaGraph::anonymous(SchemaType::string()),
+            secret_value: Some(SchemaValue::String("snapshot-load-credential".into())),
+        });
+        let overrides = TestExecutorOverrides {
+            environment_state_service: Some(secrets.clone()),
+            configure: Some(Arc::new(move |config| {
+                config.oplog.default_snapshotting = SnapshotPolicy::EveryNInvocation {
+                    count: if replaying_suffix { 2 } else { 1 },
+                };
+            })),
+            ..Default::default()
+        };
+        let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+        let component = executor
+            .component_dep(&context.default_environment_id, fixture)
+            .update_agent_provision_config("AuthenticatedDurableStreams", |config| {
+                if deny {
+                    config.initial_permissions.lower_bound.negative.push(
+                        parse_polymorphic_permission("secret(?env) @ * : reveal : bearer").unwrap(),
+                    );
+                }
+            })
+            .store()
+            .await?;
+        let agent = agent_key!("AuthenticatedDurableStreams", "snapshot-load-authorization");
+        let worker = executor.start_agent(&component.id, agent.clone()).await?;
+        let initial = if replaying_suffix {
+            OplogIndex::INITIAL
+        } else {
+            executor
+                .wait_for_snapshot_after(&worker, OplogIndex::INITIAL, SETTLE_TIMEOUT)
+                .await?
+        };
+        let url = format!(
+            "{}?load_writer=true&load_operations={}",
+            server.url, !manual_update
+        );
+        executor
+            .invoke_and_await_agent(&component, &agent, "open_reader", data_value!(url))
+            .await?;
+        let snapshot = executor
+            .wait_for_snapshot_after(&worker, initial, SETTLE_TIMEOUT)
+            .await?;
+        if replaying_suffix {
+            executor
+                .invoke_and_await_agent(&component, &agent, "open_reader_url", data_value!())
+                .await?;
+            let history = executor.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            assert!(history.iter().any(|entry| {
+                entry.oplog_index > snapshot
+                    && matches!(entry.entry, PublicOplogEntry::AgentInvocationStarted(_))
+            }));
+            assert!(history.iter().all(|entry| {
+                entry.oplog_index <= snapshot
+                    || !matches!(entry.entry, PublicOplogEntry::Snapshot(_))
+            }));
+        }
+        let owners_before = secrets.environment_owner_calls();
+        let fetches_before = secrets.agent_secret_revision_lookups().len();
+        let executor = if manual_update {
+            let target = executor
+                .update_component_with(&component.id, component.revision, None, None, Vec::new())
+                .await?;
+            executor
+                .manual_update_worker(&worker, target.revision, false)
+                .await?;
+            executor
+                .wait_for_component_revision(
+                    &worker,
+                    target.revision,
+                    std::time::Duration::from_secs(30),
+                )
+                .await?;
+            executor
+        } else {
+            drop(executor);
+            start_with_overrides(deps, &context, overrides).await?
+        };
+        let observations = executor
+            .invoke_and_await_agent(
+                &component,
+                &agent,
+                "snapshot_load_observations",
+                data_value!(),
+            )
+            .await?
+            .into_typed::<Vec<String>>()?;
+        assert_eq!(
+            observations.first().map(String::as_str),
+            Some("reader and writer constructed")
+        );
+        if manual_update {
+            assert_eq!(observations.len(), 1);
+            assert_eq!(
+                secrets.environment_owner_calls(),
+                owners_before + 3,
+                "live load admits the config handle, then checks both constructors"
+            );
+            let expected = if deny {
+                vec![]
+            } else {
+                vec![
+                    (
+                        AgentSecretRevisionSelector::Current,
+                        AgentSecretReadMode::Live
+                    );
+                    2
+                ]
+            };
+            assert_eq!(
+                &secrets.agent_secret_revision_lookups()[fetches_before..],
+                &expected
+            );
+        } else {
+            assert_eq!(observations.len(), 3);
+            assert!(
+                observations[1].starts_with("read: Err(")
+                    && observations[1].contains("InvalidRequest"),
+                "{observations:?}"
+            );
+            assert!(
+                observations[2].starts_with("append: Err(")
+                    && observations[2].contains("InvalidRequest"),
+                "{observations:?}"
+            );
+            assert_eq!(
+                secrets.environment_owner_calls(),
+                owners_before + usize::from(!replaying_suffix),
+                "only a live snapshot-only load admits the config handle; recovery constructors never look up ownership"
+            );
+            assert_eq!(
+                secrets.agent_secret_revision_lookups().len(),
+                fetches_before
+            );
+        }
+        assert!(server.peer.read_authorization.lock().unwrap().is_empty());
+        assert!(server.peer.append_authorization.lock().unwrap().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+#[timeout("120s")]
+async fn in_flight_authenticated_append_retains_revision_after_rotation_and_restart(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    _tracing: &Tracing,
+    #[tagged_as("external_durable_streams")] fixture: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let server = Server::start(true).await?;
+    let context = TestContext::new(last_unique_id);
+    let secrets = Arc::new(TestEnvironmentStateService::default());
+    let mut secret = AgentSecret {
+        id: AgentSecretId::new(),
+        owner: AgentSecretOwner::Environment,
+        destinations: vec![],
+        environment_id: context.default_environment_id,
+        path: CanonicalAgentSecretPath(vec!["bearer".into()]),
+        revision: AgentSecretRevision::INITIAL,
+        secret_type: SchemaGraph::anonymous(SchemaType::string()),
+        secret_value: Some(SchemaValue::String("old-stream-credential".into())),
+    };
+    secrets.set_agent_secret(secret.clone());
+    let overrides = TestExecutorOverrides {
+        environment_state_service: Some(secrets.clone()),
+        ..Default::default()
+    };
+    let executor = start_with_overrides(deps, &context, overrides.clone()).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, fixture)
+        .store()
+        .await?;
+    let agent = agent_key!("AuthenticatedDurableStreams", "rotation-repair");
+    let worker = executor.start_agent(&component.id, agent.clone()).await?;
+    let key = IdempotencyKey::fresh();
+    let input = data_value!(server.url.clone());
+    executor
+        .invoke_agent_with_key(&component, &agent, &key, "append", input.clone())
+        .await?;
+    server.peer.accepted.notified().await;
+    executor.commit_oplog(&worker.agent_id).await?;
+    secret.revision = secret.revision.next()?;
+    secret.secret_value = Some(SchemaValue::String("new-stream-credential".into()));
+    secrets.set_agent_secret(secret);
+    let before_restart = secrets.agent_secret_revision_lookups().len();
+    drop(executor);
+    server.peer.release.notify_one();
+    let executor = start_with_overrides(deps, &context, overrides).await?;
+    let repaired = executor
+        .invoke_and_await_agent_with_key(&component, &agent, &key, "append", input.clone())
+        .await?
+        .into_typed::<Result<Option<String>, String>>()?;
+    assert!(repaired.is_ok(), "{repaired:?}");
+    assert_eq!(
+        &secrets.agent_secret_revision_lookups()[before_restart..],
+        &[(
+            AgentSecretRevisionSelector::Fixed(AgentSecretRevision::INITIAL),
+            AgentSecretReadMode::Historical
+        ),],
+        "repair must not select the current revision"
+    );
+    let fresh = executor
+        .invoke_and_await_agent(&component, &agent, "append", input)
+        .await?
+        .into_typed::<Result<Option<String>, String>>()?;
+    assert!(fresh.is_ok(), "{fresh:?}");
+    assert_eq!(
+        *server.peer.append_authorization.lock().unwrap(),
+        vec![
+            "Bearer old-stream-credential",
+            "Bearer old-stream-credential",
+            "Bearer new-stream-credential",
+        ]
+    );
+    assert_eq!(
+        server.peer.effects.lock().unwrap().len(),
+        2,
+        "the repaired append must be deduplicated"
+    );
     Ok(())
 }
 

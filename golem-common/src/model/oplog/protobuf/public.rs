@@ -625,6 +625,14 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::OplogEntry> for PublicOplogEn
                     filesystem_snapshot: value.filesystem_snapshot,
                 }),
             ),
+            oplog_entry::Entry::SecretStandInCreated(value) => {
+                Ok(PublicOplogEntry::SecretStandInCreated(
+                    crate::model::oplog::public_oplog_entry::SecretStandInCreatedParams {
+                        timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
+                        secret: value.secret,
+                    },
+                ))
+            }
             oplog_entry::Entry::SpanClosed(value) => {
                 Ok(PublicOplogEntry::SpanClosed(SpanClosedParams {
                     timestamp: value.timestamp.ok_or("Missing timestamp field")?.into(),
@@ -1400,6 +1408,16 @@ impl TryFrom<PublicOplogEntry> for golem_api_grpc::proto::golem::worker::OplogEn
                         golem_api_grpc::proto::golem::worker::SnapshotConfirmedParameters {
                             timestamp: Some(params.timestamp.into()),
                             filesystem_snapshot: params.filesystem_snapshot,
+                        },
+                    )),
+                }
+            }
+            PublicOplogEntry::SecretStandInCreated(params) => {
+                golem_api_grpc::proto::golem::worker::OplogEntry {
+                    entry: Some(oplog_entry::Entry::SecretStandInCreated(
+                        golem_api_grpc::proto::golem::worker::SecretStandInCreatedParameters {
+                            timestamp: Some(params.timestamp.into()),
+                            secret: params.secret,
                         },
                     )),
                 }
@@ -2373,6 +2391,9 @@ impl TryFrom<PublicOplogEntry> for OplogEnrichmentEntry {
                 timestamp: p.timestamp,
                 filesystem_snapshot: p.filesystem_snapshot.parse()?,
             }),
+            PublicOplogEntry::SecretStandInCreated(_) => {
+                Err("Converting a public secret stand-in to a raw mapping is not supported".into())
+            }
             PublicOplogEntry::SpanClosed(p) => Ok(OplogEntry::SpanClosed {
                 timestamp: p.timestamp,
                 entity_parent_start_index: None,

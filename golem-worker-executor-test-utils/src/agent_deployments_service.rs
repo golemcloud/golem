@@ -15,9 +15,10 @@
 use async_trait::async_trait;
 use golem_common::model::agent::AgentTypeName;
 use golem_common::model::agent_secret::{
-    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevisionSelector,
-    CanonicalAgentSecretPath,
+    AgentSecretId, AgentSecretOwner, AgentSecretReadMode, AgentSecretRevision,
+    AgentSecretRevisionSelector, CanonicalAgentSecretPath,
 };
+use golem_common::model::card::owner::EnvironmentOwnerPattern;
 use golem_common::model::component::{ComponentDto, ComponentId, ComponentRevision};
 use golem_common::model::deployment::DeploymentRevision;
 use golem_common::model::environment::EnvironmentId;
@@ -131,7 +132,12 @@ struct TestToolDeployment {
 
 #[derive(Default)]
 pub struct TestEnvironmentStateService {
+    environment_owners: RwLock<HashMap<EnvironmentId, EnvironmentOwnerPattern>>,
+    environment_owner_calls: AtomicUsize,
+    environment_owner_failures: AtomicUsize,
     agent_secrets: RwLock<HashMap<EnvironmentId, HashMap<CanonicalAgentSecretPath, AgentSecret>>>,
+    agent_secret_history:
+        RwLock<HashMap<(EnvironmentId, AgentSecretId, AgentSecretRevision), AgentSecret>>,
     tool_deployments:
         RwLock<HashMap<(EnvironmentId, ComponentId, ComponentRevision), TestToolDeployment>>,
     agent_secret_revision_calls: AtomicUsize,
@@ -164,7 +170,37 @@ pub struct TestEnvironmentStateService {
 }
 
 impl TestEnvironmentStateService {
+    pub fn set_environment_owner(&self, id: EnvironmentId, owner: EnvironmentOwnerPattern) {
+        self.environment_owners.write().unwrap().insert(id, owner);
+    }
+
+    pub fn remove_environment_owner(&self, id: EnvironmentId) {
+        self.environment_owners.write().unwrap().remove(&id);
+    }
+
+    pub fn fail_next_environment_owner_lookups(&self, count: usize) {
+        self.environment_owner_failures
+            .store(count, Ordering::SeqCst);
+    }
+
+    pub fn environment_owner_calls(&self) -> usize {
+        self.environment_owner_calls.load(Ordering::SeqCst)
+    }
+
     pub fn set_agent_secret(&self, secret: AgentSecret) {
+        self.agent_secret_history.write().unwrap().insert(
+            (secret.environment_id, secret.id, secret.revision),
+            secret.clone(),
+        );
+        self.environment_owners
+            .write()
+            .unwrap()
+            .entry(secret.environment_id)
+            .or_insert_with(|| EnvironmentOwnerPattern::Environment {
+                account: "test@golem".into(),
+                application: "test-app".try_into().unwrap(),
+                environment: "test-env".try_into().unwrap(),
+            });
         self.agent_secrets
             .write()
             .unwrap()
@@ -334,6 +370,30 @@ impl TestEnvironmentStateService {
 
 #[async_trait]
 impl EnvironmentStateService for TestEnvironmentStateService {
+    async fn get_environment_owner(
+        &self,
+        environment_id: EnvironmentId,
+    ) -> Result<Option<EnvironmentOwnerPattern>, WorkerExecutorError> {
+        self.environment_owner_calls.fetch_add(1, Ordering::SeqCst);
+        if self
+            .environment_owner_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(WorkerExecutorError::runtime(
+                "environment owner lookup outage",
+            ));
+        }
+        Ok(self
+            .environment_owners
+            .read()
+            .unwrap()
+            .get(&environment_id)
+            .cloned())
+    }
+
     async fn get_mcp_runtime_credential(
         &self,
         source: &McpImportSource,
@@ -405,21 +465,24 @@ impl EnvironmentStateService for TestEnvironmentStateService {
             .write()
             .unwrap()
             .push((selector, mode));
-        Ok(self
-            .agent_secrets
-            .read()
-            .unwrap()
-            .get(&environment_id)
-            .and_then(|secrets| secrets.get(&path))
-            .filter(|secret| {
-                secret.id == agent_secret_id
-                    && secret.owner == owner
-                    && match selector {
-                        AgentSecretRevisionSelector::Current => true,
-                        AgentSecretRevisionSelector::Fixed(revision) => secret.revision == revision,
-                    }
-            })
-            .cloned())
+        let secret = match selector {
+            AgentSecretRevisionSelector::Current => self
+                .agent_secrets
+                .read()
+                .unwrap()
+                .get(&environment_id)
+                .and_then(|secrets| secrets.get(&path))
+                .cloned(),
+            AgentSecretRevisionSelector::Fixed(revision) => self
+                .agent_secret_history
+                .read()
+                .unwrap()
+                .get(&(environment_id, agent_secret_id, revision))
+                .cloned(),
+        };
+        Ok(secret.filter(|secret| {
+            secret.id == agent_secret_id && secret.owner == owner && secret.path == path
+        }))
     }
 
     async fn get_retry_policies(

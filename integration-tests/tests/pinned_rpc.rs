@@ -259,16 +259,17 @@ impl KeptHandleFixture {
         )
     }
 
-    /// A stale schedule fails the caller's invocation with the worker service's not-found
-    /// error for the child.
+    /// A stale schedule returns the not-found RPC error to the caller. The schedule validates
+    /// its target as trigger does, so a stale handle is a permanent refusal that reaches the
+    /// guest instead of trapping its invocation.
     async fn assert_stale_schedule_fails(&self) -> anyhow::Result<()> {
         let error = self
             .call("kept_agent_rpc_schedule_result", "increment_scalar")
-            .await
-            .expect_err("a stale schedule must fail the caller's invocation");
-        let error = format!("{error:#}");
+            .await?
+            .into_typed::<Result<(), String>>()?
+            .expect_err("a stale schedule must fail");
         assert!(
-            error.contains("Not found: Worker"),
+            error.starts_with("RpcError::NotFound("),
             "stale schedule: {error}"
         );
         Ok(())

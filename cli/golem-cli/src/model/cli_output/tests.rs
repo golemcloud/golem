@@ -1508,6 +1508,7 @@ fn sample_agent_type_schema(
             path: vec!["db".to_string(), "password".to_string()],
             value_type: golem_common::schema::SchemaType::string(),
         }],
+        a2a: None,
     }
 }
 
@@ -1782,78 +1783,111 @@ fn agent_oplog_structured_output_exposes_secret_metadata_without_stdout_bytes() 
     use golem_common::schema::schema_type::SecretSpec;
     use golem_common::schema::{SchemaGraph, SchemaType, SchemaValue, SecretValuePayload};
     use golem_schema::Empty;
+    use golem_schema::schema::schema_value::SecretOwner;
 
     let secret_id = uuid::Uuid::from_u128(1);
-    let request = golem_common::schema::TypedSchemaValue::new(
-        SchemaGraph::anonymous(SchemaType::secret(SecretSpec::default())),
-        SchemaValue::Secret(SecretValuePayload {
-            secret_id,
-            config_key: Some(vec!["database".to_string(), "password".to_string()]),
-            version: 7,
-            resolved_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
-            category: Some("api-key".to_string()),
-        }),
-    );
-    let output = to_structured_output_value(crate::model::agent::oplog::AgentOplogEntryView {
-        index: 12,
-        attribution: PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
-            invocation: PublicEntityInvocation {
-                entity: PublicAgentEntity {
-                    kind: PublicAgentEntityKind::Tool,
-                    name: "filesystem".to_string(),
-                },
-                start_index: OplogIndex::from_u64(11),
-                call_mode: PublicEntityCallMode::Synchronous,
-                operation: Some(PublicEntityInvocationOperation::Tool(
-                    PublicToolInvocationOperation {
-                        command_path: vec!["files".to_string(), "lookup".to_string()],
-                        has_stdin: false,
-                        has_stdout: true,
-                        has_stderr: false,
-                        declares_stdout: true,
-                        declares_stderr: false,
-                    },
-                )),
+    let environment_id = uuid::Uuid::from_u128(2);
+    let agent_id = uuid::Uuid::from_u128(3);
+    let fingerprint = uuid::Uuid::from_u128(4);
+    for (owner, expected_owner) in [
+        (SecretOwner::Environment, json!({ "kind": "environment" })),
+        (
+            SecretOwner::Agent {
+                agent_id,
+                fingerprint,
             },
-            ancestors: Vec::new(),
-        }),
-        entry: PublicOplogEntry::Start(StartParams {
-            timestamp: Timestamp::from(0),
-            parent_start_index: None,
-            function_name: "golem::entity::invoke".to_string(),
-            invocation_id: None,
-            observational_owner: None,
-            request: Some(request),
-            durable_function_type: PublicDurableFunctionType::WriteLocal(Empty {}),
-            span_started: None,
-            denial: None,
+            json!({ "kind": "agent", "agentId": agent_id, "fingerprint": fingerprint }),
+        ),
+        (
+            SecretOwner::Tool {
+                tool_name: "audit".into(),
+            },
+            json!({ "kind": "tool", "toolName": "audit" }),
+        ),
+    ] {
+        let request = golem_common::schema::TypedSchemaValue::new(
+            SchemaGraph::anonymous(SchemaType::secret(SecretSpec::default())),
+            SchemaValue::Secret(SecretValuePayload {
+                secret_id,
+                environment_id: environment_id.into(),
+                owner,
+                config_key: Some(vec!["database".to_string(), "password".to_string()]),
+                resolved_at: JiffTimestamp::new(1_700_000_000, 0).unwrap(),
+                category: Some("api-key".to_string()),
+            }),
+        );
+        let output = to_structured_output_value(crate::model::agent::oplog::AgentOplogEntryView {
+            index: 12,
+            attribution: PublicOplogEntryAttribution::entity(PublicEntityInvocationContext {
+                invocation: PublicEntityInvocation {
+                    entity: PublicAgentEntity {
+                        kind: PublicAgentEntityKind::Tool,
+                        name: "filesystem".to_string(),
+                    },
+                    start_index: OplogIndex::from_u64(11),
+                    call_mode: PublicEntityCallMode::Synchronous,
+                    operation: Some(PublicEntityInvocationOperation::Tool(
+                        PublicToolInvocationOperation {
+                            command_path: vec!["files".to_string(), "lookup".to_string()],
+                            has_stdin: false,
+                            has_stdout: true,
+                            has_stderr: false,
+                            declares_stdout: true,
+                            declares_stderr: false,
+                        },
+                    )),
+                },
+                ancestors: Vec::new(),
+            }),
+            entry: PublicOplogEntry::Start(StartParams {
+                timestamp: Timestamp::from(0),
+                parent_start_index: None,
+                function_name: "golem::entity::invoke".to_string(),
+                invocation_id: None,
+                observational_owner: None,
+                request: Some(request),
+                durable_function_type: PublicDurableFunctionType::WriteLocal(Empty {}),
+                span_started: None,
+                denial: None,
+            })
+            .into(),
         })
-        .into(),
-    })
-    .expect("agent.oplog should serialize");
+        .expect("agent.oplog should serialize");
 
-    let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;
-    assert!(
-        validator.is_valid(&output),
-        "schema rejected agent.oplog secret metadata: {:?}",
-        validator
-            .iter_errors(&output)
-            .map(|error| error.to_string())
-            .collect::<Vec<_>>()
-    );
+        let validator = &*COMMAND_OUTPUT_SCHEMA_VALIDATOR;
+        assert!(
+            validator.is_valid(&output),
+            "schema rejected agent.oplog secret metadata: {:?}",
+            validator
+                .iter_errors(&output)
+                .map(|error| error.to_string())
+                .collect::<Vec<_>>()
+        );
 
-    let metadata = &output["entry"]["request"]["value"]["value"];
-    assert_eq!(metadata["secretId"], json!(secret_id));
-    assert_eq!(metadata["configKey"], json!(["database", "password"]));
-    assert_eq!(metadata["version"], json!(7));
-    assert_eq!(metadata["resolvedAt"], json!("2023-11-14T22:13:20Z"));
-    assert_eq!(metadata["category"], json!("api-key"));
-    assert!(metadata.get("secretValue").is_none());
+        let metadata = &output["entry"]["request"]["value"]["value"];
+        assert_eq!(metadata["secretId"], json!(secret_id));
+        assert_eq!(metadata["environmentId"], json!({ "uuid": environment_id }));
+        assert_eq!(metadata["owner"], expected_owner);
+        assert_eq!(metadata["configKey"], json!(["database", "password"]));
+        assert!(metadata.get("version").is_none());
+        assert_eq!(metadata["resolvedAt"], json!("2023-11-14T22:13:20Z"));
+        assert_eq!(metadata["category"], json!("api-key"));
+        assert!(metadata.get("secretValue").is_none());
 
-    let operation = &output["attribution"]["invocation"]["operation"];
-    assert_eq!(operation["hasStdout"], json!(true));
-    assert_eq!(operation["declaresStdout"], json!(true));
-    assert!(operation.get("stdout").is_none());
+        let operation = &output["attribution"]["invocation"]["operation"];
+        assert_eq!(operation["hasStdout"], json!(true));
+        assert_eq!(operation["declaresStdout"], json!(true));
+        assert!(operation.get("stdout").is_none());
+
+        for required in ["environmentId", "owner"] {
+            let mut missing_identity = output.clone();
+            missing_identity["entry"]["request"]["value"]["value"]
+                .as_object_mut()
+                .unwrap()
+                .remove(required);
+            assert!(!validator.is_valid(&missing_identity));
+        }
+    }
 }
 
 #[test]
@@ -3598,6 +3632,10 @@ fn sample_public_oplog_entries() -> Vec<golem_common::model::oplog::PublicOplogE
             sending_up_to: OplogIndex::from_u64(21),
             last_batch_start: OplogIndex::from_u64(19),
         }),
+        PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+            timestamp: timestamp(),
+            secret: "‹secret service.token›".to_string(),
+        }),
         PublicOplogEntry::SetRetryPolicy(SetRetryPolicyParams {
             timestamp: timestamp(),
             invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(1), 2)),
@@ -3854,6 +3892,7 @@ fn arb_agent_type() -> BoxedStrategy<golem_common::schema::agent::AgentTypeSchem
                     http_mount,
                     snapshotting,
                     config,
+                    a2a: None,
                 }
             },
         )

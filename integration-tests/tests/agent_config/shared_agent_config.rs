@@ -14,20 +14,26 @@
 
 use super::context::{TestContext, default_secrets, echoed_config};
 use crate::Tracing;
+use anyhow::anyhow;
 use golem_client::api::RegistryServiceClient;
-use golem_client::model::AgentSecretCreation;
-use golem_common::agent_key;
+use golem_client::model::{AgentSecretCreation, AgentSecretUpdate};
 use golem_common::model::agent_secret::AgentSecretPath;
 use golem_common::model::api::error_code;
 use golem_common::model::deployment::DeploymentAgentSecretDefault;
-use golem_common::schema::{SchemaGraph, SchemaType};
-use golem_test_framework::config::EnvBasedTestDependencies;
+use golem_common::model::oplog::payload::HostResponseSecretRevealed;
+use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
+use golem_common::model::optional_field_update::OptionalFieldUpdate;
+use golem_common::model::{AgentStatus, PromiseId};
+use golem_common::schema::{ExternalSchemaValue, FromSchema, SchemaGraph, SchemaType, SchemaValue};
+use golem_common::{agent_key, data_value};
+use golem_test_framework::config::{EnvBasedTestDependencies, TestDependencies};
 use golem_test_framework::dsl::{TestDsl, TestDslExtended};
 use integration_tests::api_error::assert_api_error;
 use integration_tests::registry::ManualDeployEnv;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 use test_r::{define_matrix_dimension, inherit_test_dep, test, timeout};
 
 inherit_test_dep!(Tracing);
@@ -42,6 +48,132 @@ inherit_test_dep!(
 );
 
 define_matrix_dimension!(lang: Arc<dyn TestContext> -> "ts", "rust");
+
+#[test]
+#[tracing::instrument]
+#[timeout("8m")]
+async fn one_held_secret_observes_registry_rotation_and_replays_both_revisions(
+    deps: &EnvBasedTestDependencies,
+    #[tagged_as("rust")] ctx: &Arc<dyn TestContext>,
+) -> anyhow::Result<()> {
+    let user = deps.user().await?.with_auto_deploy(false);
+    let (_, env) = user.app_and_env().await?;
+    let client = deps.registry_service().client(&user.token).await;
+    let component = user
+        .component(&env.id, ctx.test_component_file())
+        .name(ctx.test_component_name())
+        .store()
+        .await?;
+    let path = vec!["secretPath".to_string()];
+    user.deploy_environment_with(env.id, |deployment| {
+        deployment.agent_secret_defaults = vec![DeploymentAgentSecretDefault {
+            path: AgentSecretPath(path.clone()),
+            secret_value: json!("registry-before-rotation"),
+        }];
+    })
+    .await?;
+    let agent = agent_key!("SecretHandleAgent", "registry-rotation");
+    let worker = user.start_agent(&component.id, agent.clone()).await?;
+    let release = user
+        .invoke_and_await_agent(
+            &component,
+            &agent,
+            "disguise_cancellation_promise",
+            data_value!(),
+        )
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow!("expected rotation gate"))?;
+    let release = PromiseId::from_value(&release).map_err(|error| anyhow!("{error}"))?;
+    let invocation = {
+        let user = user.clone();
+        let component = component.clone();
+        let agent = agent.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            user.invoke_and_await_agent(
+                &component,
+                &agent,
+                "reveal_across_rotation",
+                data_value!(release),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let history = user.get_oplog(&worker, OplogIndex::INITIAL).await?;
+            if history.iter().any(|entry| match &entry.entry {
+                PublicOplogEntry::End(end) => end
+                    .response
+                    .as_ref()
+                    .and_then(|response| {
+                        HostResponseSecretRevealed::from_value(response.value()).ok()
+                    })
+                    .is_some_and(|response| response.result.is_ok()),
+                _ => false,
+            }) {
+                break anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    user.wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(30))
+        .await?;
+    let secrets = client.list_environment_agent_secrets(&env.id.0).await?;
+    let secret = secrets
+        .values
+        .iter()
+        .find(|secret| secret.path.0 == path)
+        .expect("environment secret");
+    client
+        .update_agent_secret(
+            &secret.id.0,
+            &AgentSecretUpdate {
+                destinations: None,
+                current_revision: secret.revision,
+                secret_value: OptionalFieldUpdate::Set(
+                    ExternalSchemaValue::try_from(SchemaValue::String(
+                        "registry-after-rotation".into(),
+                    ))
+                    .map_err(anyhow::Error::msg)?,
+                ),
+            },
+        )
+        .await?;
+    // Reconstruct while the invocation still holds its handle. Its first reveal
+    // must replay historically; its second reveal must select the new revision.
+    user.simulated_crash(&worker).await?;
+    user.wait_for_status(&worker, AgentStatus::Suspended, Duration::from_secs(30))
+        .await?;
+    user.complete_promise(&worker.environment_id, &release, vec![1])
+        .await?;
+    let result = invocation
+        .await??
+        .into_return_value()
+        .ok_or_else(|| anyhow!("expected rotation result"))?;
+    let result =
+        Vec::<Result<String, String>>::from_value(&result).map_err(|error| anyhow!("{error}"))?;
+    assert_eq!(
+        result,
+        vec![
+            Ok("registry-before-rotation".into()),
+            Ok("registry-after-rotation".into())
+        ]
+    );
+    user.simulated_crash(&worker).await?;
+    let fresh = user
+        .invoke_and_await_agent(&component, &agent, "reveal_secret_result", data_value!())
+        .await?
+        .into_return_value()
+        .ok_or_else(|| anyhow!("expected current secret"))?;
+    assert_eq!(
+        Result::<String, String>::from_value(&fresh).map_err(|error| anyhow!("{error}"))?,
+        Ok("registry-after-rotation".into())
+    );
+    Ok(())
+}
 
 #[test]
 #[tracing::instrument]

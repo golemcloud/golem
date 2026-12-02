@@ -17,7 +17,7 @@ use golem_common::model::http_api_deployment::{
 };
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_test_framework::config::EnvBasedTestDependencies;
-use golem_test_framework::dsl::{TestDsl, poll_until, within};
+use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::model::IFSEntry;
 use golem_test_framework::oplog::OplogView;
 use integration_tests::agents::{agent_type_id, create_agent, derive_keyed_agent_id};
@@ -33,13 +33,8 @@ inherit_test_dep!(EnvBasedTestDependencies);
 const LARGE_FILE_SIZE: usize = 32 * 1024 * 1024;
 /// The request timeout of the HTTP/2 client that reads `large.bin`.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the mutation may take to reach the oplog as a pending invocation.
-const ADMISSION_DEADLINE: Duration = Duration::from_secs(10);
-/// How long the held response must keep the mutation from completing.
-const HELD_WINDOW: Duration = Duration::from_millis(200);
-/// How long the mutation may take after the response is released.
+/// How long the mutation may take while a response of the same agent is held.
 const MUTATION_DEADLINE: Duration = Duration::from_secs(20);
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 fn large_file_contents() -> Vec<u8> {
     let mut contents = vec![0; LARGE_FILE_SIZE];
@@ -689,7 +684,7 @@ async fn mounted_live_files_of_a_missing_or_deleted_agent_are_not_found_and_crea
 
 #[test]
 #[timeout("180s")]
-async fn mounted_live_stream_completion_and_disconnect_release_mutation(
+async fn mounted_live_stream_does_not_block_mutation(
     deps: &EnvBasedTestDependencies,
 ) -> anyhow::Result<()> {
     let context = context(deps).await?;
@@ -728,59 +723,30 @@ async fn mounted_live_stream_completion_and_disconnect_release_mutation(
         let first = response.chunk().await?.unwrap();
         assert_eq!(first.as_ref(), &expected[..first.len()]);
         let parsed = agent_key!("LiveFiles", name.as_str());
-        let mut mutation = Box::pin(context.user.invoke_and_await_agent(
-            &component,
-            &parsed,
-            "replace",
-            data_value!("/public/large.bin", b"after".to_vec()),
-        ));
-        let (context_ref, name_ref) = (&context, name.as_str());
-        tokio::select! {
-            result = &mut mutation => panic!("mutation passed an active file read: {result:?}"),
-            admitted = within(
-                ADMISSION_DEADLINE,
-                "the mutation to wait as a pending invocation",
-                poll_until(
-                    ADMISSION_DEADLINE,
-                    POLL_INTERVAL,
-                    "the mutation to wait as a pending invocation",
-                    || async move {
-                        let oplog = context_ref
-                            .user
-                            .get_oplog(&agent(context_ref, name_ref).await?, OplogIndex::INITIAL)
-                            .await?;
-                        let pending = oplog.iter().any(|entry| matches!(&entry.entry,
-                            PublicOplogEntry::PendingAgentInvocation(pending)
-                                if matches!(pending.invocation, PublicAgentInvocation::AgentMethodInvocation(_))));
-                        Ok(if pending {
-                            Ok(())
-                        } else {
-                            Err(format!("{} oplog entries, none pending", oplog.len()))
-                        })
-                    },
-                ),
-            ) => admitted??,
-        }
-        let early_mutation = tokio::time::timeout(HELD_WINDOW, &mut mutation).await;
+        // A file read runs beside the agent's invocations, so a mutation does not wait for a
+        // response that is still being read.
         assert!(
-            early_mutation.is_err(),
-            "mutation completed while the response was held (disconnect={disconnect}): {early_mutation:?}"
+            tokio::time::timeout(
+                MUTATION_DEADLINE,
+                context.user.invoke_and_await_agent(
+                    &component,
+                    &parsed,
+                    "replace",
+                    data_value!("/public/large.bin", b"after".to_vec()),
+                ),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!(
+                "the mutation waited for the held response (disconnect={disconnect})"
+            ))??
+            .into_typed::<bool>()?
         );
+        // The held response reads the file as it is, so its rest is not checked.
         if disconnect {
             drop(response);
         } else {
-            let mut offset = first.len();
-            while let Some(chunk) = response.chunk().await? {
-                assert_eq!(chunk.as_ref(), &expected[offset..offset + chunk.len()]);
-                offset += chunk.len();
-            }
-            assert_eq!(offset, LARGE_FILE_SIZE);
+            while let Ok(Some(_)) = response.chunk().await {}
         }
-        assert!(
-            tokio::time::timeout(MUTATION_DEADLINE, mutation)
-                .await??
-                .into_typed::<bool>()?
-        );
         let response = client.get(url).send().await?;
         assert_eq!(response.bytes().await?, b"after".as_slice());
         assert_eq!(

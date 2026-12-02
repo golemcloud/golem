@@ -781,6 +781,7 @@ mod constructor_probe {
             http_mount: None,
             snapshotting: Snapshotting::Disabled,
             config: vec![],
+            a2a: None,
         }
     }
 

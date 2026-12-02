@@ -74,9 +74,8 @@ type SecretMetadata struct {
 	// Config-key path the secret resolved from, when applicable.
 	// `none` for secrets returned in tool-result position.
 	ConfigKey witTypes.Option[[]string]
-	// Pinned version captured at resolve-time. `none` for
-	// dynamic-origin secrets (e.g. returned from a tool that
-	// didn't itself have a versioned source).
+	// `none` for current-revision handles. Each reveal or new stream
+	// selects its own revision without changing the handle's metadata.
 	Version witTypes.Option[SecretVersion]
 	// Time of resolution.
 	ResolvedAt wasi_clocks_0_3_0_system_clock.Instant
@@ -86,13 +85,26 @@ type SecretMetadata struct {
 }
 
 const (
+	EgressAuthErrorUnsupportedInvocation uint8 = 0
+	EgressAuthErrorUnsupportedOwner      uint8 = 1
+	EgressAuthErrorInvalidHandle         uint8 = 2
+	EgressAuthErrorHoldDenied            uint8 = 3
+	EgressAuthErrorNetworkDenied         uint8 = 4
+	EgressAuthErrorUnavailable           uint8 = 5
+	EgressAuthErrorDestinationRejected   uint8 = 6
+	EgressAuthErrorStandInUnavailable    uint8 = 7
+)
+
+// Bounded, value-free causes of a refused secret egress operation.
+type EgressAuthError = uint8
+
+const (
+	// Secret egress failed without exposing a value or a stand-in.
+	SecretErrorEgressAuth uint8 = 0
 	// The secret was bound but its current resolution failed
 	// (e.g., the secret-store entry was deleted between binding
 	// and reveal, or the network to the store is partitioned).
-	SecretErrorUnavailable uint8 = 0
-	// The secret was version-pinned and the pinned version no
-	// longer exists (administratively destroyed).
-	SecretErrorVersionNotFound uint8 = 1
+	SecretErrorUnavailable uint8 = 1
 	// Internal runtime error (carries an opaque message; never
 	// includes plaintext).
 	SecretErrorInternal uint8 = 2
@@ -108,17 +120,17 @@ func (self SecretError) Tag() uint8 {
 	return self.tag
 }
 
+func (self SecretError) EgressAuth() EgressAuthError {
+	if self.tag != SecretErrorEgressAuth {
+		panic("tag mismatch")
+	}
+	return self.value.(EgressAuthError)
+}
 func (self SecretError) Unavailable() string {
 	if self.tag != SecretErrorUnavailable {
 		panic("tag mismatch")
 	}
 	return self.value.(string)
-}
-func (self SecretError) VersionNotFound() SecretVersion {
-	if self.tag != SecretErrorVersionNotFound {
-		panic("tag mismatch")
-	}
-	return self.value.(SecretVersion)
 }
 func (self SecretError) Internal() string {
 	if self.tag != SecretErrorInternal {
@@ -127,11 +139,11 @@ func (self SecretError) Internal() string {
 	return self.value.(string)
 }
 
+func MakeSecretErrorEgressAuth(value EgressAuthError) SecretError {
+	return SecretError{SecretErrorEgressAuth, value}
+}
 func MakeSecretErrorUnavailable(value string) SecretError {
 	return SecretError{SecretErrorUnavailable, value}
-}
-func MakeSecretErrorVersionNotFound(value SecretVersion) SecretError {
-	return SecretError{SecretErrorVersionNotFound, value}
 }
 func MakeSecretErrorInternal(value string) SecretError {
 	return SecretError{SecretErrorInternal, value}
@@ -146,7 +158,7 @@ func Id(s *golem_core_types.Secret) SecretId {
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (2 * 4), 4))
 	wasm_import_id((s).Handle(), returnArea)
-	result := wasm_lift_1_t979(unsafe.Add(unsafe.Pointer(returnArea), 0))
+	result := wasm_lift_1_t985(unsafe.Add(unsafe.Pointer(returnArea), 0))
 	result0 := result
 	return result0
 
@@ -161,21 +173,21 @@ func Metadata(s *golem_core_types.Secret) SecretMetadata {
 
 	returnArea := uintptr(witRuntime.Allocate(pinner, (24 + 8*4), 8))
 	wasm_import_metadata((s).Handle(), returnArea)
-	result := wasm_lift_1_t985(unsafe.Add(unsafe.Pointer(returnArea), 0))
+	result := wasm_lift_1_t991(unsafe.Add(unsafe.Pointer(returnArea), 0))
 	result0 := result
 	return result0
 
 }
 
 //go:noinline
-func wasm_lift_1_t979(src unsafe.Pointer) SecretId {
+func wasm_lift_1_t985(src unsafe.Pointer) SecretId {
 	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
 
 	return SecretId{Bytes: value0}
 }
 
 //go:noinline
-func wasm_lift_1_t985(src unsafe.Pointer) SecretMetadata {
+func wasm_lift_1_t991(src unsafe.Pointer) SecretMetadata {
 	var option witTypes.Option[[]string]
 	switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))) {
 	case 0:
@@ -200,7 +212,7 @@ func wasm_lift_1_t985(src unsafe.Pointer) SecretMetadata {
 
 		option2 = witTypes.None[SecretVersion]()
 	case 1:
-		result1 := wasm_lift_1_t980(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
+		result1 := wasm_lift_1_t986(unsafe.Add(unsafe.Pointer(src), (4 * 4)))
 
 		option2 = witTypes.Some[SecretVersion](result1)
 	default:
@@ -224,7 +236,7 @@ func wasm_lift_1_t985(src unsafe.Pointer) SecretMetadata {
 }
 
 //go:noinline
-func wasm_lift_1_t980(src unsafe.Pointer) SecretVersion {
+func wasm_lift_1_t986(src unsafe.Pointer) SecretVersion {
 	value0 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(src), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(src), 4)))
 
 	return SecretVersion{Bytes: value0}

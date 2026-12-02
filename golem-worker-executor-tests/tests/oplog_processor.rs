@@ -49,6 +49,7 @@ use golem_worker_executor_test_utils::{
     test_component,
 };
 use std::sync::Arc;
+use std::time::Duration;
 use test_r::{inherit_test_dep, test, test_dep, timeout};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use uuid::Uuid;
@@ -56,6 +57,10 @@ use uuid::Uuid;
 inherit_test_dep!(Tracing);
 inherit_test_dep!(LastUniqueId);
 inherit_test_dep!(WorkerExecutorTestDependencies);
+inherit_test_dep!(
+    #[tagged_as("agent_sdk_rust")]
+    PrecompiledComponent
+);
 inherit_test_dep!(
     #[tagged_as("host_api_tests")]
     PrecompiledComponent
@@ -209,6 +214,303 @@ fn assert_execution_count(entries: &[OplogEntry], key: &InvocationId, count: usi
             .count(),
         count
     );
+}
+
+#[test]
+#[timeout("3m")]
+async fn processor_foreign_secret_results_require_cards_including_mixed_batches(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_sdk_rust")] provider_component: &PrecompiledComponent,
+    #[tagged_as("processor_component")] processor_component: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    use crate::scope_cards::{ScopeCardAuthority, ScopeCardService, configure_scope_card_root};
+    use golem_common::model::agent_secret::{
+        AgentSecretId, AgentSecretOwner, AgentSecretRevision, CanonicalAgentSecretPath,
+    };
+    use golem_common::model::card::owner::EnvironmentOwnerPattern;
+    use golem_common::model::card::{StoredCard, parse_polymorphic_permission};
+    use golem_common::model::component_metadata::ComponentProvisionConfig;
+    use golem_common::model::environment::EnvironmentId;
+    use golem_common::model::oplog::PublicOplogEntry;
+    use golem_common::schema::{
+        NamedFieldType, SchemaGraph, SchemaType, SchemaValue, SecretValuePayload, TypedSchemaValue,
+    };
+    use golem_service_base::model::agent_secret::AgentSecret;
+    use golem_worker_executor_test_utils::agent_deployments_service::TestEnvironmentStateService;
+
+    let context = TestContext::new(last_unique_id);
+    let foreign = EnvironmentId::new();
+    let local_secret_id = AgentSecretId::new();
+    let foreign_secret_id = AgentSecretId::new();
+    let environments = Arc::new(TestEnvironmentStateService::default());
+    let authority = Arc::new(ScopeCardAuthority::default());
+    for (id, name, value) in [
+        (context.default_environment_id, "test-env", "local-value"),
+        (foreign, "foreign-env", "foreign-value"),
+    ] {
+        environments.set_agent_secret(AgentSecret {
+            id: if id == foreign {
+                foreign_secret_id
+            } else {
+                local_secret_id
+            },
+            environment_id: id,
+            owner: AgentSecretOwner::Environment,
+            path: CanonicalAgentSecretPath(vec!["secretPath".into()]),
+            revision: AgentSecretRevision::INITIAL,
+            destinations: vec![],
+            secret_type: SchemaGraph::anonymous(SchemaType::string()),
+            secret_value: Some(SchemaValue::String(value.into())),
+        });
+        environments.set_environment_owner(
+            id,
+            EnvironmentOwnerPattern::Environment {
+                account: "test@golem".into(),
+                application: "test-app".try_into().unwrap(),
+                environment: name.try_into().unwrap(),
+            },
+        );
+    }
+    let executor = start_with_overrides(
+        deps,
+        &context,
+        TestExecutorOverrides {
+            create_card_service: Some(Arc::new({
+                let authority = authority.clone();
+                move || {
+                    Arc::new(ScopeCardService {
+                        authority: authority.clone(),
+                    })
+                }
+            })),
+            environment_state_service: Some(environments.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let foreign_grant = parse_polymorphic_permission(
+        "secret(test@golem/test-app/foreign-env) @ * : * : secretPath",
+    )?;
+    let mut providers = Vec::new();
+    let mut provider_bindings = Vec::new();
+    for (environment, name) in [
+        (context.default_environment_id, "local"),
+        (foreign, "foreign"),
+    ] {
+        let component = executor
+            .component_dep(&context.default_environment_id, provider_component)
+            .unique()
+            .update_agent_provision_config("SecretHandleAgent", |config| {
+                config.initial_permissions.lower_bound.positive.extend([
+                    foreign_grant.clone(),
+                    parse_polymorphic_permission(
+                        "secret(test@golem/test-app/test-env) @ * : hold : secretPath",
+                    )
+                    .unwrap(),
+                ]);
+            })
+            .store()
+            .await?;
+        let key = agent_key!("SecretHandleAgent", name);
+        if providers.is_empty() {
+            configure_scope_card_root(&authority, &component, &key)?;
+        } else {
+            authority.add_card(StoredCard::Polymorphic(
+                component.metadata.agent_type_provision_configs[&key.agent_type]
+                    .initial_permissions
+                    .clone(),
+            ));
+        }
+        let id = executor.start_agent(&component.id, key.clone()).await?;
+        executor
+            .wait_for_status(&id, AgentStatus::Idle, Duration::from_secs(20))
+            .await?;
+        provider_bindings.push((component, key, environment));
+        providers.push(id);
+    }
+    let metadata = executor.get_worker_metadata(&providers[0]).await?;
+    let first_entry = executor
+        .stored_oplog(&providers[0].agent_id)
+        .await
+        .into_iter()
+        .next()
+        .unwrap();
+    let (tx, mut callbacks) = tokio::sync::mpsc::unbounded_channel();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let callback_url = format!("http://{}/batch", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/batch",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send(body).unwrap();
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+    let _server_guard = tokio_util::task::AbortOnDropHandle::new(server);
+    for (selection, grant, local_grant, expected) in [
+        (vec![0], false, false, Some(vec!["local-value"])),
+        (vec![1], false, false, None),
+        (vec![1], true, false, Some(vec!["foreign-value"])),
+        (vec![0, 1], false, false, None),
+        (vec![0, 1], true, false, None),
+        (
+            vec![0, 1],
+            true,
+            true,
+            Some(vec!["foreign-value", "local-value"]),
+        ),
+    ] {
+        // Returning a handle transfers its resource, so each RPC needs a fresh admitted handle.
+        for &index in &selection {
+            let (component, key, environment) = &provider_bindings[index];
+            executor
+                .invoke_and_await_agent(
+                    component,
+                    key,
+                    "set_secret",
+                    TypedSchemaValue::new(
+                        SchemaGraph::anonymous(SchemaType::record(vec![NamedFieldType {
+                            name: "secret".into(),
+                            body: SchemaType::secret(Default::default()),
+                            metadata: Default::default(),
+                        }])),
+                        SchemaValue::Record {
+                            fields: vec![SchemaValue::Secret(SecretValuePayload {
+                                secret_id: if *environment == foreign {
+                                    foreign_secret_id.0
+                                } else {
+                                    local_secret_id.0
+                                },
+                                environment_id: environment.0.into(),
+                                owner: golem_common::schema::schema_value::SecretOwner::Environment,
+                                config_key: Some(vec!["secretPath".into()]),
+                                resolved_at: jiff::Timestamp::UNIX_EPOCH,
+                                category: None,
+                            })],
+                        },
+                    ),
+                )
+                .await?;
+        }
+        let processor = executor
+            .component_dep(&context.default_environment_id, processor_component)
+            .unique()
+            .store()
+            .await?;
+        let target = OwnedAgentId::new(context.default_environment_id, &AgentId::random_reserved());
+        assert!(executor.get_worker_metadata(&target).await.is_err());
+        assert!(executor.active_agent(&target).await.is_none());
+        assert!(executor.stored_oplog(&target.agent_id).await.is_empty());
+        let mut config = ComponentProvisionConfig::default();
+        config
+            .initial_permissions
+            .lower_positive
+            .push(parse_polymorphic_permission(
+                "agent(?env/*/*) @ * : invoke : *",
+            )?);
+        if grant {
+            config
+                .initial_permissions
+                .lower_positive
+                .push(foreign_grant.clone());
+        }
+        if local_grant {
+            config
+                .initial_permissions
+                .lower_positive
+                .push(parse_polymorphic_permission(
+                    "secret(?env) @ * : * : secretPath",
+                )?);
+        }
+        authority.add_card(StoredCard::Polymorphic(config.initial_permissions.clone()));
+        deps.component_writer
+            .set_component_provision_config(&processor.id, processor.revision, config)
+            .await?;
+        let mut executions_before = Vec::new();
+        for provider in &providers {
+            executions_before.push(executor.get_oplog(provider, OplogIndex::INITIAL).await?.iter().filter(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(parameters) if parameters.method_name.as_deref() == Some("secret_handles"))
+            }).count());
+        }
+        let fetches = environments.agent_secret_revision_calls();
+        deliver(
+            &executor,
+            ProcessOplogEntriesRequest {
+                agent_id: Some(target.agent_id.into()),
+                component_id: Some(processor.id.into()),
+                environment_id: Some(context.default_environment_id.into()),
+                component_revision: processor.revision.into(),
+                idempotency_key: Some(InvocationId(Uuid::new_v4()).into()),
+                account_id: Some(context.account_id.into()),
+                config: [
+                    ("callback-url".into(), callback_url.clone()),
+                    (
+                        "secret-provider".into(),
+                        selection
+                            .iter()
+                            .map(|&index| providers[index].agent_id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    ),
+                ]
+                .into(),
+                metadata: Some(metadata.clone().try_into().map_err(anyhow::Error::msg)?),
+                first_entry_index: 1,
+                entries: vec![first_entry.clone().try_into().map_err(anyhow::Error::msg)?],
+                auth_ctx: Some(AuthCtx::system().into()),
+                caller: Some(callers::anonymous().into()),
+            },
+        )
+        .await?;
+        let callback = tokio::time::timeout(Duration::from_secs(30), callbacks.recv())
+            .await?
+            .unwrap();
+        for &index in &selection {
+            let executions_after = executor.get_oplog(&providers[index], OplogIndex::INITIAL).await?.iter().filter(|entry| {
+                matches!(&entry.entry, PublicOplogEntry::AgentInvocationFinished(parameters) if parameters.method_name.as_deref() == Some("secret_handles"))
+            }).count();
+            assert_eq!(
+                executions_after,
+                executions_before[index] + 1,
+                "provider RPC must execute, including when admitting its secret result is denied: {callback}"
+            );
+        }
+        if let Some(expected) = expected {
+            assert_eq!(
+                callback["secret_probe"],
+                serde_json::json!({"Ok": expected})
+            );
+        } else {
+            let error = callback["secret_probe"]["Err"]
+                .as_str()
+                .expect("denied result");
+            assert!(
+                error.contains("Denied") && error.contains("permission denied"),
+                "wrong denial: {error}"
+            );
+            assert_eq!(
+                environments.agent_secret_revision_calls(),
+                fetches,
+                "denied foreign batch fetched material"
+            );
+        }
+        println!(
+            "processor secret admission: providers={selection:?}, foreign_grant={grant}, local_grant={local_grant}, denied={}, material_fetches={}",
+            callback["secret_probe"]["Err"].is_string(),
+            environments.agent_secret_revision_calls() - fetches,
+        );
+    }
+    Ok(())
 }
 
 #[test]

@@ -2554,8 +2554,9 @@ async fn builtin_git_remote_secrets_redirects_and_discovery(
     let secret = SchemaValue::Option {
         inner: Some(Box::new(SchemaValue::Secret(SecretValuePayload {
             secret_id: secret_id.0,
+            environment_id: harness.context.default_environment_id.0.into(),
+            owner: golem_schema::schema::schema_value::SecretOwner::Environment,
             config_key: Some(secret_path),
-            version: 0,
             resolved_at: jiff::Timestamp::now(),
             category: None,
         }))),

@@ -361,6 +361,12 @@ async fn start_secret_tool_owner(
     let caller_component = executor
         .component_dep(&context.default_environment_id, caller)
         .update_agent_provision_config("ToolStreamingCaller", |config| {
+            config.initial_permissions.lower_bound.negative.push(
+                parse_polymorphic_permission(
+                    "secret(test@golem/renamed-app/renamed-env) @ * : hold : nativeSecret",
+                )
+                .unwrap(),
+            );
             if denied {
                 config.initial_permissions.lower_bound.negative.push(
                     parse_polymorphic_permission("secret(?env) @ * : hold : nativeSecret").unwrap(),
@@ -389,8 +395,9 @@ async fn start_secret_tool_owner(
     // rather than accepting a capability supplied as public JSON.
     let secret = SchemaValue::Secret(SecretValuePayload {
         secret_id: secret_id.0,
+        environment_id: context.default_environment_id.0.into(),
+        owner: golem_schema::schema::schema_value::SecretOwner::Environment,
         config_key: Some(path),
-        version: 0,
         resolved_at: jiff::Timestamp::now(),
         category: None,
     });
@@ -473,11 +480,57 @@ async fn native_tool_secret_is_held_and_replays_without_a_secret_read(
         2
     );
 
+    // The first admission succeeds, but its End is lost. Repair must resolve the
+    // current owner rather than reuse the original authority target.
+    let (entered, release) = owner.executor.gate_next_oplog_function_end(
+        &owner.worker_id.agent_id,
+        HostFunctionName::GolemToolResponseSecretHoldAdmission,
+        true,
+    );
+    let call = echo_secret(&owner, false);
+    let rename_before_repair = async {
+        entered
+            .await
+            .expect("response admission must reach its End");
+        owner.environment_state.set_environment_owner(
+            owner.context.default_environment_id,
+            golem_common::model::card::owner::EnvironmentOwnerPattern::Environment {
+                account: "test@golem".into(),
+                application: "renamed-app".try_into().unwrap(),
+                environment: "renamed-env".try_into().unwrap(),
+            },
+        );
+        release
+            .send(())
+            .expect("the admission End must still be waiting");
+    };
+    let (repaired, ()) = tokio::join!(call, rename_before_repair);
+    assert!(matches!(
+        repaired?.result,
+        AgentInvocationResult::ExternalTool {
+            result: Err(SerializableToolRpcError::Denied(_))
+        }
+    ));
+    let live_denied = echo_secret(&owner, false).await;
+    assert!(matches!(
+        live_denied,
+        Err(WorkerExecutorError::PermissionDenied { .. })
+    ));
+
     owner.environment_state.set_tool_deployment(
         owner.context.default_environment_id,
         owner.caller_component.id,
         owner.caller_component.revision,
         None,
+    );
+    let owner_lookups_before_replay = owner.environment_state.environment_owner_calls();
+    owner.environment_state.set_environment_owner(
+        owner.context.default_environment_id,
+        golem_common::model::card::owner::EnvironmentOwnerPattern::Environment {
+            account: "test@golem".into(),
+            application: "renamed-app".try_into().unwrap(),
+            environment: "renamed-env".try_into().unwrap(),
+        },
     );
     owner.executor = owner.executor.restart(Teardown::Drop).await?;
     let after: String = owner
@@ -491,13 +544,18 @@ async fn native_tool_secret_is_held_and_replays_without_a_secret_read(
         .await?
         .into_typed()?;
     assert_eq!(after, "R");
+    assert_eq!(
+        owner.environment_state.environment_owner_calls(),
+        owner_lookups_before_replay,
+        "completed tool response admission replays after rename without ownership lookup"
+    );
     let replayed = owner
         .executor
         .get_oplog(&owner.worker_id, OplogIndex::INITIAL)
         .await?;
     assert_eq!(
         replayed.count_of(|entry| is_start_of(entry, SECRET_HOLD_ADMISSION_FN)),
-        2
+        3
     );
     assert_eq!(owner.environment_state.agent_secret_revision_calls(), 0);
     Ok(())

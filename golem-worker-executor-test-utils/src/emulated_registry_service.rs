@@ -349,6 +349,7 @@ registry_service! {
     unimplemented {
         authenticate_token(AuthenticateTokenRequest) -> AuthenticateTokenResponse;
         authorize_environment(AuthorizeEnvironmentRequest) -> AuthorizeEnvironmentResponse;
+        record_audit(RecordAuditRequest) -> RecordAuditResponse;
         get_golem_issuer(GetGolemIssuerRequest) -> GetGolemIssuerResponse;
         get_resource_limits(GetResourceLimitsRequest) -> GetResourceLimitsResponse;
         update_worker_connection_limit(UpdateWorkerConnectionLimitRequest) -> UpdateWorkerConnectionLimitResponse;
@@ -373,6 +374,7 @@ registry_service! {
         get_active_routes_for_domain(GetActiveRoutesForDomainRequest) -> GetActiveRoutesForDomainResponse;
         get_active_mcp_for_domain(GetActiveMcpForDomainRequest) -> GetActiveMcpForDomainResponse;
         get_current_environment_state(GetCurrentEnvironmentStateRequest) -> GetCurrentEnvironmentStateResponse;
+        get_environment_owner(GetEnvironmentOwnerRequest) -> GetEnvironmentOwnerResponse;
         get_agent_secret_revision(GetAgentSecretRevisionRequest) -> GetAgentSecretRevisionResponse;
         get_resource_definition_by_id(GetResourceDefinitionByIdRequest) -> GetResourceDefinitionByIdResponse;
         get_resource_definition_by_name(GetResourceDefinitionByNameRequest) -> GetResourceDefinitionByNameResponse;

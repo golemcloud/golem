@@ -1771,6 +1771,10 @@ impl Walker<'_, '_> {
                 .opt("resourceStartIndex", resource_start_index.as_ref().map(idx))
                 .add("spanFinished", self.span_finished(span_finished))
                 .build(),
+            PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+                timestamp: _,
+                secret,
+            }) => Fields::new().add("secret", self.tok(secret)).build(),
         };
         (body, provenance_unknown)
     }

@@ -1547,7 +1547,9 @@ async fn stream_slot_reads_after_reload_with_archived_oplog_prefix(
         )?,
     )
     .await?;
-    let head = read_success(&executor, slot.read(StreamSlotReadAdmission::Head)).await?;
+    // The `echo` invocation prepares the session after it is created, and only a `WaitReady` read
+    // waits for that preparation.
+    let head = read_success(&executor, slot.read(StreamSlotReadAdmission::WaitReady)).await?;
     assert!(head.writable, "the pending session accepts external writes");
     assert!(
         archived_oplog_chunks(deps, &context, &source, 1)

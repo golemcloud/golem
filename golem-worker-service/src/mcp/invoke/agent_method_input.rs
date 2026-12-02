@@ -391,6 +391,66 @@ mod tests {
         assert!(err.contains("unknown element name"), "got: {err}");
     }
 
+    #[test]
+    fn standard_multimodal_extracts_every_part_kind() {
+        use golem_common::schema::multimodal::{
+            BinaryPartContent, PartAnnotations, StandardPart, standard_multimodal_from_value,
+            standard_multimodal_schema_type,
+        };
+        let schema = input(vec![NamedField::user_supplied(
+            MULTIMODAL_PARTS_FIELD_NAME,
+            standard_multimodal_schema_type(),
+        )]);
+        let args: JsonObject = json!({
+            "parts": [
+                {"text": {"text": "summarise this"}},
+                {"binary": {
+                    "content": {"inline": {"bytes": "AQID"}},
+                    "media-type": "image/png",
+                    "filename": "photo.png"
+                }},
+                {"binary": {"content": {"url": "https://example.com/r.pdf"}}},
+                {"data": {"data": {"pages": [1, 2]}, "metadata": [["source", "crm"]]}}
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let SchemaValue::Record { fields } =
+            get_agent_method_input(&args, &graph(), &schema).unwrap()
+        else {
+            panic!("expected record");
+        };
+        assert_eq!(
+            standard_multimodal_from_value(&fields[0]).unwrap(),
+            vec![
+                StandardPart::Text {
+                    text: "summarise this".to_string(),
+                    annotations: Default::default(),
+                },
+                StandardPart::Binary {
+                    content: BinaryPartContent::Inline(vec![1, 2, 3]),
+                    annotations: PartAnnotations {
+                        media_type: Some("image/png".to_string()),
+                        filename: Some("photo.png".to_string()),
+                        metadata: None,
+                    },
+                },
+                StandardPart::Binary {
+                    content: BinaryPartContent::Url("https://example.com/r.pdf".to_string()),
+                    annotations: Default::default(),
+                },
+                StandardPart::Data {
+                    data: r#"{"pages":[1,2]}"#.to_string(),
+                    annotations: PartAnnotations {
+                        metadata: Some(vec![("source".to_string(), r#""crm""#.to_string())]),
+                        ..Default::default()
+                    },
+                },
+            ]
+        );
+    }
+
     /// A canonical role-marked unstructured-text wrapper input field
     /// (`variant { inline: text, url }`). Real guest SDK agents publish the
     /// wrapper form, so the advertised MCP input schema renders it as a generic
