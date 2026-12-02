@@ -188,14 +188,14 @@ impl<const SDK: usize> Benchmark for ColdStartUnknownMedium<SDK> {
         benchmark_context: &Self::BenchmarkContext,
         recorder: BenchmarkRecorder,
     ) -> BenchmarkResultValue<Self::IterationContext> {
-        if SDK != 0 {
-            crate::benchmarks::validate_sdk_component(
-                &benchmark_context.deps,
-                benchmark_context.language,
-                &recorder,
-                &["invocation".into()],
-            )
-            .await?;
+        if let Err(error) = &benchmark_context.validation {
+            recorder.non_measurement(
+                &"invocation".into(),
+                golem_test_framework::benchmark::NonMeasurement::Invalid {
+                    reason: error.to_string(),
+                },
+            );
+            return Err(error.clone());
         }
         Ok(benchmark_context.setup_iteration(&self.config).await)
     }
@@ -240,6 +240,7 @@ pub struct IterationContext {
 pub struct ColdStartUnknownBenchmark {
     language: &'static BenchmarkLanguage,
     deps: BenchmarkTestDependencies,
+    validation: BenchmarkResultValue,
 }
 
 impl ColdStartUnknownBenchmark {
@@ -251,8 +252,22 @@ impl ColdStartUnknownBenchmark {
         disable_compilation_cache: bool,
         otlp: bool,
     ) -> Self {
+        let validation =
+            if language.fixture == RUST.fixture || language.fixture == TYPESCRIPT.fixture {
+                Ok(())
+            } else {
+                crate::benchmarks::validate_sdk_component(
+                    mode,
+                    language,
+                    verbosity,
+                    disable_compilation_cache,
+                    otlp,
+                )
+                .await
+            };
         Self {
             language,
+            validation,
             deps: BenchmarkTestDependencies::new(
                 mode,
                 verbosity,

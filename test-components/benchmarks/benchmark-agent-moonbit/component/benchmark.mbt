@@ -61,7 +61,7 @@ pub fn MoonBitBenchmarkAgent::echo(_self : Self, message : String) -> String {
 #derive.endpoint(post="/large-input")
 pub fn MoonBitBenchmarkAgent::large_input(
   _self : Self,
-  input : Bytes,
+  input : Array[Byte],
 ) -> UInt32 {
   input.length().to_uint()
 }
@@ -139,7 +139,7 @@ pub async fn MoonBitRpcBenchmarkAgent::echo(
 ///|
 pub async fn MoonBitRpcBenchmarkAgent::large_input(
   self : Self,
-  input : Bytes,
+  input : Array[Byte],
 ) -> UInt32 {
   let client = MoonBitBenchmarkAgentClient::upsert(self.name)
   defer client.drop()

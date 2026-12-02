@@ -510,6 +510,10 @@ impl BenchmarkSuite {
     pub fn fixture_names(&self) -> std::collections::BTreeSet<&'static str> {
         let mut fixtures = std::collections::BTreeSet::new();
         for benchmark in &self.benchmarks {
+            if benchmark.name == "throughput-large-input-effect" {
+                fixtures.insert(super::languages::EFFECT.fixture);
+                continue;
+            }
             if let Some(sdk) = super::languages::Sdk::for_entry(&benchmark.name) {
                 fixtures.insert(sdk.language().fixture);
                 if benchmark.name.starts_with("streaming-tool-") {
@@ -519,7 +523,6 @@ impl BenchmarkSuite {
             }
             let names: &[&str] = match benchmark.name.as_str() {
                 "cold-start-unknown-medium" | "latency-medium" => &[TYPESCRIPT.fixture],
-                "throughput-large-input-effect" => &["benchmark_agent_effect"],
                 "throughput-echo"
                 | "throughput-echo-aggregate"
                 | "throughput-large-input"
@@ -715,6 +718,18 @@ mod cloud_mode_smoke {
             let selection = SdkSelection::new(date, false);
             let selected = suite.select_sdks(&selection);
             let fixtures = selected.fixture_names();
+            assert!(fixtures.contains("benchmark_agent_ts"));
+            assert_eq!(
+                fixtures.contains("benchmark_agent_effect"),
+                selection.selected.contains(&Sdk::Effect),
+            );
+            assert_eq!(
+                selected
+                    .benchmarks
+                    .iter()
+                    .any(|entry| entry.name == "throughput-large-input-effect"),
+                selection.selected.contains(&Sdk::Effect),
+            );
             for sdk in Sdk::ALL {
                 assert_eq!(
                     fixtures.contains(sdk.language().fixture),
@@ -748,6 +763,32 @@ mod cloud_mode_smoke {
                 .len(),
             suite.benchmarks.len()
         );
+        for (entry, fixture) in [
+            ("cold-start-unknown-medium", "benchmark_agent_ts"),
+            ("latency-medium", "benchmark_agent_ts"),
+            ("throughput-large-input-effect", "benchmark_agent_effect"),
+            ("streaming-rpc-ts", "benchmark_agent_ts_workloads"),
+            (
+                "cold-start-unknown-effect",
+                "benchmark_agent_effect_workloads",
+            ),
+        ] {
+            let isolated = BenchmarkSuite {
+                name: suite.name.clone(),
+                benchmarks: suite
+                    .benchmarks
+                    .iter()
+                    .filter(|item| item.name == entry)
+                    .cloned()
+                    .collect(),
+            };
+            assert!(!isolated.benchmarks.is_empty(), "missing entry {entry}");
+            assert_eq!(
+                isolated.fixture_names(),
+                [fixture].into(),
+                "fixtures for {entry}"
+            );
+        }
     }
 
     #[test]

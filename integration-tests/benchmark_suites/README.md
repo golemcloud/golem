@@ -82,14 +82,25 @@ The CI suite covers ordinary calls, HTTP, RPC, latency, cold start, sleep, durab
 and streaming for Rust, TypeScript, Effect, Scala, MoonBit and Go. The streaming tool
 cases vary the caller SDK against the same Rust provider. The RPC streaming cases use
 each SDK's producer and consumer, including history, reconnect and recovery cases.
+The original TS and Effect components keep their original agent definitions. Added
+sleep, durability, ordinary Effect and streaming workloads use the separate
+`benchmark_agent_ts_workloads` and `benchmark_agent_effect_workloads` components.
+Existing entries keep their fixture, series name and version.
+
 New benchmark-agent fixtures validate Unicode echo, zero/large byte lists and odd/even
-matrix inputs before measurement. Cold-start validation uses a separate deployment.
+matrix inputs before measurement. For the new SDK cold-start and latency entries,
+validation runs once on a disposable spawned stack. The harness stops that stack before
+it creates the measured stack, which starts with fresh executor and compilation caches.
+These entries report `invalid` in provided/cloud mode because the harness cannot isolate
+those shared caches. The original Rust/TS entries retain their existing cache setup.
 
 `suite --sdk-date YYYY-MM-DD` selects Rust and TypeScript plus one SDK from
 `[Effect, Scala, MoonBit, Go]`, indexed by whole UTC days since 1970-01-01 modulo four.
 `--full-matrix` with the same date selects all six. Without `--sdk-date`, a suite uses
 all its declared entries. CI freezes the date from the original workflow run's creation
-timestamp, so reruns crossing midnight keep their selection. The result records the
+timestamp, so reruns crossing midnight keep their selection. Each build attempt gets
+its own result timestamp, shared by its four partitions, so a rerun does not conflict
+with a previously published attempt. The result records the
 date, selected SDKs, rotation order and full-matrix flag, outside series identity.
 An off-rotation SDK is not an unsupported capability and does not produce `n/a`.
 

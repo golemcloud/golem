@@ -79,6 +79,12 @@ pub const TYPESCRIPT: BenchmarkLanguage = BenchmarkLanguage {
 
 pub const BENCHMARK_LANGUAGES: &[BenchmarkLanguage] = &[RUST, TYPESCRIPT];
 
+pub const TYPESCRIPT_WORKLOADS: BenchmarkLanguage = BenchmarkLanguage {
+    fixture: "benchmark_agent_ts_workloads",
+    component: "benchmark:agent-ts-workloads",
+    ..TYPESCRIPT
+};
+
 pub const EFFECT: BenchmarkLanguage = BenchmarkLanguage {
     fixture: "benchmark_agent_effect",
     component: "benchmark:agent-effect",
@@ -88,6 +94,11 @@ pub const EFFECT: BenchmarkLanguage = BenchmarkLanguage {
     http_path_prefix: "/effect",
     large_input_method: "largeInput",
     cpu_intensive_method: "cpuIntensive",
+};
+pub const EFFECT_WORKLOADS: BenchmarkLanguage = BenchmarkLanguage {
+    fixture: "benchmark_agent_effect_workloads",
+    component: "benchmark:agent-effect-workloads",
+    ..EFFECT
 };
 pub const SCALA: BenchmarkLanguage = BenchmarkLanguage {
     fixture: "benchmark_agent_scala",
@@ -121,10 +132,22 @@ pub const GO: BenchmarkLanguage = BenchmarkLanguage {
 };
 
 /// Index zero retains the original combined Rust/TypeScript throughput entries.
-pub const LANGUAGE_GROUPS: &[&[BenchmarkLanguage]] =
-    &[BENCHMARK_LANGUAGES, &[EFFECT], &[SCALA], &[MOONBIT], &[GO]];
+pub const LANGUAGE_GROUPS: &[&[BenchmarkLanguage]] = &[
+    BENCHMARK_LANGUAGES,
+    &[EFFECT_WORKLOADS],
+    &[SCALA],
+    &[MOONBIT],
+    &[GO],
+];
 
-pub const ALL_LANGUAGES: &[BenchmarkLanguage] = &[RUST, TYPESCRIPT, EFFECT, SCALA, MOONBIT, GO];
+pub const ALL_LANGUAGES: &[BenchmarkLanguage] = &[
+    RUST,
+    TYPESCRIPT_WORKLOADS,
+    EFFECT_WORKLOADS,
+    SCALA,
+    MOONBIT,
+    GO,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -164,8 +187,8 @@ impl Sdk {
     pub fn language(self) -> &'static BenchmarkLanguage {
         match self {
             Self::Rust => &RUST,
-            Self::TypeScript => &TYPESCRIPT,
-            Self::Effect => &EFFECT,
+            Self::TypeScript => &TYPESCRIPT_WORKLOADS,
+            Self::Effect => &EFFECT_WORKLOADS,
             Self::Scala => &SCALA,
             Self::MoonBit => &MOONBIT,
             Self::Go => &GO,

@@ -145,24 +145,53 @@ pub struct InvokeResult {
     pub failures: Vec<String>,
 }
 
-/// Checks workload results before a new SDK fixture can contribute measurements.
+/// Checks a fixture on a disposable stack before creating the measured cold-start stack.
 pub async fn validate_sdk_component(
-    deps: &BenchmarkTestDependencies,
+    mode: &golem_test_framework::config::benchmark::TestMode,
     language: &golem_test_framework::benchmark::languages::BenchmarkLanguage,
-    recorder: &BenchmarkRecorder,
-    keys: &[ResultKey],
+    verbosity: tracing::Level,
+    disable_compilation_cache: bool,
+    otlp: bool,
 ) -> golem_test_framework::benchmark::BenchmarkResultValue {
-    let user = deps.user().await.unwrap();
-    let (_, env) = user.app_and_env().await.unwrap();
-    let component = user
-        .component(&env.id, language.fixture)
-        .unique()
-        .store()
+    use golem_test_framework::benchmark::BenchmarkError;
+    use golem_test_framework::config::benchmark::TestMode;
+
+    if !matches!(mode, TestMode::Spawned { .. }) {
+        return Err(BenchmarkError::new(
+            "fixture-validation",
+            "Cold SDK fixture validation requires spawned mode to isolate executor and compilation caches",
+        ));
+    }
+    let deps =
+        BenchmarkTestDependencies::new(mode, verbosity, 1, disable_compilation_cache, otlp).await;
+    let result = async {
+        let user = deps
+            .user()
+            .await
+            .map_err(|error| BenchmarkError::new("fixture-validation", error))?;
+        let (_, env) = user
+            .app_and_env()
+            .await
+            .map_err(|error| BenchmarkError::new("fixture-validation", error))?;
+        let component = user
+            .component(&env.id, language.fixture)
+            .unique()
+            .store()
+            .await
+            .map_err(|error| BenchmarkError::new("fixture-validation", error))?;
+        let agent = agent_key!(language.agent_type, "fixture-validation");
+        validate_sdk_fixture(
+            &user,
+            &component,
+            &agent,
+            language,
+            &BenchmarkRecorder::new(),
+            &[],
+        )
         .await
-        .unwrap();
-    let agent = agent_key!(language.agent_type, "fixture-validation");
-    let result = validate_sdk_fixture(&user, &component, &agent, language, recorder, keys).await;
-    cleanup_user_state(&user, &env.id, recorder).await;
+    }
+    .await;
+    deps.kill_all().await;
     result
 }
 
@@ -477,6 +506,45 @@ pub async fn invoke_and_await_http(client: Client, request: impl Fn() -> Request
 mod tests {
     use super::*;
     use test_r::test;
+
+    #[test]
+    async fn cold_fixture_validation_rejects_shared_caches_without_connecting() {
+        use clap::Parser;
+        use golem_test_framework::benchmark::languages::SCALA;
+        use golem_test_framework::config::BenchmarkCliParameters;
+
+        let params = BenchmarkCliParameters::parse_from([
+            "benchmarks",
+            "benchmark",
+            "noop",
+            "cloud",
+            "--api-url",
+            "http://127.0.0.1:1",
+            "--apps-base-domain",
+            "example.invalid",
+            "--admin-account-token",
+            "unused-test-token",
+        ]);
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            validate_sdk_component(
+                params.benchmark_config.mode(),
+                &SCALA,
+                tracing::Level::WARN,
+                true,
+                false,
+            ),
+        )
+        .await
+        .expect("validation must reject the shared stack without network calls")
+        .unwrap_err();
+        assert_eq!(error.phase, ResultKey::primary("fixture-validation"));
+        assert!(
+            error
+                .message
+                .contains("isolate executor and compilation caches")
+        );
+    }
 
     fn result(failures: Vec<String>) -> InvokeResult {
         InvokeResult {

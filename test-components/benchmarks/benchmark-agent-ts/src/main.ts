@@ -1,23 +1,7 @@
 import { z } from 'zod';
-import { defineAgent, method, http, s, oplogCommit } from '@golemcloud/golem-ts-sdk';
-import { randomBytes } from 'node:crypto';
-import './streaming.js';
+import { defineAgent, method, http, s } from '@golemcloud/golem-ts-sdk';
 
 import * as common from 'common/lib';
-
-function oplogHeavyWithCommit(length: number, commit: boolean): number {
-    let result = 0;
-    for (let i = 0; i < length; i++) {
-        result ^= randomBytes(4).readUInt32LE();
-        if (commit) oplogCommit(1);
-    }
-    return result >>> 0;
-}
-
-const oplogMethod = method({
-    input: { length: s.u32(), commit: z.boolean() },
-    returns: s.u32(),
-});
 
 export const BenchmarkAgent = defineAgent({
     name: 'BenchmarkAgent',
@@ -43,8 +27,6 @@ export const BenchmarkAgent = defineAgent({
             input: { length: z.number() },
             returns: z.number(),
         }),
-        oplogHeavyWithCommit: oplogMethod,
-        sleep: method({ input: { millis: s.u64() }, returns: z.boolean() }),
     },
 });
 
@@ -62,27 +44,6 @@ export const BenchmarkAgentImpl = BenchmarkAgent.implement({
         },
         oplogHeavy({ length }) {
             return common.oplogHeavy(length);
-        },
-        oplogHeavyWithCommit({ length, commit }) {
-            return oplogHeavyWithCommit(length, commit);
-        },
-        async sleep({ millis }) {
-            await new Promise(resolve => setTimeout(resolve, Number(millis)));
-            return true;
-        },
-    },
-});
-
-export const EphemeralBenchmarkAgent = defineAgent({
-    name: 'EphemeralBenchmarkAgent',
-    id: { name: z.string() },
-    mode: 'ephemeral',
-    methods: { oplogHeavyWithCommit: oplogMethod },
-}).implement({
-    init: () => ({}),
-    methods: {
-        oplogHeavyWithCommit({ length, commit }) {
-            return oplogHeavyWithCommit(length, commit);
         },
     },
 });
