@@ -19,6 +19,8 @@
 use crate::Tracing;
 use anyhow::anyhow;
 use golem_api_grpc::proto::golem::workerexecutor::v1::InvocationLifecycleState;
+use golem_common::model::agent::ParsedAgentKey;
+use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{AgentError, OplogEntry, OplogIndex, PublicOplogEntry};
 use golem_common::model::{IdempotencyKey, InvocationId, OwnedAgentId, PromiseId};
 use golem_common::schema::{FromSchema, IntoSchema, SchemaValue};
@@ -26,10 +28,11 @@ use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::oplog::OplogShape;
 use golem_worker_executor_test_utils::{
-    LastUniqueId, PrecompiledComponent, TestContext, TestWorkerExecutor,
-    WorkerExecutorTestDependencies, start,
+    HeldCancels, LastUniqueId, PrecompiledComponent, TestContext, TestExecutorOverrides,
+    TestWorkerExecutor, WorkerExecutorTestDependencies, start, start_with_overrides,
 };
 use pretty_assertions::assert_eq;
+use std::sync::Arc;
 use std::time::Duration;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -46,6 +49,8 @@ inherit_test_dep!(
 );
 
 const OUTCOME_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a finished invocation gets to settle wrongly before the test checks that it did not.
+const SETTLE_GRACE: Duration = Duration::from_secs(1);
 /// The cause the host records when a method ends `cancelled` without a recorded request.
 const UNREQUESTED_CANCEL: &str =
     "The agent returned `cancelled`, but no cancel request was recorded for the invocation";
@@ -503,6 +508,362 @@ async fn dropping_an_awaited_call_cancels_a_callee_that_honours_the_request(
     );
     executor.check_oplog_is_queryable(&callee).await?;
     Ok(())
+}
+
+/// A cancel request of the caller's invocation reaches its code, which drops its awaited call
+/// to the counter; the drop passes the request on, so the counter's invocation ends cancelled
+/// too, after its first addition only.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_request_passes_through_a_dropped_call_to_its_callee(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let callee_id = agent_key!("RpcBlockingCounter", "idiom-forward-callee");
+    let callee = executor
+        .start_agent(&component.id, callee_id.clone())
+        .await?;
+    let caller_id = agent_key!("CancelTester", "idiom-forward-caller");
+    let caller = executor
+        .start_agent(&component.id, caller_id.clone())
+        .await?;
+    let promise = create_promise(&executor, &component, &callee_id).await?;
+
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &caller_id,
+            &key,
+            "forward_cancel",
+            crate::raw_params(vec![
+                "idiom-forward-callee".to_string().to_value(),
+                promise.clone(),
+                6u64.to_value(),
+            ]),
+        )
+        .await?;
+    let caller_invocation = executor
+        .external_invocation_key(&caller.agent_id, &key, "forward_cancel")
+        .await?;
+    let callee_invocation = wait_for_started_call(&executor, &callee).await?;
+    assert!(
+        executor
+            .cancel_invocation(&caller, &caller_invocation)
+            .await?
+    );
+
+    assert_eq!(
+        wait_for_outcome(&executor, &caller, caller_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    assert_eq!(
+        wait_for_outcome(&executor, &callee, callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    assert_eq!(
+        get_value(&executor, &component, &callee_id).await?,
+        6,
+        "the callee stopped before its second addition"
+    );
+    assert_eq!(
+        cancel_requests(&executor, &callee, &callee_invocation).await,
+        1
+    );
+    Ok(())
+}
+
+/// While the target has not answered the cancel of a dropped call, the caller's invocation does
+/// not settle; it settles once the target answered, and the target honours the request.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn the_caller_settles_only_after_the_target_answered_the_cancel_of_a_dropped_call(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let dropped = drop_cooperative_call(&executor, &component, "idiom-held", &held).await?;
+
+    // The method returned, but its invocation waits for the target's answer.
+    wait_for_finished(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    tokio::time::sleep(SETTLE_GRACE).await;
+    assert!(
+        !settled(&executor, &dropped.caller, &dropped.caller_invocation).await,
+        "the caller settled before the target answered the cancel"
+    );
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        0
+    );
+
+    held.release();
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    assert_eq!(
+        get_value(&executor, &component, &dropped.callee_key).await?,
+        4,
+        "the callee stopped before its second addition"
+    );
+    assert_eq!(held.count(), 1);
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        1
+    );
+    Ok(())
+}
+
+/// The executor stops after the caller dropped its call and before the target received the
+/// cancel. The caller's invocation did not settle, so its replay sends the cancel again once it
+/// is live, and the target records one request and honours it.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_restart_before_the_target_got_the_cancel_of_a_dropped_call_sends_it_again(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    let context = TestContext::new(last_unique_id);
+    let held = HeldCancels::default();
+    let executor = start_with_overrides(deps, &context, holding_cancels(&held)).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let dropped = drop_cooperative_call(&executor, &component, "idiom-restart", &held).await?;
+    wait_for_cancelled_call(&executor, &dropped.caller).await?;
+    // The recorded terminal awaits settlement, so the replay drains the invocation at its tail.
+    wait_for_finished(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        0,
+        "the held cancel never reached the target"
+    );
+
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    // An invocation of the caller runs after its recovery, which settles the open invocation.
+    create_promise(&executor, &component, &dropped.caller_key).await?;
+
+    assert_eq!(
+        wait_for_outcome(&executor, &dropped.callee, dropped.callee_invocation).await?,
+        InvocationLifecycleState::Cancelled
+    );
+    wait_for_settled(&executor, &dropped.caller, &dropped.caller_invocation).await?;
+    assert_eq!(
+        get_value(&executor, &component, &dropped.callee_key).await?,
+        4,
+        "the callee stopped before its second addition"
+    );
+    assert_eq!(
+        cancel_requests(&executor, &dropped.callee, &dropped.callee_invocation).await,
+        1
+    );
+    OplogShape::of(
+        &executor
+            .get_oplog(&dropped.caller, OplogIndex::INITIAL)
+            .await?,
+    )
+    .assert_settled();
+    Ok(())
+}
+
+fn holding_cancels(held: &HeldCancels) -> TestExecutorOverrides {
+    let held = held.clone();
+    TestExecutorOverrides {
+        wrap_rpc: Some(Arc::new(move |rpc| held.wrap(rpc))),
+        ..Default::default()
+    }
+}
+
+/// A caller that dropped its awaited `add_unless_cancelled(promise, 4)` call to a counter whose
+/// invocation runs, and whose cancel the held RPC holds.
+struct DroppedCooperativeCall {
+    caller_key: ParsedAgentKey,
+    caller: OwnedAgentId,
+    caller_invocation: InvocationId,
+    callee_key: ParsedAgentKey,
+    callee: OwnedAgentId,
+    callee_invocation: InvocationId,
+}
+
+async fn drop_cooperative_call(
+    executor: &TestWorkerExecutor,
+    component: &ComponentDto,
+    name: &str,
+    held: &HeldCancels,
+) -> anyhow::Result<DroppedCooperativeCall> {
+    let callee_name = format!("{name}-callee");
+    let callee_key = agent_key!("RpcBlockingCounter", callee_name.clone());
+    let callee = executor
+        .start_agent(&component.id, callee_key.clone())
+        .await?;
+    let caller_key = agent_key!("CancelTester", format!("{name}-caller"));
+    let caller = executor
+        .start_agent(&component.id, caller_key.clone())
+        .await?;
+    let promise = create_promise(executor, component, &callee_key).await?;
+    let drop_after = create_promise(executor, component, &caller_key).await?;
+
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            component,
+            &caller_key,
+            &key,
+            "drop_cooperative_call_when_released",
+            crate::raw_params(vec![
+                callee_name.to_value(),
+                promise,
+                4u64.to_value(),
+                drop_after.clone(),
+            ]),
+        )
+        .await?;
+    let caller_invocation = executor
+        .external_invocation_key(
+            &caller.agent_id,
+            &key,
+            "drop_cooperative_call_when_released",
+        )
+        .await?;
+    let callee_invocation = wait_for_started_call(executor, &callee).await?;
+    executor
+        .complete_promise(&caller.environment_id, &promise_id(&drop_after), vec![1])
+        .await?;
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while held.count() == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("the caller sent no cancel for the dropped call"))?;
+    Ok(DroppedCooperativeCall {
+        caller_key,
+        caller,
+        caller_invocation,
+        callee_key,
+        callee,
+        callee_invocation,
+    })
+}
+
+/// Waits until the counter started `add_unless_cancelled`, and returns that invocation.
+async fn wait_for_started_call(
+    executor: &TestWorkerExecutor,
+    callee: &OwnedAgentId,
+) -> anyhow::Result<InvocationId> {
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        loop {
+            if let Some(id) = started_invocation(executor, callee, "add_unless_cancelled").await? {
+                break anyhow::Ok(id);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("the callee did not start the call"))?
+}
+
+/// Waits until the caller's oplog holds the `Cancelled` entry of a dropped call.
+async fn wait_for_cancelled_call(
+    executor: &TestWorkerExecutor,
+    caller: &OwnedAgentId,
+) -> anyhow::Result<()> {
+    wait_for_entry(executor, caller, |entry| {
+        matches!(entry, OplogEntry::Cancelled { .. })
+    })
+    .await
+}
+
+async fn wait_for_finished(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    invocation_id: &InvocationId,
+) -> anyhow::Result<()> {
+    wait_for_entry(executor, agent, |entry| {
+        matches!(entry, OplogEntry::AgentInvocationFinished { invocation_id: finished, .. } if finished == invocation_id)
+    })
+    .await
+}
+
+async fn wait_for_settled(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    invocation_id: &InvocationId,
+) -> anyhow::Result<()> {
+    wait_for_entry(executor, agent, |entry| {
+        is_settlement_of(entry, invocation_id)
+    })
+    .await
+}
+
+async fn settled(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    invocation_id: &InvocationId,
+) -> bool {
+    executor
+        .stored_oplog(&agent.agent_id)
+        .await
+        .iter()
+        .any(|entry| is_settlement_of(entry, invocation_id))
+}
+
+fn is_settlement_of(entry: &OplogEntry, invocation_id: &InvocationId) -> bool {
+    matches!(entry, OplogEntry::AgentInvocationSettled { invocation_id: settled, .. } if settled == invocation_id)
+}
+
+async fn wait_for_entry(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    matches: impl Fn(&OplogEntry) -> bool,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(OUTCOME_TIMEOUT, async {
+        while !executor
+            .stored_oplog(&agent.agent_id)
+            .await
+            .iter()
+            .any(&matches)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("the expected oplog entry was not recorded"))
+}
+
+/// The number of recorded cancel requests of `invocation_id`.
+async fn cancel_requests(
+    executor: &TestWorkerExecutor,
+    agent: &OwnedAgentId,
+    invocation_id: &InvocationId,
+) -> usize {
+    executor
+        .stored_oplog(&agent.agent_id)
+        .await
+        .iter()
+        .filter(|entry| matches!(entry, OplogEntry::InvocationCancelRequested { invocation_id: requested, .. } if requested == invocation_id))
+        .count()
 }
 
 async fn create_promise(
