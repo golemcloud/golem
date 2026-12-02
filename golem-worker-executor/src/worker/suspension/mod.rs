@@ -254,6 +254,8 @@ struct DriverState {
     reached_seq: Option<u64>,
     /// The waker of the run's last poll that returned pending.
     run_waker: Option<std::task::Waker>,
+    /// The number of the last blocked poll before the current run started.
+    run_start: u64,
 }
 
 #[derive(Default)]
@@ -1706,6 +1708,7 @@ impl RuntimeStore {
             .get_mut(&self.store_id)
         {
             store.driver.reached_seq = None;
+            store.driver.run_start = store.driver.blocks.last;
         }
         let mut future = std::pin::pin!(future);
         let driver = std::pin::pin!(std::future::poll_fn(|cx| {
@@ -1922,11 +1925,14 @@ impl CancelDeliveryHold {
                 match state.stores.get_mut(&self.store.store_id) {
                     None => (true, None),
                     Some(store) => {
+                        // A block of a run that ended does not deliver: the request must reach
+                        // the guest in a run that polls the delivery.
+                        let after = self.after.max(store.driver.run_start);
                         let blocks = &mut store.driver.blocks;
-                        if blocks.consume(self.after, GuestBlockWaiter::Input) {
+                        if blocks.consume(after, GuestBlockWaiter::Input) {
                             return;
                         }
-                        if blocks.last_free > self.after {
+                        if blocks.last_free > after {
                             self.after = blocks.last;
                             (false, store.driver.run_waker.take())
                         } else {

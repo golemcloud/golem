@@ -46,12 +46,12 @@ async fn a_cancel_request_waits_while_the_guest_is_inside_a_synchronous_import(
             &component,
             &agent_id,
             &key,
-            "sleep_sync",
+            "sleep_sync_then_await_cancel",
             data_value!(6000u64),
         )
         .await?;
     let invocation_id = executor
-        .external_invocation_key(&worker_id.agent_id, &key, "sleep_sync")
+        .external_invocation_key(&worker_id.agent_id, &key, "sleep_sync_then_await_cancel")
         .await?;
     wait_until_started(&executor, &worker_id, &invocation_id).await?;
     assert!(
@@ -68,17 +68,19 @@ async fn a_cancel_request_waits_while_the_guest_is_inside_a_synchronous_import(
         "a guest inside a synchronous import cannot receive the request"
     );
 
-    executor
+    let early = executor
         .invoke_and_await_agent_with_key(
             &component,
             &agent_id,
             &key,
-            "sleep_sync",
+            "sleep_sync_then_await_cancel",
             data_value!(6000u64),
         )
-        .await?;
+        .await?
+        .into_typed::<bool>()?;
+    assert!(!early);
     let (_, deliveries) = cancel_entries(&executor, &worker_id, &invocation_id).await?;
-    assert!(deliveries.len() <= 1);
+    assert_eq!(deliveries.len(), 1);
     executor.check_oplog_is_queryable(&worker_id).await?;
     Ok(())
 }
@@ -229,6 +231,79 @@ async fn is_cancel_requested_answers_are_replayed_across_a_restart(
     Ok(())
 }
 
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn a_cancel_request_raced_by_a_timer_replays_at_the_same_round(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("agent_rpc_rust")] agent_rpc_rust: &PrecompiledComponent,
+) -> anyhow::Result<()> {
+    const INTERVAL_MS: u64 = 20;
+    let context = TestContext::new(last_unique_id);
+    let executor = start(deps, &context).await?;
+    let component = executor
+        .component_dep(&context.default_environment_id, agent_rpc_rust)
+        .store()
+        .await?;
+    let agent_id = agent_key!("RpcBlockingCounter", "cancel-tick");
+    let worker_id = executor
+        .start_agent(&component.id, agent_id.clone())
+        .await?;
+
+    let key = IdempotencyKey::fresh();
+    executor
+        .invoke_agent_with_key(
+            &component,
+            &agent_id,
+            &key,
+            "tick_until_cancel",
+            data_value!(INTERVAL_MS),
+        )
+        .await?;
+    let invocation_id = executor
+        .external_invocation_key(&worker_id.agent_id, &key, "tick_until_cancel")
+        .await?;
+    wait_until_started(&executor, &worker_id, &invocation_id).await?;
+    tokio::time::sleep(Duration::from_millis(10 * INTERVAL_MS)).await;
+    assert!(
+        executor
+            .cancel_invocation(&worker_id, &invocation_id)
+            .await?
+    );
+    let ticks = tokio::time::timeout(
+        Duration::from_secs(60),
+        executor.invoke_and_await_agent_with_key(
+            &component,
+            &agent_id,
+            &key,
+            "tick_until_cancel",
+            data_value!(INTERVAL_MS),
+        ),
+    )
+    .await
+    .map_err(|_| anyhow!("the ticking invocation did not see the request"))??
+    .into_typed::<u32>()?;
+    let (requests, deliveries) = cancel_entries(&executor, &worker_id, &invocation_id).await?;
+    assert_eq!((requests.len(), deliveries.len()), (1, 1));
+
+    // Replay drops and recreates the cancel future in each round as live did, and delivers the
+    // request in the same round.
+    drop(executor);
+    let executor = start(deps, &context).await?;
+    let value = executor
+        .invoke_and_await_agent(&component, &agent_id, "get_value", data_value!())
+        .await?
+        .into_typed::<u64>()?;
+    assert_eq!(value, u64::from(ticks));
+    assert_eq!(
+        cancel_entries(&executor, &worker_id, &invocation_id).await?,
+        (requests, deliveries)
+    );
+    executor.check_oplog_is_queryable(&worker_id).await?;
+    Ok(())
+}
+
 /// Counts the recorded `is-cancel-requested` calls of the agent.
 async fn is_cancel_requested_calls(
     executor: &TestWorkerExecutor,
@@ -334,12 +409,12 @@ async fn a_cancel_request_reaches_a_blocked_invocation_once_across_restarts(
             &component,
             &agent_id,
             &key,
-            "await_promise_async",
+            "await_promise_noting_cancel",
             crate::raw_params(vec![promise_id_value.clone()]),
         )
         .await?;
     let invocation_id = executor
-        .external_invocation_key(&worker_id.agent_id, &key, "await_promise_async")
+        .external_invocation_key(&worker_id.agent_id, &key, "await_promise_noting_cancel")
         .await?;
     // The request is accepted once the invocation started; until then it would be withdrawn.
     wait_until_started(&executor, &worker_id, &invocation_id).await?;
@@ -378,16 +453,18 @@ async fn a_cancel_request_reaches_a_blocked_invocation_once_across_restarts(
             vec![42],
         )
         .await?;
-    // The guest ignores the request, so the invocation completes.
-    executor
+    // The guest notes the request and goes on, so the invocation completes.
+    let cancelled = executor
         .invoke_and_await_agent_with_key(
             &component,
             &agent_id,
             &key,
-            "await_promise_async",
+            "await_promise_noting_cancel",
             crate::raw_params(vec![promise_id_value.clone()]),
         )
-        .await?;
+        .await?
+        .into_typed::<bool>()?;
+    assert!(cancelled);
     assert_eq!(
         cancel_entries(&executor, &worker_id, &invocation_id).await?,
         (requests.clone(), deliveries.clone())

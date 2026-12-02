@@ -125,6 +125,36 @@ async fn a_cancel_delivery_does_not_take_a_free_block_from_before_a_synchronous_
 }
 
 #[test]
+async fn a_cancel_delivery_does_not_take_a_block_of_a_run_that_ended() {
+    let runtime = RuntimeStore::new(OwnerSuspension::new());
+    let run = runtime_run_ids(1)[0];
+    let mut hold = runtime.hold_cancel_delivery();
+    {
+        let mut delivery = Box::pin(hold.guest_block());
+        assert!(delivery.as_mut().now_or_never().is_none());
+        guest_block(&runtime, run);
+        // The next run starts before the delivery is polled again.
+        assert!(
+            runtime
+                .drive(
+                    std::future::ready(Ok::<(), wasmtime::Error>(())),
+                    None,
+                    None,
+                    false
+                )
+                .now_or_never()
+                .is_some()
+        );
+        assert!(
+            delivery.as_mut().now_or_never().is_none(),
+            "the last block of a run that ended does not deliver"
+        );
+        guest_block(&runtime, run);
+        assert!(delivery.as_mut().now_or_never().is_some());
+    }
+}
+
+#[test]
 async fn a_cancel_delivery_whose_block_another_input_took_polls_the_run_again() {
     let runtime = RuntimeStore::new(OwnerSuspension::new());
     let run = runtime_run_ids(1)[0];

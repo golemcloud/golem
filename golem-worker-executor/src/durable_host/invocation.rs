@@ -346,7 +346,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
                 .release_retained_starts_at_live_invocation_end(self.invocation_anchor())
                 .await?;
         }
-        // A marker of a delivery woken now reserves its place before the settlement.
+        // A marker reserved before this point precedes the settlement; none follows it.
         if let Some(delivery) = self
             .state
             .invocations
@@ -354,10 +354,7 @@ impl<Ctx: WorkerCtx> DurableWorkerCtx<Ctx> {
             .cancel_delivery
             .take()
         {
-            match Arc::try_unwrap(delivery) {
-                Ok(delivery) => delivery.stop().await,
-                Err(_) => debug_assert!(false, "only the open entry holds its cancel delivery"),
-            }
+            delivery.close();
         }
         let worker = self.public_state.worker();
         worker
@@ -869,14 +866,13 @@ impl<Ctx: WorkerCtx> InvocationManagement for DurableWorkerCtx<Ctx> {
                 .cancel_delivery
                 .is_none()
         {
-            let delivery = cancel_delivery::CancelDelivery {
-                invocation_id: key,
-                requests: self.public_state.worker().cancel_requests().clone(),
-                replay_state: self.state.replay_state.clone(),
-                oplog: self.state.oplog.clone(),
+            let delivery = cancel_delivery::CancelDelivery::new(
+                key,
+                self.public_state.worker().cancel_requests().clone(),
+                self.state.replay_state.clone(),
+                self.state.oplog.clone(),
                 runtime,
-            }
-            .spawn();
+            );
             self.state.invocations.loop_entry_mut().cancel_delivery = Some(Arc::new(delivery));
         }
     }
