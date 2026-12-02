@@ -27,7 +27,7 @@ use golem_common::model::component::{
     PluginUninstallation, ToolDeploymentConfigUpdate, ToolProvisionConfigUpdate,
 };
 use golem_common::model::environment_plugin_grant::EnvironmentPluginGrantCreation;
-use golem_common::model::oplog::PublicOplogEntry;
+use golem_common::model::oplog::{PublicOplogEntry, PublicOplogEntryWithIndex};
 use golem_common::model::permission_share::{
     PermissionShareCreation, PermissionShareData, PermissionShareName,
 };
@@ -711,6 +711,7 @@ async fn assert_batches_run_as_the_installer(
                 AgentTypeName("Repository".to_string()),
                 AgentTypeProvisionConfigUpdate {
                     plugin_updates: vec![PluginInstallationAction::Install(PluginInstallation {
+                        installation_name: "processor".to_string(),
                         environment_plugin_grant_id: oplog_processor_plugin_grant.id,
                         priority: PluginPriority(0),
                         parameters: plugin_params,
@@ -733,7 +734,7 @@ async fn assert_batches_run_as_the_installer(
                     AgentTypeProvisionConfigUpdate {
                         plugin_updates: vec![PluginInstallationAction::Update(
                             PluginInstallationUpdate {
-                                environment_plugin_grant_id: oplog_processor_plugin_grant.id,
+                                installation_name: "processor".to_string(),
                                 new_priority: Some(PluginPriority(1)),
                                 new_parameters: Some(BTreeMap::from([
                                     ("callback-url".to_string(), callback_url.clone()),
@@ -1405,6 +1406,7 @@ async fn standalone_tool_oplog_processors_exclude_component_baseline(
             )
             .await?;
         installations.push(PluginInstallation {
+            installation_name: name.to_string(),
             environment_plugin_grant_id: grant.id,
             priority: PluginPriority(0),
             parameters: BTreeMap::from([("callback-url".into(), url)]),
@@ -1570,11 +1572,11 @@ async fn standalone_tool_oplog_processors_exclude_component_baseline(
         create
             .initial_active_plugins
             .iter()
-            .map(|plugin| plugin.environment_plugin_grant_id)
+            .map(|plugin| plugin.installation_name.as_str())
             .collect::<HashSet<_>>(),
         HashSet::from([
-            installations[0].environment_plugin_grant_id,
-            installations[1].environment_plugin_grant_id,
+            installations[0].installation_name.as_str(),
+            installations[1].installation_name.as_str(),
         ])
     );
     let finishes: Vec<_> = oplog
@@ -2170,7 +2172,7 @@ async fn oplog_processor_multiple_plugins_independent(
         .store()
         .await?;
 
-    // Register plugin A
+    // Both installations use the same registration and grant.
     let plugin_a = client
         .create_plugin(
             &user.account_id.0,
@@ -2196,32 +2198,6 @@ async fn oplog_processor_multiple_plugins_independent(
         )
         .await?;
 
-    // Register plugin B
-    let plugin_b = client
-        .create_plugin(
-            &user.account_id.0,
-            &PluginRegistrationCreation {
-                name: "oplog-processor-b".to_string(),
-                version: "v1".to_string(),
-                description: "Plugin B".to_string(),
-                icon: Base64(Vec::new()),
-                homepage: "none".to_string(),
-                spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
-                    component_id: plugin_component.id,
-                    component_revision: plugin_component.revision,
-                }),
-            },
-        )
-        .await?;
-    let grant_b = client
-        .create_environment_plugin_grant(
-            &env.id.0,
-            &EnvironmentPluginGrantCreation {
-                plugin_registration_id: plugin_b.id,
-            },
-        )
-        .await?;
-
     let mut params_a = BTreeMap::new();
     params_a.insert("callback-url".to_string(), callback_url_a);
     let mut params_b = BTreeMap::new();
@@ -2231,7 +2207,7 @@ async fn oplog_processor_multiple_plugins_independent(
         .component(&env.id, "it_agent_counters_release")
         .name("it:agent-counters")
         .with_parametrized_plugin("Repository", &grant_a.id, 0, params_a)
-        .with_parametrized_plugin("Repository", &grant_b.id, 1, params_b)
+        .with_parametrized_plugin("Repository", &grant_a.id, 1, params_b)
         .store()
         .await?;
 
@@ -2272,6 +2248,87 @@ async fn oplog_processor_multiple_plugins_independent(
     assert_function_names(&batches_b, &["agent-initialization", "add", "add", "add"]);
     assert_unique_oplog_indices(&batches_a);
     assert_unique_oplog_indices(&batches_b);
+
+    let oplog = user.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let mut first_checkpoints = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in oplog {
+        if let PublicOplogEntry::OplogProcessorCheckpoint(checkpoint) = entry.entry
+            && seen.insert(checkpoint.plugin.installation_id)
+        {
+            first_checkpoints.push((
+                checkpoint.plugin.installation_name,
+                checkpoint.target_agent_id,
+            ));
+        }
+    }
+    assert_eq!(first_checkpoints.len(), 2);
+    assert_eq!(first_checkpoints[0].0, "processor-0");
+    assert_eq!(first_checkpoints[1].0, "processor-1");
+    assert_ne!(first_checkpoints[0].1, first_checkpoints[1].1);
+
+    let (new_url, received_updated, _server_updated) = start_callback_server().await;
+    let updated = user
+        .update_component_with(
+            &component.id,
+            component.revision,
+            None,
+            Some(BTreeMap::from([(
+                AgentTypeName("Repository".to_string()),
+                AgentTypeProvisionConfigUpdate {
+                    plugin_updates: vec![PluginInstallationAction::Update(
+                        PluginInstallationUpdate {
+                            installation_name: "processor-0".to_string(),
+                            new_priority: None,
+                            new_parameters: Some(BTreeMap::from([(
+                                "callback-url".to_string(),
+                                new_url,
+                            )])),
+                        },
+                    )],
+                    ..Default::default()
+                },
+            )])),
+            Vec::new(),
+        )
+        .await?;
+    let repository = AgentTypeName("Repository".to_string());
+    let initial_plugins = &component.metadata.agent_type_provision_configs[&repository].plugins;
+    let updated_plugins = &updated.metadata.agent_type_provision_configs[&repository].plugins;
+    assert_eq!(initial_plugins.len(), 2);
+    assert_eq!(updated_plugins.len(), 2);
+    assert_ne!(
+        initial_plugins[0].installation_id,
+        initial_plugins[1].installation_id
+    );
+    for (initial, updated) in initial_plugins.iter().zip(updated_plugins) {
+        assert_eq!(initial.installation_name, updated.installation_name);
+        assert_eq!(initial.installation_id, updated.installation_id);
+    }
+    user.auto_update_worker(&worker_id, updated.revision, false)
+        .await?;
+    user.wait_for_status(&worker_id, AgentStatus::Idle, Duration::from_secs(30))
+        .await?;
+    user.invoke_and_await_agent(
+        &updated,
+        &repo_id,
+        "add",
+        data_value!("G1003", "New revision"),
+    )
+    .await?;
+    let updated_batches =
+        wait_for_invocations(&received_updated, 1, Duration::from_secs(120)).await;
+    assert_function_names(&updated_batches, &["add"]);
+    let unchanged_batches = wait_for_invocations(&received_b, 5, Duration::from_secs(120)).await;
+    assert_function_names(
+        &unchanged_batches,
+        &["agent-initialization", "add", "add", "add", "add"],
+    );
+    assert_function_names(
+        &received_a.lock().unwrap(),
+        &["agent-initialization", "add", "add", "add"],
+    );
+    assert_eq!(find_plugin_workers(&user, &worker_id).await.len(), 2);
 
     Ok(())
 }
@@ -2492,6 +2549,7 @@ async fn oplog_processor_activation_mid_stream(
                 golem_common::model::agent::AgentTypeName("Repository".to_string()),
                 golem_common::model::component::AgentTypeProvisionConfigUpdate {
                     plugin_updates: vec![PluginInstallationAction::Install(PluginInstallation {
+                        installation_name: "processor".to_string(),
                         environment_plugin_grant_id: oplog_processor_plugin_grant.id,
                         priority: PluginPriority(0),
                         parameters: plugin_params,
@@ -2657,7 +2715,7 @@ async fn oplog_processor_deactivation(deps: &EnvBasedTestDependencies) -> anyhow
                 golem_common::model::component::AgentTypeProvisionConfigUpdate {
                     plugin_updates: vec![PluginInstallationAction::Uninstall(
                         PluginUninstallation {
-                            environment_plugin_grant_id: oplog_processor_plugin_grant.id,
+                            installation_name: "processor-0".to_string(),
                         },
                     )],
                     ..Default::default()
@@ -3027,6 +3085,205 @@ async fn oplog_processor_no_resend_after_confirmed(
         final_count, 4,
         "No resend after confirmed delivery — got {final_count} invocations instead of 4"
     );
+
+    Ok(())
+}
+
+// ============================================================================
+// A guest's oplog read and the parameters of a plugin installation
+// ============================================================================
+
+/// The byte strings in the JSON form of a typed value: lists of `u8` values and binary payloads.
+fn byte_strings(value: &serde_json::Value, out: &mut Vec<Vec<u8>>) {
+    match value {
+        serde_json::Value::Array(items) => {
+            let as_u8 = |item: &serde_json::Value| {
+                let number = match item {
+                    serde_json::Value::Object(map) if map.get("kind") == Some(&"u8".into()) => {
+                        map.get("value")
+                    }
+                    other => Some(other),
+                };
+                number
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u8::try_from(n).ok())
+            };
+            match items.iter().map(as_u8).collect::<Option<Vec<u8>>>() {
+                Some(bytes) if !bytes.is_empty() => out.push(bytes),
+                _ => items.iter().for_each(|item| byte_strings(item, out)),
+            }
+        }
+        serde_json::Value::Object(map) => map.values().for_each(|item| byte_strings(item, out)),
+        _ => {}
+    }
+}
+
+/// The byte strings that the host-call responses of an oplog hold, such as the chunks that a
+/// guest's oplog reads recorded.
+fn recorded_response_bytes(oplog: &[PublicOplogEntryWithIndex]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for entry in oplog {
+        if let PublicOplogEntry::End(end) = &entry.entry
+            && let Some(response) = &end.response
+        {
+            byte_strings(&serde_json::to_value(response.value()).unwrap(), &mut out);
+        }
+    }
+    out
+}
+
+/// The chunks that the guest's oplog reads recorded, as text.
+fn recorded_chunks(oplog: &[PublicOplogEntryWithIndex]) -> Vec<String> {
+    recorded_response_bytes(oplog)
+        .into_iter()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .collect()
+}
+
+/// A REST oplog read shows the parameters of a plugin installation. The guest's own oplog keeps
+/// a copy of every chunk that the guest reads with `get-oplog` and `search-oplog`, and these
+/// chunks show the installation without its parameters. A replay after an executor restart
+/// returns the recorded chunks, and a new read after it also shows no parameters.
+#[test]
+#[tracing::instrument]
+async fn a_guest_oplog_read_records_no_installation_parameters(
+    deps: &EnvBasedTestDependencies,
+    cluster_control: &WorkerExecutorClusterControlStub,
+) -> anyhow::Result<()> {
+    const PLUGIN_NAME: &str = "oplog-processor-guest-read";
+    const MARKER: &str = "parametermarker5c1d";
+
+    let user = deps.user().await?;
+    let client = user.registry_service_client().await;
+    let (_, env) = user.app_and_env().await?;
+
+    let (callback_url, _received_batches, _http_server) = start_callback_server().await;
+
+    let plugin_component = user
+        .component(&env.id, "oplog_processor_release")
+        .store()
+        .await?;
+    let plugin = client
+        .create_plugin(
+            &user.account_id.0,
+            &PluginRegistrationCreation {
+                name: PLUGIN_NAME.to_string(),
+                version: "v1".to_string(),
+                description: "A test".to_string(),
+                icon: Base64(Vec::new()),
+                homepage: "none".to_string(),
+                spec: PluginSpecDto::OplogProcessor(OplogProcessorPluginSpec {
+                    component_id: plugin_component.id,
+                    component_revision: plugin_component.revision,
+                }),
+            },
+        )
+        .await?;
+    let grant = client
+        .create_environment_plugin_grant(
+            &env.id.0,
+            &EnvironmentPluginGrantCreation {
+                plugin_registration_id: plugin.id,
+            },
+        )
+        .await?;
+
+    let parameters = BTreeMap::from([
+        ("callback-url".to_string(), callback_url),
+        ("marker".to_string(), MARKER.to_string()),
+    ]);
+    let component = user
+        .component(&env.id, "golem_it_host_api_tests_release")
+        .name("golem-it:host-api-tests")
+        .with_parametrized_plugin("GolemHostApi", &grant.id, 0, parameters)
+        .store()
+        .await?;
+    let agent_id = agent_key!("GolemHostApi", "guest-oplog-read");
+    let worker_id = user.start_agent(&component.id, agent_id.clone()).await?;
+
+    assert_eq!(
+        user.invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "read_own_oplog_result",
+            data_value!()
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?,
+        Ok(())
+    );
+    assert_eq!(
+        user.invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "search_own_oplog_result",
+            data_value!("create"),
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?,
+        Ok(())
+    );
+
+    // A REST read shows the installation with its parameters.
+    let oplog = user.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
+    let PublicOplogEntry::Create(create) = &oplog[0].entry else {
+        panic!("the first entry is not Create: {:?}", oplog[0].entry);
+    };
+    assert!(
+        create.initial_active_plugins.iter().any(|plugin| {
+            plugin.plugin_name == PLUGIN_NAME
+                && plugin.parameters.get("marker").map(String::as_str) == Some(MARKER)
+        }),
+        "{create:?}"
+    );
+
+    // Both recorded chunks show the installation, and neither shows its parameters.
+    let chunks = recorded_chunks(&oplog);
+    let with_installation = chunks
+        .iter()
+        .filter(|chunk| chunk.contains(PLUGIN_NAME))
+        .count();
+    assert!(with_installation >= 2, "{chunks:?}");
+    for chunk in &chunks {
+        assert!(!chunk.contains(MARKER), "a recorded chunk: {chunk}");
+    }
+
+    // The agent is reconstructed from its oplog and reads it again.
+    cluster_control
+        .kill_all_and_wait(60_000)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    cluster_control.restart_all().await;
+    user.wait_for_statuses(
+        &worker_id,
+        &[AgentStatus::Idle, AgentStatus::Running],
+        Duration::from_secs(60),
+    )
+    .await?;
+    assert_eq!(
+        user.invoke_and_await_agent(
+            &component,
+            &agent_id,
+            "read_own_oplog_result",
+            data_value!()
+        )
+        .await?
+        .into_typed::<Result<(), String>>()?,
+        Ok(())
+    );
+
+    let chunks = recorded_chunks(&user.get_oplog(&worker_id, OplogIndex::INITIAL).await?);
+    let with_installation_after_restart = chunks
+        .iter()
+        .filter(|chunk| chunk.contains(PLUGIN_NAME))
+        .count();
+    assert!(
+        with_installation_after_restart > with_installation,
+        "{chunks:?}"
+    );
+    for chunk in &chunks {
+        assert!(!chunk.contains(MARKER), "a recorded chunk: {chunk}");
+    }
 
     Ok(())
 }

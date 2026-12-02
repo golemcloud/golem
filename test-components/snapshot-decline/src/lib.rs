@@ -66,6 +66,7 @@ fn definition() -> AgentType {
         mode: AgentMode::Durable,
         serial: true,
         http_mount: None,
+        a2a: None,
         snapshotting: Snapshotting::Enabled(SnapshottingConfig::Default),
         config: vec![],
     }

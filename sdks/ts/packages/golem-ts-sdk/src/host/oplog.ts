@@ -36,6 +36,7 @@ export type Datetime = OplogTypes.Datetime;
 export type SchemaValueTree = OplogTypes.SchemaValueTree;
 export type ComponentRevision = OplogTypes.ComponentRevision;
 export type OplogIndex = OplogTypes.OplogIndex;
+export type SecretStandInCreatedParameters = OplogTypes.SecretStandInCreatedParameters;
 export type SnapshotBasedUpdateParameters = OplogTypes.SnapshotBasedUpdateParameters;
 export type Attribute = OplogTypes.Attribute;
 export type AttributeValue = OplogTypes.AttributeValue;
@@ -54,7 +55,6 @@ export type ExternalSpanData = OplogTypes.ExternalSpanData;
 export type OplogErrorKind = OplogTypes.OplogErrorKind;
 export type ErrorParameters = OplogTypes.ErrorParameters;
 export type OplogRegion = OplogTypes.OplogRegion;
-export type JumpParameters = OplogTypes.JumpParameters;
 export type SetRetryPolicyParameters = OplogTypes.SetRetryPolicyParameters;
 export type TypedSchemaValue = OplogTypes.TypedSchemaValue;
 export type AgentInitializationParameters = OplogTypes.AgentInitializationParameters;
@@ -146,7 +146,7 @@ export type OplogEntry = OplogTypes.OplogEntry;
 
 // Enriched types containing UUID-based fields
 
-export type EnvironmentPluginGrantId = {
+export type PluginInstallationId = {
   uuid: Uuid;
 };
 
@@ -189,7 +189,6 @@ export type PublicOplogEntry =
   | { tag: 'suspend'; val: Timestamp }
   | { tag: 'error'; val: ErrorParameters }
   | { tag: 'recovery-succeeded'; val: Timestamp }
-  | { tag: 'jump'; val: JumpParameters }
   | { tag: 'interrupted'; val: Timestamp }
   | { tag: 'exited'; val: Timestamp }
   | { tag: 'set-retry-policy'; val: SetRetryPolicyParameters }
@@ -216,6 +215,7 @@ export type PublicOplogEntry =
   | { tag: 'snapshot-confirmed'; val: SnapshotConfirmedParameters }
   | { tag: 'span-closed'; val: SpanClosedParameters }
   | { tag: 'filesystem-ordering-point'; val: FilesystemOrderingPointParameters }
+  | { tag: 'secret-stand-in-created'; val: SecretStandInCreatedParameters }
   | { tag: 'oplog-processor-checkpoint'; val: OplogProcessorCheckpointParameters };
 
 // Wrapping helpers

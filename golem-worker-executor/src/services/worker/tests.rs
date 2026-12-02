@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::services::oplog::retention::OplogRetention;
 use golem_common::model::InvocationId;
 
 use super::*;
@@ -180,6 +181,14 @@ impl OplogService for IndexTestOplogService {
         _expected_epoch: golem_common::model::ShardEpoch,
     ) -> Result<(), crate::services::oplog::OplogError> {
         Ok(())
+    }
+
+    async fn retention(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        Ok(OplogRetention::FULL)
     }
 
     async fn delete(
@@ -745,11 +754,30 @@ async fn unreadable_status_cache_is_refolded_and_replaced() {
 
 #[test]
 async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
+    use golem_common::base_model::oplog::secret::{SecretStandInIdentity, SecretStandInMapping};
+
+    let mapping = SecretStandInMapping {
+        holder_environment_id: EnvironmentId::new(),
+        holder: AgentId::from_parts(7, 2),
+        identity: SecretStandInIdentity {
+            environment_id: EnvironmentId::new(),
+            owner: golem_common::schema::schema_value::SecretOwner::Environment,
+            secret_id: Uuid::new_v4(),
+        },
+        path: vec!["service".into(), "token".into()],
+        stand_in: format!("golem_secret_{}", "a3".repeat(32)),
+    };
+    let mut suffix = mapping.clone();
+    suffix.identity.secret_id = Uuid::new_v4();
+    suffix.stand_in = format!("golem_secret_{}", "b4".repeat(32));
     let storage = Arc::new(InMemoryKeyValueStorage::new());
     let service = DefaultWorkerService::new(
         storage.clone(),
         Arc::new(ShardServiceDefault::new()),
-        Arc::new(IndexTestOplogService::new(BTreeMap::new())),
+        Arc::new(IndexTestOplogService::new(BTreeMap::from([(
+            OplogIndex::from_u64(11),
+            OplogEntry::secret_stand_in_created(Box::new(suffix.clone())),
+        )]))),
         Arc::new(IndexTestComponentService),
         Arc::new(GolemConfig::default()),
     );
@@ -759,6 +787,7 @@ async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
     let namespace = DefaultWorkerService::status_namespace(&owned_agent_id, fingerprint);
     let status = AgentStatusRecord {
         oplog_idx: OplogIndex::from_u64(10),
+        secret_stand_ins: vec![mapping.clone()],
         skipped_regions: DeletedRegions::from_regions([OplogRegion {
             start: OplogIndex::from_u64(3),
             end: OplogIndex::from_u64(5),
@@ -789,13 +818,22 @@ async fn remembered_status_baseline_recovers_complete_hash_after_cache_loss() {
         .await
         .unwrap();
 
-    assert_eq!(
-        service
-            .read_split_status(&owned_agent_id, namespace)
-            .await
-            .unwrap(),
-        Some(status)
-    );
+    let restored = service
+        .read_split_status(&owned_agent_id, namespace)
+        .await
+        .unwrap();
+    assert_eq!(restored, Some(status));
+    let reconstructed = crate::worker::status::try_fold_status_from(
+        &service,
+        &owned_agent_id,
+        AgentMode::Durable,
+        restored.unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reconstructed.oplog_idx, OplogIndex::from_u64(11));
+    assert_eq!(reconstructed.secret_stand_ins, vec![mapping, suffix]);
 }
 
 #[test]
@@ -2493,6 +2531,14 @@ impl OplogService for FakeOplogService {
         Ok(())
     }
 
+    async fn retention(
+        &self,
+        _owned_agent_id: &OwnedAgentId,
+        _agent_mode: AgentMode,
+    ) -> Result<OplogRetention, UnreadableOplog> {
+        Ok(OplogRetention::FULL)
+    }
+
     async fn delete(
         &self,
         _lifecycle: &mut OplogLifecycleGuard,
@@ -3685,6 +3731,53 @@ fn batch(cursor: &str, examined_keys: u64) -> ScanPage {
         agent_ids: vec![],
         examined_keys,
     }
+}
+
+#[test]
+async fn invocation_result_index_catches_up_from_the_stored_retained_start() {
+    use crate::services::oplog::retention::test_oplog::{RetainedOplog, dated_entry};
+    use golem_common::model::ShardEpoch;
+
+    let oplog = RetainedOplog::new().await;
+    let _handle = oplog.create(oplog.create_entry(), ShardEpoch(1)).await;
+    let key = idempotency_key("retained");
+    let mut entries = BTreeMap::new();
+    invocation_pair(&mut entries, 4, &key);
+    oplog
+        .add(
+            [dated_entry(2), dated_entry(3)]
+                .into_iter()
+                .chain(entries.into_values()),
+        )
+        .await;
+    oplog.advance(4).await;
+
+    let service = DefaultWorkerService::new(
+        oplog.key_value_storage(),
+        Arc::new(ShardServiceDefault::new()),
+        oplog.service.clone(),
+        Arc::new(IndexTestComponentService),
+        Arc::new(GolemConfig::default()),
+    );
+    let status = invocation_status(5, 0, &[], 0, DeletedRegions::new());
+    let fingerprint = invocation_index_fingerprint();
+    service
+        .catch_up_invocation_result_index(
+            &oplog.owned_agent_id,
+            AgentMode::Durable,
+            fingerprint,
+            &status,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .lookup_invocation_result_index(&oplog.owned_agent_id, fingerprint, &status, &key)
+            .await
+            .map(positions_only)
+            .unwrap(),
+        InvocationResultIndexLookup::Found(result_at(5))
+    );
 }
 
 #[test]

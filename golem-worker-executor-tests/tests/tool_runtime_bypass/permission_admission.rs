@@ -1431,7 +1431,7 @@ async fn existing_owner_schedule_retry_repairs_lost_wake_with_original_pending_i
 
     let key = IdempotencyKey::fresh();
     let request_key = golem_common::model::InvocationRequestKey::external(
-        fixture.executor.auth_ctx().idempotency_scope(),
+        fixture.executor.idempotency_scope(),
         Some(&key),
     );
     let stored_key = fixture
@@ -1619,6 +1619,7 @@ async fn invoke_owner_method_with_scope(
     let result = fixture
         .executor
         .invoke_agent_session(InvocationStart {
+            requires_own_record: false,
             target: Some(crate::agent::id_target(&fixture.owner_id)),
             constructor: None,
             component_id: Some(fixture.owner_component.id.into()),

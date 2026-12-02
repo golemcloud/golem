@@ -15,6 +15,7 @@
 use super::*;
 use crate::durable_host::attribution::InvocationAttribution;
 use futures::FutureExt;
+use golem_service_base::error::worker_executor::OplogFailure;
 use test_r::test;
 
 #[test]
@@ -195,6 +196,37 @@ async fn abandoned_final_initiation_window_preserves_accepted_start_cleanup() {
     assert_eq!(counter.load(Ordering::Acquire), 1);
     drop(event);
     assert_eq!(counter.load(Ordering::Acquire), 0);
+}
+
+// A guest drop before the owned start hands its session over keeps the span rule of the accepted
+// `Start`: a span observer's span is left to the observer, any other span is closed by the
+// `Cancelled`.
+#[test]
+fn guest_drop_before_handover_keeps_the_span_owner_of_the_accepted_start() {
+    for close_start_span in [false, true] {
+        let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let start_idx = OplogIndex::from_u64(8);
+        let mut session = live_unfinished_handle::<Cancellable>(start_idx, sink.clone());
+        let mut call = session.dropped_call_snapshot(None);
+        call.close_start_span = close_start_span;
+        let accepted = AcceptedAccessStart::<Cancellable> {
+            result: Some((start_idx, PendingUpload::already_durable())),
+            call: Some(call),
+            marker: Arc::new(AtomicBool::new(false)),
+            sink: Some(sink.clone()),
+            cleanup_sink: Some(sink),
+            teardown: TeardownProbe::never(),
+            _policy: PhantomData,
+        };
+        let (_, state) = accepted.into_executing(LiveCallPermit::new(counter));
+        drop(std::mem::replace(&mut session.state, state));
+        session.discard_after_guest_drop();
+        let Ok(DropEvent::UnfinishedCancellable { call }) = events.try_recv() else {
+            panic!("the dropped call must queue its cancellation");
+        };
+        assert_eq!(call.close_start_span, close_start_span);
+    }
 }
 
 pub fn live_unfinished_handle<P: DropPolicy>(
@@ -919,10 +951,17 @@ async fn a_required_claim_of_a_locally_live_store_names_the_surviving_history() 
     };
 
     // An ordinary claim of a Store that continued live is a new live call of that Store.
-    let ordinary =
-        claims::claim_for_store(replay_state.clone(), claim(), true, false, |_, _| {}, None)
-            .await
-            .unwrap();
+    let ordinary = claims::claim_for_store(
+        replay_state.clone(),
+        claim(),
+        true,
+        false,
+        false,
+        |_, _| {},
+        None,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         ordinary,
         ReplayStartClaimOutcome::StoreAlreadyLive
@@ -930,7 +969,16 @@ async fn a_required_claim_of_a_locally_live_store_names_the_surviving_history() 
 
     // A required claim runs with historical admission and names the entry the cursor holds.
     let divergence = required_divergence(
-        claims::claim_for_store(replay_state.clone(), claim(), true, true, |_, _| {}, None).await,
+        claims::claim_for_store(
+            replay_state.clone(),
+            claim(),
+            true,
+            true,
+            false,
+            |_, _| {},
+            None,
+        )
+        .await,
     );
     assert_eq!(
         divergence.oplog_index,
@@ -972,6 +1020,7 @@ async fn a_required_claim_at_the_end_of_the_history_has_end_of_history_as_expect
                 ),
                 store_continued_live,
                 true,
+                false,
                 |_, _| {},
                 None,
             )
@@ -1023,6 +1072,7 @@ async fn a_required_claim_of_a_deleted_start_keeps_its_index() {
                 ),
                 store_continued_live,
                 true,
+                false,
                 |_, _| {},
                 None,
             )
@@ -1065,8 +1115,7 @@ async fn an_undecodable_recorded_request_is_unreadable_at_its_start() {
 
     let WorkerExecutorError::OplogFailed {
         agent_id: failed,
-        details,
-        ..
+        failure: OplogFailure::Failed { details },
     } = &error
     else {
         panic!("expected an unreadable oplog, got {error:?}");

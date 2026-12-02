@@ -18,8 +18,8 @@ use crate::services::oplog::{
 };
 use golem_common::model::durable_stream::StreamSessionRecord;
 use golem_common::model::oplog::payload::types::{
-    PublicRpcResponse, PublicToolOperationTerminal, RecordedRpcResult, RecordedToolResult,
-    RemoteResultReference, SerializableCustomToolError, SerializableToolError,
+    PublicRpcResponse, PublicSecretDisguised, PublicToolOperationTerminal, RecordedRpcResult,
+    RecordedToolResult, RemoteResultReference, SerializableCustomToolError, SerializableToolError,
     SerializableToolOperationTerminal, SerializableToolResultValue, SerializableToolRpcError,
     SerializableToolStructuredResult,
 };
@@ -46,6 +46,13 @@ pub(super) fn host_response_to_public_value(
             .into_typed_schema_value()
             .map_err(|error| error.to_string())
         }
+        HostResponse::SecretDisguised(response) => PublicSecretDisguised {
+            result: response
+                .result
+                .map(|reference| format!("‹secret {}›", reference.path.join("."))),
+        }
+        .into_typed_schema_value()
+        .map_err(|error| error.to_string()),
         response => response
             .into_typed_schema_value()
             .map_err(|error| error.to_string()),
@@ -329,7 +336,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                 };
                 let initial_plugins = plugins
                     .iter()
-                    .filter(|&p| initial_active_plugins.contains(&p.environment_plugin_grant_id))
+                    .filter(|&p| initial_active_plugins.contains(&p.installation_id))
                     .cloned()
                     .map(make_plugin_installation_description)
                     .collect();
@@ -693,9 +700,6 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::RecoverySucceeded { timestamp } => Ok(PublicOplogEntry::RecoverySucceeded(
                 RecoverySucceededParams { timestamp },
             )),
-            OplogEntry::Jump {
-                timestamp, jump, ..
-            } => Ok(PublicOplogEntry::Jump(JumpParams { timestamp, jump })),
             OplogEntry::Interrupted { timestamp } => {
                 Ok(PublicOplogEntry::Interrupted(InterruptedParams {
                     timestamp,
@@ -812,7 +816,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .owner_plugins(owner_kind, agent_type_name)
                     .unwrap_or_default()
                     .iter()
-                    .filter(|&p| new_active_plugins.contains(&p.environment_plugin_grant_id))
+                    .filter(|&p| new_active_plugins.contains(&p.installation_id))
                     .cloned()
                     .map(make_plugin_installation_description)
                     .collect();
@@ -928,7 +932,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             }
             OplogEntry::ActivatePlugin {
                 timestamp,
-                plugin_grant_id,
+                installation_id,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -941,7 +945,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .and_then(|plugins| {
                         plugins
                             .iter()
-                            .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                            .find(|p| p.installation_id == installation_id)
                     })
                     .cloned()
                     .ok_or("plugin not found in metadata".to_string())?;
@@ -954,7 +958,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             }
             OplogEntry::DeactivatePlugin {
                 timestamp,
-                plugin_grant_id,
+                installation_id,
             } => {
                 let metadata = components
                     .get_metadata(owner_component_id, Some(component_revision))
@@ -967,7 +971,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     .and_then(|plugins| {
                         plugins
                             .iter()
-                            .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                            .find(|p| p.installation_id == installation_id)
                     })
                     .cloned()
                     .ok_or("plugin not found in metadata".to_string())?;
@@ -1088,7 +1092,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             })),
             OplogEntry::OplogProcessorCheckpoint {
                 timestamp,
-                plugin_grant_id,
+                installation_id,
                 source_component_revision,
                 target_agent_id,
                 confirmed_up_to,
@@ -1100,7 +1104,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     pinned_plugins
                         .ok_or_else(|| "standalone owner has no activation".to_string())?
                         .iter()
-                        .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                        .find(|p| p.installation_id == installation_id)
                         .cloned()
                 } else {
                     components
@@ -1111,7 +1115,7 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                         .owner_plugins(owner_kind, agent_type_name)
                         .unwrap_or_default()
                         .iter()
-                        .find(|p| p.environment_plugin_grant_id == plugin_grant_id)
+                        .find(|p| p.installation_id == installation_id)
                         .cloned()
                 }
                 .ok_or("plugin not found in metadata".to_string())?;
@@ -1334,6 +1338,12 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     reason,
                 },
             )),
+            OplogEntry::SecretStandInCreated { timestamp, mapping } => Ok(
+                PublicOplogEntry::SecretStandInCreated(SecretStandInCreatedParams {
+                    timestamp,
+                    secret: format!("‹secret {}›", mapping.path.join(".")),
+                }),
+            ),
             OplogEntry::CardDerived {
                 timestamp,
                 card,
@@ -1413,7 +1423,8 @@ fn make_plugin_installation_description(
     installation: InstalledPlugin,
 ) -> PluginInstallationDescription {
     PluginInstallationDescription {
-        environment_plugin_grant_id: installation.environment_plugin_grant_id,
+        installation_id: installation.installation_id,
+        installation_name: installation.installation_name,
         plugin_priority: installation.priority,
         plugin_name: installation.plugin_name,
         plugin_version: installation.plugin_version,

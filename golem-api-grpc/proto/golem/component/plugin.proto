@@ -14,6 +14,10 @@ message EnvironmentPluginGrantId {
   golem.common.UUID value = 1;
 }
 
+message PluginInstallationId {
+  golem.common.UUID value = 1;
+}
+
 message PluginInstallation {
   EnvironmentPluginGrantId environment_plugin_grant_id = 1;
   int32 priority = 2;
@@ -27,4 +31,6 @@ message PluginInstallation {
   optional uint64 oplog_processor_component_revision = 8;
 
   golem.common.AccountId installed_by = 9;
+  PluginInstallationId installation_id = 10;
+  string installation_name = 11;
 }

@@ -10,7 +10,7 @@ use super::*;
 /// after the snapshot refers to metadata before it, and the scan starts after the snapshot. A
 /// consumer stream re-observation reads its original record directly, wherever it is.
 ///
-/// Jump and revert regions after the snapshot stay in the scanned range, because a later
+/// Revert regions after the snapshot stay in the scanned range, because a later
 /// re-observation can refer to an observation that such a region removed. When the skipped
 /// regions do not cover the whole replaced prefix, the history before the snapshot is still
 /// replayed, and the scan starts at `INITIAL`.
@@ -1022,6 +1022,7 @@ pub(super) mod read_error_tests {
     use golem_common::model::environment::EnvironmentId;
     use golem_common::model::oplog::OplogPayload;
     use golem_common::model::{RetryConfig, Timestamp};
+    use golem_service_base::error::worker_executor::OplogFailure;
     use golem_service_base::storage::blob::memory::InMemoryBlobStorage;
     use test_r::test;
 
@@ -1078,7 +1079,8 @@ pub(super) mod read_error_tests {
         index: u64,
     ) {
         let WorkerExecutorError::OplogFailed {
-            agent_id, details, ..
+            agent_id,
+            failure: OplogFailure::Failed { details },
         } = error
         else {
             panic!("expected an unreadable oplog, got {error:?}");

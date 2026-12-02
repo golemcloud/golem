@@ -14,6 +14,7 @@
 
 pub mod matcher;
 pub mod payload;
+mod processor_batch;
 mod protobuf;
 mod public_types;
 pub(crate) mod raw_types;
@@ -91,10 +92,6 @@ impl OplogEntry {
                 ..
             }
             | OplogEntry::AgentInvocationFailed {
-                entity_parent_start_index,
-                ..
-            }
-            | OplogEntry::Jump {
                 entity_parent_start_index,
                 ..
             }
@@ -182,7 +179,8 @@ impl OplogEntry {
                 entity_parent_start_index,
                 ..
             } => EntityAttribution::of_store(*entity_parent_start_index),
-            OplogEntry::Create { .. }
+            OplogEntry::SecretStandInCreated { .. }
+            | OplogEntry::Create { .. }
             | OplogEntry::Start { .. }
             | OplogEntry::End { .. }
             | OplogEntry::Cancelled { .. }
@@ -277,7 +275,6 @@ impl OplogEntry {
             | OplogEntry::Suspend { .. }
             | OplogEntry::Error { .. }
             | OplogEntry::RecoverySucceeded { .. }
-            | OplogEntry::Jump { .. }
             | OplogEntry::Interrupted { .. }
             | OplogEntry::Exited { .. }
             | OplogEntry::PendingAgentInvocation { .. }
@@ -301,6 +298,7 @@ impl OplogEntry {
             | OplogEntry::RolledBackRemoteTransaction { .. }
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
+            | OplogEntry::SecretStandInCreated { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::SetRetryPolicy { .. }
             | OplogEntry::RemoveRetryPolicy { .. }
@@ -371,9 +369,9 @@ impl OplogScopeProjection {
                 parent_start_index: Some(parent_start_index),
                 ..
             } => self.starts.contains(parent_start_index),
+            OplogEntry::SecretStandInCreated { .. } => false,
             OplogEntry::Error { .. }
             | OplogEntry::AgentInvocationFailed { .. }
-            | OplogEntry::Jump { .. }
             | OplogEntry::CreateResource { .. }
             | OplogEntry::DropResource { .. }
             | OplogEntry::SetRetryPolicy { .. }

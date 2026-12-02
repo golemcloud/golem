@@ -17,7 +17,9 @@ use super::{CardId, ParseError};
 use crate::base_model::account_path::AccountPath;
 use crate::base_model::agent::AgentTypeName;
 use crate::base_model::application::ApplicationName;
-use crate::base_model::authority::{Class, EntityIdText};
+use crate::base_model::authority::{
+    AccountVerb, ArtifactVerb, Class, EntityIdText, PackageVerb, Verb,
+};
 use crate::base_model::caller::write_string;
 use crate::base_model::environment::EnvironmentName;
 use crate::base_model::tool::ToolName;
@@ -215,15 +217,20 @@ impl FromStr for OwnerPattern {
 }
 
 impl OwnerPattern {
-    /// Reads an exact entity ID only in a class that governs such entities: a card ID in
-    /// `card`, a promise ID in `promise`, and an opaque ID in `webhook`, `artifact` and
-    /// `package`. Other owners use the shared selector grammar.
+    /// Reads an exact entity ID only in a class that governs such entities: an invocation ID in
+    /// `invocation`; a card ID, a promise ID or an invocation ID in `card`; a promise ID in
+    /// `promise`; and an opaque ID in `webhook`, `artifact` and `package`. `card` takes no opaque
+    /// ID, because it could not tell a webhook or an artifact from any other text. Other owners
+    /// use the shared selector grammar, which reads an issued agent ID first.
     pub fn parse_for_class(class: Class, text: &str) -> Result<Self, ParseError> {
         if let Ok(owner) = text.parse() {
             return Ok(owner);
         }
         let entity = match class {
-            Class::Card => text.parse::<CardId>().is_ok(),
+            Class::Invocation => is_invocation_id(text),
+            Class::Card => {
+                text.parse::<CardId>().is_ok() || is_promise_id(text) || is_invocation_id(text)
+            }
             Class::Promise => is_promise_id(text),
             Class::Webhook | Class::Artifact | Class::Package => {
                 !text.is_empty()
@@ -241,31 +248,81 @@ impl OwnerPattern {
         }
     }
 
-    /// The secret classes distinguish environment-owned secrets from principal-owned secrets.
-    /// Other classes apply their catalog's owner rules separately.
-    pub fn validate_for_class(&self, class: Class) -> Result<(), ParseError> {
-        let wider = matches!(
+    /// Whether a grant of `class` may name this owner, for `verb` or, with `None`, for `*`.
+    /// Most classes accept an account subtree; `artifact : read` takes one artifact, and
+    /// `account : view-installation` takes only `/` or `/**`. An entity ID, the tool at a field
+    /// and the tool itself are owners only in the classes that govern them.
+    pub fn validate_for_class(&self, class: Class, verb: Option<Verb>) -> Result<(), ParseError> {
+        let account = matches!(self, Self::Account(_));
+        let subtree = matches!(self, Self::Account(AccountPattern::Subtree(_)));
+        let environment = matches!(self, Self::Environment(_));
+        let wide = environment || subtree;
+        let agent = matches!(
             self,
-            Self::Environment(_) | Self::Account(AccountPattern::Subtree(_))
+            Self::Agent(_) | Self::HolderAgent | Self::AgentType { .. }
         );
-        let principal = matches!(
-            self,
-            Self::Agent(_)
-                | Self::HolderAgent
-                | Self::AgentType { .. }
-                | Self::Tool { .. }
-                | Self::ToolSelf
-        );
-        if (class == Class::Secret && !wider)
-            || (class == Class::PrincipalSecret && !(wider || principal))
-        {
-            return Err(ParseError::InvalidOwnerForClass {
+        let tool = matches!(self, Self::Tool { .. });
+        let tool_self = matches!(self, Self::ToolSelf);
+        let entity = matches!(self, Self::Entity(_));
+        let admitted = match class {
+            Class::Filesystem | Class::PrincipalSecret => wide || agent || tool || tool_self,
+            Class::Oplog => wide || agent || tool,
+            Class::Agent => wide || agent,
+            Class::Tool => wide || tool || matches!(self, Self::ToolField(_)),
+            Class::Invocation => wide || agent || tool || entity,
+            Class::Promise | Class::Webhook => wide || entity,
+            Class::Artifact => match verb {
+                Some(Verb::Artifact(ArtifactVerb::Read)) => entity,
+                Some(Verb::Artifact(ArtifactVerb::View)) => wide,
+                _ => wide || entity,
+            },
+            Class::Package => match verb {
+                Some(Verb::Package(PackageVerb::Publish)) => account,
+                Some(_) => entity || subtree,
+                None => account || entity,
+            },
+            Class::Card => account || environment || entity,
+            Class::Account => match verb {
+                Some(Verb::Account(AccountVerb::ViewInstallation)) => matches!(
+                    self,
+                    Self::Account(AccountPattern::Exact(path) | AccountPattern::Subtree(path))
+                        if path.is_root()
+                ),
+                _ => account,
+            },
+            Class::Network
+            | Class::Plan
+            | Class::AccountUsage
+            | Class::AccountPermissionShare
+            | Class::AccountDomainRegistration => account,
+            Class::Application | Class::Environment | Class::Domain | Class::Protocol => {
+                account || environment
+            }
+            Class::Secret
+            | Class::Quota
+            | Class::Kv
+            | Class::Blob
+            | Class::Rdbms
+            | Class::EnvironmentDomainRegistration
+            | Class::EnvironmentInitialFiles
+            | Class::EnvironmentKvBucket
+            | Class::EnvironmentBlobBucket
+            | Class::Component => wide,
+        };
+        if admitted {
+            Ok(())
+        } else {
+            Err(ParseError::InvalidOwnerForClass {
                 class: class.name().into(),
                 owner: self.to_string(),
-            });
+            })
         }
-        Ok(())
     }
+}
+
+/// Accepts only the canonical text of an invocation ID: a lowercase hyphenated UUID.
+fn is_invocation_id(text: &str) -> bool {
+    Uuid::parse_str(text).is_ok_and(|id| id.hyphenated().to_string() == text)
 }
 
 /// Accepts only the canonical text of a promise ID: `<issued agent ID>/<fingerprint>/<oplog index>`.
