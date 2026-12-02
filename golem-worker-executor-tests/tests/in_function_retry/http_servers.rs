@@ -38,17 +38,24 @@ fn parse_content_length(headers: &str) -> Option<usize> {
         })
 }
 
-pub(crate) async fn start_status_code_retry_http_server(
-    fail_count: usize,
-) -> (u16, Arc<AtomicUsize>, Arc<Mutex<Vec<Option<String>>>>) {
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-    let idempotency_keys = Arc::new(Mutex::new(Vec::new()));
-    let idempotency_keys_clone = idempotency_keys.clone();
+/// A server that answers the first `fail_count` requests with an HTTP error status and later
+/// requests with HTTP 200. It records the idempotency key header of each request.
+pub(crate) struct StatusRetryServer {
+    pub port: u16,
+    pub attempts: Arc<AtomicUsize>,
+    pub idempotency_keys: Arc<Mutex<Vec<Option<String>>>>,
+}
 
-    spawn(
+impl StatusRetryServer {
+    pub(crate) async fn start(fail_count: usize) -> Self {
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+        let idempotency_keys = Arc::new(Mutex::new(Vec::new()));
+        let idempotency_keys_clone = idempotency_keys.clone();
+
+        spawn(
         async move {
             loop {
                 let (mut stream, _) = match listener.accept().await {
@@ -125,20 +132,30 @@ pub(crate) async fn start_status_code_retry_http_server(
         .in_current_span(),
     );
 
-    (port, counter, idempotency_keys)
+        Self {
+            port,
+            attempts: counter,
+            idempotency_keys,
+        }
+    }
 }
 
-/// Starts a server that answers every request with HTTP 500, except the `held_attempt`-th request,
-/// which it answers never. The returned [`Notify`] fires when the held request arrives.
-pub(crate) async fn start_status_500_http_server_holding_attempt(
-    held_attempt: usize,
-) -> (u16, Arc<AtomicUsize>, Arc<Notify>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let held = Arc::new(Notify::new());
+/// A server that answers every request with HTTP 500, except the `held_attempt`-th request,
+/// which it answers never. `held` fires when the held request arrives.
+pub(crate) struct HeldAttemptServer {
+    pub port: u16,
+    pub attempts: Arc<AtomicUsize>,
+    pub held: Arc<Notify>,
+}
 
-    spawn(
+impl HeldAttemptServer {
+    pub(crate) async fn start(held_attempt: usize) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(Notify::new());
+
+        spawn(
         {
             let counter = counter.clone();
             let held = held.clone();
@@ -197,7 +214,12 @@ pub(crate) async fn start_status_500_http_server_holding_attempt(
         .in_current_span(),
     );
 
-    (port, counter, held)
+        Self {
+            port,
+            attempts: counter,
+            held,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -240,27 +262,30 @@ impl WithheldRetryResponse {
     }
 }
 
-/// The first request receives HTTP 500. The replacement request is fully read but receives no
+/// A server whose first request receives HTTP 500. The replacement request is fully read but receives no
 /// response headers, and the server reports when its peer closes. Later requests receive HTTP 200
 /// so the interrupted invocation can reconstruct and finish after resume.
-pub(crate) async fn start_withheld_status_retry_http_server() -> (
-    u16,
-    Arc<AtomicUsize>,
-    Arc<Mutex<Vec<CapturedStatusRetryRequest>>>,
-    WithheldRetryResponse,
-) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
-    let accepted_tx = Arc::new(Mutex::new(Some(accepted_tx)));
-    let (peer_closed_tx, peer_closed_rx) = mpsc::unbounded_channel();
-    let (resumed_accepted_tx, resumed_accepted_rx) = tokio::sync::oneshot::channel();
-    let resumed_accepted_tx = Arc::new(Mutex::new(Some(resumed_accepted_tx)));
-    let release_resumed = Arc::new(tokio::sync::Notify::new());
+pub(crate) struct WithheldRetryServer {
+    pub port: u16,
+    pub attempts: Arc<AtomicUsize>,
+    pub requests: Arc<Mutex<Vec<CapturedStatusRetryRequest>>>,
+    pub response: WithheldRetryResponse,
+}
 
-    spawn(
+impl WithheldRetryServer {
+    pub(crate) async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let accepted_tx = Arc::new(Mutex::new(Some(accepted_tx)));
+        let (peer_closed_tx, peer_closed_rx) = mpsc::unbounded_channel();
+        let (resumed_accepted_tx, resumed_accepted_rx) = tokio::sync::oneshot::channel();
+        let resumed_accepted_tx = Arc::new(Mutex::new(Some(resumed_accepted_tx)));
+        let release_resumed = Arc::new(tokio::sync::Notify::new());
+
+        spawn(
         {
             let counter = counter.clone();
             let requests = requests.clone();
@@ -368,17 +393,18 @@ pub(crate) async fn start_withheld_status_retry_http_server() -> (
         .in_current_span(),
     );
 
-    (
-        port,
-        counter,
-        requests,
-        WithheldRetryResponse {
-            accepted: accepted_rx,
-            peer_closed: peer_closed_rx,
-            resumed_accepted: resumed_accepted_rx,
-            release_resumed,
-        },
-    )
+        Self {
+            port,
+            attempts: counter,
+            requests,
+            response: WithheldRetryResponse {
+                accepted: accepted_rx,
+                peer_closed: peer_closed_rx,
+                resumed_accepted: resumed_accepted_rx,
+                release_resumed,
+            },
+        }
+    }
 }
 
 pub(crate) async fn start_gated_partial_response_http_server(

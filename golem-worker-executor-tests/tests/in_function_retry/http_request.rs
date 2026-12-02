@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::count_oplog_errors_containing;
+use super::http_servers::{HeldAttemptServer, StatusRetryServer, WithheldRetryServer};
 use crate::Tracing;
 use golem_common::model::InterruptKind;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
@@ -38,12 +40,6 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-use super::count_oplog_errors_containing;
-use super::http_servers::{
-    start_status_500_http_server_holding_attempt, start_status_code_retry_http_server,
-    start_withheld_status_retry_http_server,
-};
-
 /// How long the interrupt test waits for the interrupt and for its effects.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -57,7 +53,11 @@ async fn http_status_retry_policy_exposes_latest_response_when_exhausted(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, Default::default()).await?;
-    let (port, counter, idempotency_keys) = start_status_code_retry_http_server(20).await;
+    let StatusRetryServer {
+        port,
+        attempts: counter,
+        idempotency_keys,
+    } = StatusRetryServer::start(20).await;
     let component = executor
         .component_dep(&context.default_environment_id, http_tests)
         .store()
@@ -102,7 +102,11 @@ async fn a_retry_policy_scope_applies_to_a_future_spawned_inside_it_and_ends_wit
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, Default::default()).await?;
-    let (port, counter, _) = start_status_code_retry_http_server(20).await;
+    let StatusRetryServer {
+        port,
+        attempts: counter,
+        ..
+    } = StatusRetryServer::start(20).await;
     let component = executor
         .component_dep(&context.default_environment_id, http_tests)
         .store()
@@ -161,7 +165,11 @@ async fn a_retry_policy_scope_reopened_by_replay_keeps_retrying_after_a_restart(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, Default::default()).await?;
-    let (port, counter, held) = start_status_500_http_server_holding_attempt(4).await;
+    let HeldAttemptServer {
+        port,
+        attempts: counter,
+        held,
+    } = HeldAttemptServer::start(4).await;
     let component = executor
         .component_dep(&context.default_environment_id, http_tests)
         .store()
@@ -233,8 +241,12 @@ async fn p3_status_retry_header_wait_observes_interrupt(
 ) -> anyhow::Result<()> {
     let context = TestContext::new(last_unique_id);
     let executor = start_with_overrides(deps, &context, Default::default()).await?;
-    let (port, attempts, requests, mut replacement) =
-        start_withheld_status_retry_http_server().await;
+    let WithheldRetryServer {
+        port,
+        attempts,
+        requests,
+        response: mut replacement,
+    } = WithheldRetryServer::start().await;
     let component = executor
         .component_dep(&context.default_environment_id, http_tests)
         .store()

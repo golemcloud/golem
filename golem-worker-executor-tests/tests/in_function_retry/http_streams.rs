@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::InlineRetry;
+use super::count_oplog_errors_containing;
+use super::http_servers::start_gated_partial_response_http_server;
 use crate::Tracing;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
@@ -35,9 +37,6 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
-
-use super::count_oplog_errors_containing;
-use super::http_servers::start_gated_partial_response_http_server;
 
 async fn run_response_body_pool_limit_control(
     max_connections: usize,

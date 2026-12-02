@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::InlineRetry;
+use super::count_oplog_errors_containing;
 use crate::Tracing;
 use golem_common::model::account::AccountId;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
@@ -40,8 +41,6 @@ inherit_test_dep!(
     PrecompiledComponent
 );
 inherit_test_dep!(Tracing);
-
-use super::count_oplog_errors_containing;
 
 struct FixedResourceLimits(Arc<AtomicResourceEntry>);
 
