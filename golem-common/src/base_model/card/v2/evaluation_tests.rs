@@ -635,7 +635,7 @@ fn courtesy_cards_give_an_anonymous_caller_no_network_secret_or_identity_authori
         Part {
             verb: verb(Class::Network, "prove-identity"),
             target: PartTarget::Account(customer()),
-            resource: resource(Class::Network, "api.example.com:443"),
+            resource: connect("93.184.216.34", 443).resource,
         },
         Part {
             verb: verb(Class::Secret, "reveal"),
@@ -1283,26 +1283,81 @@ fn wildcard_connects_reach_only_public_addresses() {
     assert!(reaches("connect : 10.0.0.1:5432", "::ffff:10.0.0.1", 5432));
     assert!(!reaches("connect : 10.0.0.1:5432", "::ffff:10.0.0.1", 5433));
 
-    let card = w.card(1, &["network(/acme/customer-1) @ * : connect : *:443"], &[]);
     let facts = Facts::of(&w);
-    for host in ["127.0.0.1", "93.184.216.34", "localhost"] {
-        let part = Part {
-            resource: resource(Class::Network, &format!("{host}:443")),
+    let decide = |card: &Card, part: Part| match run(
+        &w,
+        &facts,
+        Some(&me),
+        &[wallet(card)],
+        &[],
+        &[part],
+        request(None),
+    ) {
+        Evaluation::Allow(_) => Ok(()),
+        Evaluation::Deny(refusal) => Err(refusal),
+    };
+    let refused = Err(Refusal::Error(EvaluationError::PartResource));
+    for name in ["connect", "prove-identity"] {
+        let card = w.card(
+            1,
+            &[&format!("network(/acme/customer-1) @ * : {name} : *:443")],
+            &[&format!(
+                "network(/acme/customer-1) @ * : {name} : 10.0.0.1:443"
+            )],
+        );
+        let part = |resource: ResourcePattern| Part {
+            verb: verb(Class::Network, name),
+            resource,
             ..connect("93.184.216.34", 443)
         };
         assert_eq!(
-            run(
-                &w,
-                &facts,
-                Some(&me),
-                &[wallet(&card)],
-                &[],
-                &[part],
-                request(None)
-            ),
-            Evaluation::Deny(Refusal::Error(EvaluationError::PartResource)),
-            "{host}"
+            decide(&card, part(connect("93.184.216.34", 443).resource)),
+            Ok(())
         );
+        for internal in ["169.254.169.254", "10.0.0.1", "::ffff:10.0.0.1"] {
+            assert_eq!(
+                decide(&card, part(connect(internal, 443).resource)),
+                Err(Refusal::NotCovered { part: 0 }),
+                "{name} {internal}"
+            );
+        }
+        let host_ports = ["127.0.0.1", "169.254.169.254", "93.184.216.34", "localhost"]
+            .map(|host| resource(Class::Network, &format!("{host}:443")));
+        let named = ["localhost", "127.1", "2130706433", "::FFFF:10.0.0.1"].map(|host| {
+            ResourcePattern::Network(NetworkResourcePattern::SocketAddress {
+                host: host.into(),
+                port: 443,
+                this_host: false,
+                hostnames: vec![],
+            })
+        });
+        for resource in host_ports.into_iter().chain(named) {
+            assert_eq!(
+                decide(&card, part(resource.clone())),
+                refused,
+                "{name} {resource:?}"
+            );
+        }
+    }
+
+    let owner = "account.domain-registration(/acme/customer-1) @ *";
+    let domains = w.card(
+        2,
+        &[&format!("{owner} : create : *")],
+        &[&format!("{owner} : create : example.com")],
+    );
+    let register = |domain: &str| Part {
+        verb: verb(Class::AccountDomainRegistration, "create"),
+        target: PartTarget::Account(customer()),
+        resource: ResourcePattern::Text(domain.into()),
+    };
+    assert_eq!(decide(&domains, register("example.org")), Ok(()));
+    assert_eq!(
+        decide(&domains, register("example.com")),
+        Err(Refusal::NotCovered { part: 0 })
+    );
+    for domain in ["Example.COM", "example.com."] {
+        assert_eq!(decide(&domains, register(domain)), refused, "{domain}");
     }
 }
 

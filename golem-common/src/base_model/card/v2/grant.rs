@@ -162,7 +162,7 @@ fn plain_text(text: &str) -> bool {
 
 /// A domain under an account's wildcard registration: lowercase DNS labels, at least two of
 /// them, with no wildcard and no IP address.
-fn is_domain(text: &str) -> bool {
+pub(super) fn is_domain(text: &str) -> bool {
     let labels: Vec<&str> = text.split('.').collect();
     labels.len() >= 2
         && !labels.last().unwrap().bytes().all(|c| c.is_ascii_digit())

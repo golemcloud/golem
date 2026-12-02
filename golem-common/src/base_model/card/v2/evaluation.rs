@@ -17,6 +17,7 @@
 //! [`Directory`] or from [`Observations`], and every error denies.
 
 use super::containment::{exact_environment, places, resource_contains};
+use super::grant::is_domain;
 use super::{
     AccountPattern, AgentPlace, Bound, Card, CardId, Condition, Directory, EntityOwner,
     EnvironmentPlace, Grant, InvocationRef, Limit, OwnerPattern, PairPart, PairPattern, ParseError,
@@ -31,7 +32,7 @@ use crate::base_model::caller::Pair;
 use crate::base_model::card::ResourcePattern as _;
 use crate::base_model::card::{
     FilesystemPathSegmentPattern, FilesystemResourcePattern, NetworkResourcePattern,
-    ToolPatternError, ToolResourcePattern,
+    ToolPatternError, ToolResourcePattern, canonical_ip_host,
 };
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::tool::ToolName;
@@ -167,8 +168,9 @@ pub enum EvaluationError {
     TokenCard,
     #[error("the directory cannot place the authenticated principal")]
     UnplacedPrincipal,
-    /// A `connect` part that does not name a resolved socket address, or a filesystem path with
-    /// a `.` or `..` segment.
+    /// A `connect` or `prove-identity` part that does not name a resolved IP address in its
+    /// canonical form, a filesystem path with a `.` or `..` segment, or a domain that is not in
+    /// lower case without a trailing dot.
     #[error("the part's resource is not in its checked form")]
     PartResource,
 }
@@ -271,16 +273,32 @@ fn try_evaluate<'a>(
     Ok(Evaluation::Allow(supports))
 }
 
-/// Whether the part's resource is in the form that matching assumes: a `connect` names the
-/// address it resolved (D28), and a filesystem path has no `.` or `..` segment.
+/// Whether the part's resource is in the form that matching assumes: a `connect` or a
+/// `prove-identity` names the IP address it resolved, in its canonical text form (D20, D28), a
+/// filesystem path has no `.` or `..` segment, and a domain is in lower case without a trailing
+/// dot.
 fn in_checked_form(part: &Part) -> bool {
-    if part.verb == Verb::Network(NetworkVerb::Connect) {
+    if matches!(
+        part.verb,
+        Verb::Network(NetworkVerb::Connect | NetworkVerb::ProveIdentity)
+    ) {
         return matches!(
-            part.resource,
-            ResourcePattern::Network(NetworkResourcePattern::SocketAddress { .. })
+            &part.resource,
+            ResourcePattern::Network(NetworkResourcePattern::SocketAddress { host, .. })
+                if host.parse::<IpAddr>().is_ok_and(|ip| canonical_ip_host(ip) == *host)
         );
     }
     match &part.resource {
+        ResourcePattern::Text(text)
+            if matches!(
+                part.verb.class(),
+                Class::AccountDomainRegistration
+                    | Class::EnvironmentDomainRegistration
+                    | Class::Domain
+            ) =>
+        {
+            is_domain(text)
+        }
         ResourcePattern::Filesystem(FilesystemResourcePattern::Path(path)) => {
             !path.segments.iter().any(|segment| {
                 matches!(segment, FilesystemPathSegmentPattern::Literal(name) if name == "." || name == "..")
