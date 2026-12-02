@@ -532,6 +532,62 @@ pub struct EnvironmentProbeEvidence {
     pub reserved: bool,
 }
 
+/// A caller whose invocations run in one busy period, for the tool-call cancellations of
+/// `ToolStreamingCaller` on an agent that is not serial.
+#[agent_definition(serial = false)]
+pub trait ConcurrentStreamingCaller {
+    fn new(name: String) -> Self;
+
+    fn replay_probe(&self) -> String;
+    async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String;
+}
+
+struct ConcurrentStreamingCallerImpl;
+
+#[agent_implementation]
+impl ConcurrentStreamingCaller for ConcurrentStreamingCallerImpl {
+    fn new(_name: String) -> Self {
+        Self
+    }
+
+    fn replay_probe(&self) -> String {
+        "replayed".to_string()
+    }
+
+    async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String {
+        cancel_run_then_receive(mode, websocket_url).await
+    }
+}
+
+// Runs the streaming tool in `mode` and cancels it once its first stdout chunk arrives. After the
+// cancelled result, connects a WebSocket to `websocket_url` and makes one receive that times out
+// at once.
+async fn cancel_run_then_receive(mode: String, websocket_url: String) -> String {
+    let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
+    let (stdout_target, mut stdout) = tool_host::create_output();
+    let invocation = rpc.async_invoke_and_await(
+        &["run".to_string()],
+        raw_input(&mode),
+        Some(closed_raw_stdin()),
+        Some(stdout_target),
+        None,
+    );
+    let first = raw_chunk(&mut stdout).await;
+    invocation.cancel();
+    let result = raw_result(&invocation).await;
+    let connection =
+        golem_rust::websocket::WebsocketConnection::connect(&websocket_url, None, None)
+            .expect("connect the WebSocket after the cancelled result");
+    let received = connection
+        .receive_with_timeout(0)
+        .await
+        .expect("receive with timeout after the cancelled result");
+    format!(
+        "{}:{result:?}:{received:?}",
+        String::from_utf8_lossy(&first)
+    )
+}
+
 #[agent_definition]
 pub trait EnvironmentProbeCaller {
     fn new(name: String, #[agent_config] config: Config<EnvironmentProbeCallerConfig>) -> Self;
@@ -3358,33 +3414,8 @@ impl ToolStreamingCaller for ToolStreamingCallerImpl {
         matches!(result, Err(ToolRpcError::Cancelled))
     }
 
-    // Runs the streaming tool in `mode` and cancels it once its first stdout chunk arrives. After
-    // the cancelled result, connects a WebSocket to `websocket_url` and makes one receive that
-    // times out at once.
     async fn cancel_run_then_receive(&self, mode: String, websocket_url: String) -> String {
-        let rpc = ToolRpc::create("streaming").expect("tool RPC creation failed");
-        let (stdout_target, mut stdout) = tool_host::create_output();
-        let invocation = rpc.async_invoke_and_await(
-            &["run".to_string()],
-            raw_input(&mode),
-            Some(closed_raw_stdin()),
-            Some(stdout_target),
-            None,
-        );
-        let first = raw_chunk(&mut stdout).await;
-        invocation.cancel();
-        let result = raw_result(&invocation).await;
-        let connection =
-            golem_rust::websocket::WebsocketConnection::connect(&websocket_url, None, None)
-                .expect("connect the WebSocket after the cancelled result");
-        let received = connection
-            .receive_with_timeout(0)
-            .await
-            .expect("receive with timeout after the cancelled result");
-        format!(
-            "{}:{result:?}:{received:?}",
-            String::from_utf8_lossy(&first)
-        )
+        cancel_run_then_receive(mode, websocket_url).await
     }
 
     async fn filesystem_policy_write_read(

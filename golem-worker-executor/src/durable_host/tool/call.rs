@@ -904,31 +904,81 @@ pub(crate) async fn invoke_external_tool<Ctx: WorkerCtx>(
     stderr: bool,
     caller: Caller,
 ) -> Result<anyhow::Result<ToolInvokeResponse>, GuestCallSettlementError> {
-    run_guest_call_settled(
-        store,
-        async move |accessor| -> anyhow::Result<ToolInvokeResponse> {
-            let accessor =
-                accessor.with_getter::<HasSelf<DurableWorkerCtx<Ctx>>>(|ctx| ctx.durable_ctx_mut());
-            let (result, receiver) = oneshot::channel();
-            let task = NativeToolTask {
-                activation,
-                tool_name,
-                command_path,
-                input,
-                stdin,
-                stdout,
-                stderr,
-                caller,
-                result,
-            };
-            let captured = accessor.with(|mut access| access.get().attribution.capture());
-            accessor.spawn(async move |accessor| captured.run(task.run(accessor)).await)?;
-            receiver
-                .await
-                .map_err(|_| anyhow!("native tool task ended without a result"))
-        },
-    )
-    .await
+    let call = ExternalToolCall {
+        activation,
+        tool_name,
+        command_path,
+        input,
+        stdin,
+        stdout,
+        stderr,
+        caller,
+    };
+    run_guest_call_settled(store, async move |accessor| call.run(accessor).await).await
+}
+
+/// The call of a component-backed tool that the owner invocation driver makes for an
+/// external-tool invocation.
+pub(crate) struct ExternalToolCall {
+    pub activation: Arc<ToolActivationSnapshot>,
+    pub tool_name: ToolName,
+    pub command_path: Vec<String>,
+    pub input: ModelTypedSchemaValue,
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+    pub caller: Caller,
+}
+
+impl ExternalToolCall {
+    /// Runs the tool's body as a store task attributed to the invocation of the running host
+    /// code, and gives back its response once the body returned.
+    pub(crate) async fn run<Ctx: WorkerCtx>(
+        self,
+        accessor: &Accessor<Ctx>,
+    ) -> anyhow::Result<ToolInvokeResponse> {
+        let accessor =
+            accessor.with_getter::<HasSelf<DurableWorkerCtx<Ctx>>>(|ctx| ctx.durable_ctx_mut());
+        let (task, receiver) = self.into_task();
+        let captured = accessor.with(|mut access| access.get().attribution.capture());
+        accessor.spawn(async move |accessor| captured.run(task.run(accessor)).await)?;
+        receiver
+            .await
+            .map_err(|_| anyhow!("native tool task ended without a result"))
+    }
+
+    /// Runs the tool's body in the calling store task, which runs under the scope of the
+    /// external-tool invocation. An error of the body's host code is the error of this call, so
+    /// the failure names the tool invocation; like any trap, it still stops every invocation in
+    /// flight.
+    pub(crate) async fn run_in_task<Ctx: WorkerCtx>(
+        self,
+        accessor: &Accessor<Ctx>,
+    ) -> wasmtime::Result<ToolInvokeResponse> {
+        let accessor =
+            accessor.with_getter::<HasSelf<DurableWorkerCtx<Ctx>>>(|ctx| ctx.durable_ctx_mut());
+        let (task, receiver) = self.into_task();
+        task.run(&accessor).await?;
+        receiver
+            .await
+            .map_err(|_| wasmtime::Error::msg("native tool task ended without a result"))
+    }
+
+    fn into_task(self) -> (NativeToolTask, oneshot::Receiver<ToolInvokeResponse>) {
+        let (result, receiver) = oneshot::channel();
+        let task = NativeToolTask {
+            activation: self.activation,
+            tool_name: self.tool_name,
+            command_path: self.command_path,
+            input: self.input,
+            stdin: self.stdin,
+            stdout: self.stdout,
+            stderr: self.stderr,
+            caller: self.caller,
+            result,
+        };
+        (task, receiver)
+    }
 }
 
 pub(super) fn register_tool_admission<U, Ctx>(

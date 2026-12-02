@@ -101,12 +101,20 @@ async fn cancel_body_with_open_call(
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
     caller: &PrecompiledComponent,
+    agent_type: &str,
     mode: &str,
     open_function: &str,
 ) -> anyhow::Result<CancelledBody> {
-    let open =
-        open_body_with_open_call(last_unique_id, deps, provider, caller, mode, open_function)
-            .await?;
+    let open = open_body_with_open_call(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        agent_type,
+        mode,
+        open_function,
+    )
+    .await?;
     open.executor
         .complete_promise(&open.worker_id.environment_id, &open.promise, vec![])
         .await?;
@@ -136,6 +144,7 @@ async fn open_body_with_open_call(
     deps: &WorkerExecutorTestDependencies,
     provider: &PrecompiledComponent,
     caller: &PrecompiledComponent,
+    agent_type: &str,
     mode: &str,
     open_function: &str,
 ) -> anyhow::Result<OpenBody> {
@@ -173,13 +182,13 @@ async fn open_body_with_open_call(
             provider_component.id,
             provider_component.revision,
             "golem-it:tool-streaming-rust-provider",
-            "ToolStreamingCaller",
+            agent_type,
             metadata.tools,
         )),
     );
     let (checkpoint_port, checkpoint_server, mut checkpoints) =
         start_promise_checkpoint_server().await;
-    let agent_id = agent_key!("ToolStreamingCaller", mode);
+    let agent_id = agent_key!(agent_type, mode);
     let worker_id = executor
         .start_agent_with(
             &caller_component.id,
@@ -307,11 +316,51 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_request_body_transmi
     #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
     _tracing: &Tracing,
 ) -> anyhow::Result<()> {
+    open_request_body_transmission_is_cancelled(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        "ToolStreamingCaller",
+    )
+    .await
+}
+
+/// The same cancellation on a caller that is not serial, where the tool call's body is a task of
+/// the caller's busy period.
+#[test]
+#[tracing::instrument]
+#[timeout("4m")]
+async fn live_cancellation_of_a_wasm_tool_body_with_an_open_request_body_transmission_on_an_agent_that_is_not_serial(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    #[tagged_as("tool_streaming_rust_provider")] provider: &PrecompiledComponent,
+    #[tagged_as("tool_streaming_rust_caller")] caller: &PrecompiledComponent,
+    _tracing: &Tracing,
+) -> anyhow::Result<()> {
+    open_request_body_transmission_is_cancelled(
+        last_unique_id,
+        deps,
+        provider,
+        caller,
+        "ConcurrentStreamingCaller",
+    )
+    .await
+}
+
+async fn open_request_body_transmission_is_cancelled(
+    last_unique_id: &LastUniqueId,
+    deps: &WorkerExecutorTestDependencies,
+    provider: &PrecompiledComponent,
+    caller: &PrecompiledComponent,
+    agent_type: &str,
+) -> anyhow::Result<()> {
     let cancelled = cancel_body_with_open_call(
         last_unique_id,
         deps,
         provider,
         caller,
+        agent_type,
         "open-transmit-wait",
         "http::types::request::body-transmission",
     )
@@ -429,6 +478,7 @@ async fn live_cancellation_of_a_wasm_tool_body_with_an_open_nested_invoke(
         deps,
         provider,
         caller,
+        "ToolStreamingCaller",
         "open-nested-invoke-wait",
         "golem::entity::invoke",
     )
@@ -489,6 +539,7 @@ async fn cancelling_a_replayed_body_cancels_its_open_request_body_transmission(
         deps,
         provider,
         caller,
+        "ToolStreamingCaller",
         "open-transmit-wait",
         "http::types::request::body-transmission",
     )
