@@ -34,7 +34,12 @@ use golem_common::model::invocation_session_public::{
     PublicResumeOperation, PublicServerMessage, PublicStreamDirection, PublicStreamOutcome,
     decode_server_text, encode_client_text,
 };
-use golem_common::model::{AgentId, IdempotencyKey, InvocationRequestKey, RoutingTable};
+use golem_common::model::oplog::{
+    OplogIndex, PublicAgentInvocation, PublicOplogEntry, PublicOplogEntryWithIndex,
+};
+use golem_common::model::{
+    AgentId, AgentStatus, IdempotencyKey, InvocationRequestKey, PromiseId, RoutingTable,
+};
 use golem_common::schema::{FromSchema, ResultValuePayload, SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_schema::proto::golem::schema::{
@@ -1952,6 +1957,106 @@ async fn guest_invocation_handles_reach_a_target_on_another_executor(
             "{method} after the remote target is deleted: {answer:?}"
         );
     }
+    Ok(())
+}
+
+/// A caller that suspends while it awaits a target on another executor is woken through the
+/// worker service when the target's result is committed, long before its wake fallback.
+#[test]
+#[timeout("4 minutes")]
+#[tracing::instrument]
+async fn suspended_rpc_caller_is_woken_by_a_target_on_another_executor(
+    deps: &EnvBasedTestDependencies,
+) -> anyhow::Result<()> {
+    const SUSPENDED_WITHIN: Duration = Duration::from_secs(90);
+    const WOKEN_WITHIN: Duration = Duration::from_secs(15);
+    // Three polls of a caller that did not register (the default `rpc_poll_after` is 5 s).
+    const THREE_POLLS: Duration = Duration::from_secs(15);
+
+    let user = deps.user().await?;
+    let (_, environment) = user.app_and_env().await?;
+    let component = user
+        .component(&environment.id, "golem_it_agent_rpc_rust_release")
+        .name("golem-it:agent-rpc-rust")
+        .unique()
+        .store()
+        .await?;
+    let routing_table = deps.shard_manager().get_routing_table().await?;
+    let (name, caller_key) = cross_executor_caller(
+        &user,
+        &component,
+        &routing_table,
+        "CancelTester",
+        "RpcBlockingCounter",
+        "wake-rpc-waiter-cross",
+    )
+    .await?;
+    let counter_key = agent_key!("RpcBlockingCounter", name.clone());
+    let counter = user.start_agent(&component.id, counter_key.clone()).await?;
+    let caller = user.start_agent(&component.id, caller_key.clone()).await?;
+    assert_ne!(
+        routing_table.lookup(&caller.agent_id).unwrap(),
+        routing_table.lookup(&counter.agent_id).unwrap(),
+        "the caller and the target must belong to distinct executor pods"
+    );
+    let promise = user
+        .invoke_and_await_agent(&component, &counter_key, "create_promise", data_value!())
+        .await?
+        .into_typed::<PromiseId>()?;
+    let waiting = {
+        let user = user.clone();
+        let component = component.clone();
+        let caller_key = caller_key.clone();
+        let input = data_value!(name, promise.clone());
+        tokio::spawn(async move {
+            user.invoke_and_await_agent(&component, &caller_key, "await_counter", input)
+                .await
+        })
+    };
+    user.wait_for_status(&caller, AgentStatus::Suspended, SUSPENDED_WITHIN)
+        .await?;
+    let suspensions = |oplog: &[PublicOplogEntryWithIndex]| {
+        oplog
+            .iter()
+            .filter(|entry| matches!(&entry.entry, PublicOplogEntry::Suspend(_)))
+            .count()
+    };
+    tokio::time::sleep(THREE_POLLS).await;
+    assert_eq!(
+        user.get_worker_metadata(&caller).await?.status,
+        AgentStatus::Suspended
+    );
+    assert_eq!(
+        suspensions(&user.get_oplog(&caller, OplogIndex::INITIAL).await?),
+        1,
+        "a caller registered with its remote target does not poll"
+    );
+
+    user.complete_promise(&counter.environment_id, &promise, vec![])
+        .await?;
+    let value = tokio::time::timeout(WOKEN_WITHIN, waiting)
+        .await
+        .map_err(|_| anyhow::anyhow!("the remote target did not wake the caller"))???
+        .into_typed::<u64>()?;
+
+    assert_eq!(value, 7);
+    assert_eq!(
+        suspensions(&user.get_oplog(&caller, OplogIndex::INITIAL).await?),
+        1,
+        "the wake resumes the caller from its one suspension"
+    );
+    let target_history = user.get_oplog(&counter, OplogIndex::INITIAL).await?;
+    assert_eq!(
+        target_history
+            .iter()
+            .filter(|entry| matches!(&entry.entry,
+                PublicOplogEntry::AgentInvocationStarted(start)
+                    if matches!(&start.invocation, PublicAgentInvocation::AgentMethodInvocation(method)
+                        if method.method_name == "inc_after_promise")))
+            .count(),
+        1,
+        "the target runs the call once"
+    );
     Ok(())
 }
 
