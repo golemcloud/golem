@@ -412,6 +412,13 @@ pub enum RpcError {
     ReentrantCall {
         details: String,
     },
+    /// The target holds as many pending invocations as it allows. Transient: the caller sends
+    /// the call again with the same key, no sooner than `retry_after`. Guests and recorded
+    /// results see it as a remote internal error.
+    PendingBoundFull {
+        details: String,
+        retry_after: std::time::Duration,
+    },
 }
 
 impl From<SerializableRpcError> for RpcError {
@@ -440,7 +447,8 @@ impl From<RpcError> for SerializableRpcError {
             RpcError::ProtocolError { details } => SerializableRpcError::ProtocolError { details },
             RpcError::Denied { details } => SerializableRpcError::Denied { details },
             RpcError::NotFound { details } => SerializableRpcError::NotFound { details },
-            RpcError::RemoteInternalError { details } => {
+            RpcError::RemoteInternalError { details }
+            | RpcError::PendingBoundFull { details, .. } => {
                 SerializableRpcError::RemoteInternalError { details }
             }
             RpcError::RemoteAgentError { error } => {
@@ -462,7 +470,8 @@ impl Display for RpcError {
             RpcError::ProtocolError { details } => write!(f, "Protocol error: {details}"),
             RpcError::Denied { details } => write!(f, "Denied: {details}"),
             RpcError::NotFound { details } => write!(f, "Not found: {details}"),
-            RpcError::RemoteInternalError { details } => {
+            RpcError::RemoteInternalError { details }
+            | RpcError::PendingBoundFull { details, .. } => {
                 write!(f, "Remote internal error: {details}")
             }
             RpcError::RemoteAgentError { error } => write!(f, "Remote agent error: {error}"),
@@ -529,8 +538,13 @@ impl From<WorkerExecutorError> for RpcError {
                 }
             }
             WorkerExecutorError::ReentrantCall { details } => RpcError::ReentrantCall { details },
-            // `PendingBoundFull` falls to `RemoteInternalError` below: it is transient, so the
-            // caller traps and repairs with the same idempotency key once the target drains.
+            error @ WorkerExecutorError::PendingBoundFull {
+                retry_after_seconds,
+                ..
+            } => RpcError::PendingBoundFull {
+                details: error.to_string(),
+                retry_after: std::time::Duration::from_secs(retry_after_seconds),
+            },
             WorkerExecutorError::InvalidRequest { details } => RpcError::RemoteAgentError {
                 error: Box::new(ModelAgentError::InvalidInput(details)),
             },
@@ -588,7 +602,8 @@ impl From<RpcError> for crate::preview2::golem::agent::host::RpcError {
             RpcError::ProtocolError { details } => Self::ProtocolError(details),
             RpcError::Denied { details } => Self::Denied(details),
             RpcError::NotFound { details } => Self::NotFound(details),
-            RpcError::RemoteInternalError { details } => Self::RemoteInternalError(details),
+            RpcError::RemoteInternalError { details }
+            | RpcError::PendingBoundFull { details, .. } => Self::RemoteInternalError(details),
             RpcError::Conflict { details } => Self::Conflict(details),
             RpcError::Cancelled { details } => Self::Cancelled(details),
             RpcError::CannotCancelRunning { details } => Self::CannotCancelRunning(details),

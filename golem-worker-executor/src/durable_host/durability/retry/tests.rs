@@ -1326,3 +1326,124 @@ async fn the_error_count_reads_from_the_retry_point_or_the_retained_start() {
     oplog.advance(11).await;
     assert_eq!(count(2).await, Ok(0), "no retained entry is left");
 }
+
+/// A policy that retries up to `max_retries` times, `delay` apart.
+fn periodic_policy(max_retries: u32, delay: Duration) -> Vec<NamedRetryPolicy> {
+    vec![NamedRetryPolicy {
+        name: "default".to_string(),
+        priority: 0,
+        predicate: Predicate::True,
+        policy: RetryPolicy::CountBox {
+            max_retries,
+            inner: Box::new(RetryPolicy::Periodic(delay)),
+        },
+    }]
+}
+
+#[test]
+async fn a_delay_floor_raises_the_policy_delay_for_one_decision() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(5, Duration::from_millis(100));
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(3));
+    let before = Timestamp::now_utc().to_millis();
+    let raised = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    let after = Timestamp::now_utc().to_millis();
+    assert!(
+        matches!(raised, AsyncRetryDecision::RetryAfterDelay(delay) if delay == Duration::from_secs(3)),
+        "the target's Retry-After outweighs the policy's 100 ms: {raised:?}"
+    );
+    let retry_at = ctx
+        .last_retry_at
+        .expect("the retry carries its deadline")
+        .to_millis();
+    assert!(
+        (before + 3_000..=after + 3_000).contains(&retry_at),
+        "retry_at {retry_at} records the raised delay"
+    );
+
+    let next = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    assert!(
+        matches!(next, AsyncRetryDecision::RetryAfterDelay(delay) if delay == Duration::from_millis(100)),
+        "the floor applies to one decision only: {next:?}"
+    );
+}
+
+#[test]
+async fn a_delay_floor_does_not_shorten_a_longer_policy_delay() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(5, Duration::from_secs(5));
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(1));
+    let decision = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    assert!(
+        matches!(decision, AsyncRetryDecision::RetryAfterDelay(delay) if delay == Duration::from_secs(5)),
+        "{decision:?}"
+    );
+}
+
+#[test]
+async fn a_delay_floor_never_retries_past_an_exhausted_policy() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(0, Duration::from_millis(100));
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(3));
+    let decision = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    assert!(
+        matches!(decision, AsyncRetryDecision::Exhausted),
+        "{decision:?}"
+    );
+    assert_eq!(ctx.retry_entries_appended, 0);
+}
+
+#[test]
+async fn a_raised_delay_above_the_inline_limit_waits_durably_when_it_can() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(5, Duration::from_millis(100));
+    ctx.max_in_function_retry_delay = Duration::from_secs(20);
+    ctx.durable_wait = true;
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(60));
+    let decision = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    assert!(
+        matches!(decision, AsyncRetryDecision::RetryAfterDelay(delay) if delay == Duration::from_secs(60)),
+        "a long Retry-After takes the durable wait, not the trap: {decision:?}"
+    );
+    assert_eq!(ctx.retry_entries_appended, 1);
+}
+
+#[test]
+async fn the_trap_fallback_carries_the_raised_delay() {
+    let mut ctx = MockDurabilityHost::new();
+    ctx.named_retry_policies = periodic_policy(5, Duration::from_millis(100));
+    ctx.max_in_function_retry_delay = Duration::from_secs(20);
+    let mut state = InFunctionRetryState::new();
+
+    state.raise_next_delay_to(Duration::from_secs(60));
+    let decision = state
+        .decide_retry_with_properties(&mut ctx, "test-fn", &RetryProperties::new())
+        .await;
+    match decision {
+        AsyncRetryDecision::FallBackToTrap(Some(semantic_override)) => assert_eq!(
+            semantic_override.verdict,
+            SemanticTrapRetryVerdict::Retry(Duration::from_secs(60)),
+            "recovery would otherwise wait only the policy's 100 ms"
+        ),
+        other => panic!("expected a trap fallback with the raised delay, got {other:?}"),
+    }
+    assert_eq!(ctx.retry_entries_appended, 0);
+}

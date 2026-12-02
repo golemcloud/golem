@@ -78,7 +78,17 @@ pub fn classify_rpc_error(err: &InternalRpcError) -> HostFailureKind {
         | InternalRpcError::Cancelled { .. }
         | InternalRpcError::CannotCancelRunning { .. }
         | InternalRpcError::ReentrantCall { .. } => HostFailureKind::Permanent,
-        InternalRpcError::RemoteInternalError { .. } => HostFailureKind::Transient,
+        InternalRpcError::RemoteInternalError { .. }
+        | InternalRpcError::PendingBoundFull { .. } => HostFailureKind::Transient,
+    }
+}
+
+/// The least delay before a call that failed with `err` is sent again: the target's
+/// `Retry-After` when its pending bound was full, which raises the retry policy's delay.
+pub fn rpc_retry_floor(err: &InternalRpcError) -> std::time::Duration {
+    match err {
+        InternalRpcError::PendingBoundFull { retry_after, .. } => *retry_after,
+        _ => std::time::Duration::ZERO,
     }
 }
 
@@ -381,6 +391,10 @@ pub fn spawn_rpc_task_with_retry<Ctx: WorkerCtx>(
                     crate::durable_host::durability::in_task_retry_loop(
                         task_ctx,
                         classify_rpc_task_error,
+                        |error| match error {
+                            RpcTaskError::Rpc(error) => rpc_retry_floor(error),
+                            RpcTaskError::Host(_) => std::time::Duration::ZERO,
+                        },
                         invoke,
                         || {
                             execution_status
@@ -696,6 +710,7 @@ where
     }
     // The same properties the background task resolved its policy with.
     accessor.with(|mut access| access.get().state.enrich_retry_properties(&mut properties));
+    handle.raise_next_retry_delay_to(rpc_retry_floor(error));
     let decision = handle
         .try_trigger_retry_or_loop_context(
             accessor,

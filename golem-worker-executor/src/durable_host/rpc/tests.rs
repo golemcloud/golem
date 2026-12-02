@@ -859,10 +859,11 @@ fn deferred_ephemeral_target_never_requests_replay_activation() {
 }
 
 /// A reentrant call never runs however often it is sent, so it is the call's permanent result; a
-/// full pending bound drains, so the caller retries it with the same key.
+/// full pending bound drains, so the caller retries it with the same key, no sooner than the
+/// target's `Retry-After`.
 #[test]
 fn reentrant_call_is_permanent_and_a_full_pending_bound_is_transient() {
-    use super::execution::classify_rpc_error;
+    use super::execution::{classify_rpc_error, rpc_retry_floor};
     use crate::durable_host::durability::HostFailureKind;
     use crate::services::rpc::RpcError;
     use golem_service_base::error::worker_executor::WorkerExecutorError;
@@ -880,5 +881,19 @@ fn reentrant_call_is_permanent_and_a_full_pending_bound_is_transient() {
             retry_after_seconds: 1,
         })),
         HostFailureKind::Transient
+    );
+    assert_eq!(
+        rpc_retry_floor(&RpcError::from(WorkerExecutorError::PendingBoundFull {
+            agent_id,
+            retry_after_seconds: 3,
+        })),
+        std::time::Duration::from_secs(3)
+    );
+    assert_eq!(
+        rpc_retry_floor(&RpcError::RemoteInternalError {
+            details: "unavailable".to_string(),
+        }),
+        std::time::Duration::ZERO,
+        "other transient failures keep the policy's delay"
     );
 }

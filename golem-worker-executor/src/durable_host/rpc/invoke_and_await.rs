@@ -329,13 +329,12 @@ async fn dispatch<U: Send + 'static, Ctx: WorkerCtx>(
         auth_ctx.clone(),
         streams.clone(),
     );
-    let result = await_task(
-        accessor,
-        handle,
-        spawn,
-        streaming.is_none().then(|| retry_properties.clone()),
-    )
-    .await;
+    let retry = if streaming.is_none() {
+        TaskRetry::Transient
+    } else {
+        TaskRetry::AdmissionOnly
+    };
+    let result = await_task(accessor, handle, spawn, retry, retry_properties.clone()).await;
     withdrawal.disarm();
     let result = admit_rpc_result_secret_holds(accessor, result?)
         .await
@@ -391,15 +390,25 @@ async fn streaming_task_params<U: Send + 'static, Ctx: WorkerCtx>(
     }))
 }
 
+/// Which failures of an awaited call's task are sent again after a durable backoff.
+enum TaskRetry {
+    /// Every transient failure.
+    Transient,
+    /// Only a target's full pending bound, which refused the call before it accepted anything.
+    /// A streaming call has no other retry: its streams may be bound once the target accepted.
+    AdmissionOnly,
+}
+
 /// Awaits the call's RPC task. The wait lets the agent suspend while the call is long, and an
 /// interrupt of the agent traps the call. A hard failure of the task, after its in-task retries,
-/// also traps: the `Start` stays incomplete for repair. With `retry_properties`, a transient
-/// failure whose backoff can be waited durably sends the call again with its key.
+/// also traps: the `Start` stays incomplete for repair. A failure that `retry` covers, whose
+/// backoff can be waited durably, sends the call again with its key.
 async fn await_task<U: Send + 'static, Ctx: WorkerCtx>(
     accessor: &Accessor<U, HasSelf<DurableWorkerCtx<Ctx>>>,
     handle: &mut InvokeAndAwaitCall,
     spawn: impl Fn(&InvokeAndAwaitCall) -> RpcTask,
-    retry_properties: Option<golem_common::model::RetryProperties>,
+    retry: TaskRetry,
+    retry_properties: golem_common::model::RetryProperties,
 ) -> anyhow::Result<Result<SchemaValue, InternalRpcError>> {
     loop {
         let mut task = spawn(handle);
@@ -410,13 +419,15 @@ async fn await_task<U: Send + 'static, Ctx: WorkerCtx>(
                 return Err(handle.trap(interrupt));
             }
         };
-        let retry = match &retry_properties {
-            Some(properties) => {
-                retry_after_backoff(accessor, handle, properties.clone(), &result).await?
+        let covered = match retry {
+            TaskRetry::Transient => true,
+            TaskRetry::AdmissionOnly => {
+                matches!(result, Err(InternalRpcError::PendingBoundFull { .. }))
             }
-            None => false,
         };
-        if !retry {
+        if !covered
+            || !retry_after_backoff(accessor, handle, retry_properties.clone(), &result).await?
+        {
             return Ok(result);
         }
     }
