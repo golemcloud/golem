@@ -32,9 +32,9 @@ use golem_common::model::OwnedAgentId;
 use golem_common::model::agent::ParsedAgentKey;
 use golem_common::model::component::ComponentDto;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry, PublicOplogEntryWithIndex};
-use golem_common::schema::FromSchema;
+use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{CALL_TIMEOUT, TestDsl};
+use golem_test_framework::dsl::{AgentResult, CALL_TIMEOUT, TestDsl};
 use golem_test_framework::local_http::LocalHttpServer;
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
@@ -868,6 +868,23 @@ struct CancelRunningReport {
     cancel_running: String,
 }
 
+const HANDLES_REPORT_FIELDS: usize = 8;
+const CANCEL_RUNNING_REPORT_FIELDS: usize = 2;
+
+/// Decodes a guest report record that must have exactly `field_count` fields, as the
+/// record's full field list is part of the report.
+fn into_report<T: FromSchema>(result: AgentResult, field_count: usize) -> anyhow::Result<T> {
+    let Some(SchemaValue::Record { fields }) = result.value() else {
+        panic!("expected a report record: {result:?}");
+    };
+    assert_eq!(
+        fields.len(),
+        field_count,
+        "the report record has exactly the expected fields: {fields:?}"
+    );
+    result.into_typed()
+}
+
 /// The MoonBit SDK's invocation handles: a triggered invocation completes and can no
 /// longer be cancelled, a handle rebuilt with `get_value_invocation` awaits the same typed
 /// result, and an invocation scheduled an hour ahead is cancelled before it starts, so
@@ -903,7 +920,7 @@ async fn moonbit_invocation_handles(
     executor.check_oplog_is_queryable(&caller).await?;
 
     assert_eq!(
-        result.into_typed::<HandlesReport>()?,
+        into_report::<HandlesReport>(result, HANDLES_REPORT_FIELDS)?,
         HandlesReport {
             triggered_status: "completed".to_string(),
             cancel_completed: false,
@@ -966,7 +983,7 @@ async fn moonbit_invocation_handle_cannot_cancel_running(
         )
         .await?;
     executor.check_oplog_is_queryable(&caller).await?;
-    let report = result.into_typed::<CancelRunningReport>()?;
+    let report: CancelRunningReport = into_report(result, CANCEL_RUNNING_REPORT_FIELDS)?;
 
     assert!(
         report.running_status == "running" || report.running_status == "waiting",

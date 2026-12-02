@@ -20,9 +20,9 @@
 use super::{create_promise, go_agent};
 use crate::Tracing;
 use golem_common::model::AgentStatus;
-use golem_common::schema::FromSchema;
+use golem_common::schema::{FromSchema, SchemaValue};
 use golem_common::{agent_key, data_value};
-use golem_test_framework::dsl::{SETTLE_TIMEOUT, TestDsl, poll_until, within};
+use golem_test_framework::dsl::{AgentResult, SETTLE_TIMEOUT, TestDsl, poll_until, within};
 use golem_test_framework::oplog::OplogView;
 use golem_worker_executor_test_utils::{
     ExecutorTest, LastUniqueId, PrecompiledComponent, Teardown, TestExecutorOverrides,
@@ -81,6 +81,24 @@ struct CollectedHandleReport {
     pending_at_collection: bool,
     value: String,
     final_status: String,
+}
+
+const HANDLES_REPORT_FIELDS: usize = 8;
+const CANCEL_RUNNING_REPORT_FIELDS: usize = 2;
+const COLLECTED_HANDLE_REPORT_FIELDS: usize = 4;
+
+/// Decodes a guest report record that must have exactly `field_count` fields, as the
+/// record's full field list is part of the report.
+fn into_report<T: FromSchema>(result: AgentResult, field_count: usize) -> anyhow::Result<T> {
+    let Some(SchemaValue::Record { fields }) = result.value() else {
+        panic!("expected a report record: {result:?}");
+    };
+    assert_eq!(
+        fields.len(),
+        field_count,
+        "the report record has exactly the expected fields: {fields:?}"
+    );
+    result.into_typed()
 }
 
 /// Synchronous Call accumulates on the target (same region → same durable ledger
@@ -307,14 +325,15 @@ async fn go_invocation_handles(
         ..
     } = test;
 
-    let report = executor
-        .invoke_and_await_typed::<HandlesReport>(
+    let result = executor
+        .invoke_and_await_agent(
             &component,
             &rpc.key,
             "invocation-handles",
             data_value!("go-invocation-handles-counter"),
         )
         .await?;
+    let report: HandlesReport = into_report(result, HANDLES_REPORT_FIELDS)?;
     executor.check_oplog_is_queryable(&rpc.id).await?;
 
     assert_eq!(
@@ -367,14 +386,15 @@ async fn go_invocation_handle_cannot_cancel_running(
         ..
     } = test;
 
-    let report = executor
-        .invoke_and_await_typed::<CancelRunningReport>(
+    let result = executor
+        .invoke_and_await_agent(
             &component,
             &caller.key,
             "cancel-running",
             data_value!("go-cancel-running-target", target.oplog_idx),
         )
         .await?;
+    let report: CancelRunningReport = into_report(result, CANCEL_RUNNING_REPORT_FIELDS)?;
     executor.check_oplog_is_queryable(&caller.id).await?;
 
     assert!(
@@ -457,7 +477,8 @@ async fn go_collected_invocation_handle_does_not_cancel_its_invocation(
     )
     .await?;
     target.approve(&executor).await?;
-    let report = collecting.await??.into_typed::<CollectedHandleReport>()?;
+    let report: CollectedHandleReport =
+        into_report(collecting.await??, COLLECTED_HANDLE_REPORT_FIELDS)?;
     executor.check_oplog_is_queryable(&caller.id).await?;
 
     assert_eq!(
