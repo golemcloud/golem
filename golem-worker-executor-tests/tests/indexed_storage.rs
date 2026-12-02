@@ -3095,7 +3095,7 @@ async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
     };
     let config = wrapper.fresh_database().await;
     let storage = Arc::new(
-        PostgresIndexedStorage::configured(&config)
+        PostgresIndexedStorage::configured(&config, 100, 100)
             .await
             .map_err(anyhow::Error::msg)?,
     );
@@ -3118,7 +3118,7 @@ async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
             KEY1,
             1,
             serialize(&entry).map_err(anyhow::Error::msg)?,
-            None,
+            WriteFence::Unfenced,
         )
         .await?;
     let primary = PrimaryOplogService::new(
@@ -3138,7 +3138,7 @@ async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
     .await;
     assert_eq!(
         primary
-            .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+            .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1, None)
             .await?
             .get(&OplogIndex::INITIAL),
         Some(&entry)
@@ -3161,7 +3161,7 @@ async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
                 .execute(pool)
                 .await?;
             let error: WorkerExecutorError = primary
-                .read_exact(id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+                .read_exact(id, AgentMode::Durable, OplogIndex::INITIAL, 1, None)
                 .await
                 .unwrap_err()
                 .into();
@@ -3195,7 +3195,7 @@ async fn postgres_strict_reads_reject_undecodable_entries_and_backend_refusals()
         Err(IndexedStorageError::Other(_))
     ));
     let error: WorkerExecutorError = primary
-        .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1)
+        .read_exact(&id, AgentMode::Durable, OplogIndex::INITIAL, 1, None)
         .await
         .unwrap_err()
         .into();

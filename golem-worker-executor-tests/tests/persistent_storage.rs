@@ -181,6 +181,8 @@ impl PersistentStorage {
             Self::Postgres(server) => {
                 let storage = PostgresIndexedStorage::configured(
                     &IndexedStoragePostgresConfig::new(postgres_config(server, context, "indexed")),
+                    1,
+                    0,
                 )
                 .await
                 .map_err(anyhow::Error::msg)?;

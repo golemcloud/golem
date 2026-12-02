@@ -80,7 +80,7 @@ impl StoredOplogRows {
             "indexed",
         );
         Ok(Self {
-            indexed: SqliteIndexedStorage::configured(&indexed_config).await?,
+            indexed: SqliteIndexedStorage::configured(&indexed_config, 1, 0).await?,
             database: indexed_config.database.clone(),
             namespace: IndexedStorageNamespace::OpLog {
                 owned_agent_id: owned_agent_id.clone(),

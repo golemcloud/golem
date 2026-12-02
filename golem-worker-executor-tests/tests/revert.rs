@@ -99,7 +99,7 @@ async fn revert_validates_delivery_snapshots_only_in_its_retained_prefix(
         &sqlite_storage_config(deps, &context),
         "indexed",
     );
-    let indexed = SqliteIndexedStorage::configured(&indexed_config).await?;
+    let indexed = SqliteIndexedStorage::configured(&indexed_config, 1, 0).await?;
     let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", indexed_config.database)).await?;
 
     futures::stream::iter([(true, false), (true, true), (false, true)])

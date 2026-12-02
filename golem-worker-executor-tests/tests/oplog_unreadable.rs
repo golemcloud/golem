@@ -135,7 +135,7 @@ async fn an_unknown_primary_version_fails_only_its_agent_and_a_cache_version_is_
     let storage_config = sqlite_storage_config(deps, &context);
     let indexed_config =
         golem_worker_executor::derive_disjoint_sqlite_config(&storage_config, "indexed");
-    let indexed = SqliteIndexedStorage::configured(&indexed_config).await?;
+    let indexed = SqliteIndexedStorage::configured(&indexed_config, 1, 0).await?;
     let namespace = IndexedStorageNamespace::OpLog {
         owned_agent_id: unreadable_id.clone(),
         agent_mode: AgentMode::Durable,
@@ -357,6 +357,8 @@ impl StoredOplog {
                 &sqlite_storage_config(deps, context),
                 "indexed",
             ),
+            2,
+            0,
         )
         .await?;
         let primary = indexed
@@ -708,7 +710,7 @@ async fn unreadable_replay_payloads_do_not_settle_an_automatic_update(
         let storage_config = sqlite_storage_config(deps, &context);
         let indexed_config =
             golem_worker_executor::derive_disjoint_sqlite_config(&storage_config, "indexed");
-        let indexed = SqliteIndexedStorage::configured(&indexed_config).await?;
+        let indexed = SqliteIndexedStorage::configured(&indexed_config, 1, 0).await?;
         let namespace = IndexedStorageNamespace::OpLog {
             owned_agent_id: agent_id.clone(),
             agent_mode: AgentMode::Durable,
