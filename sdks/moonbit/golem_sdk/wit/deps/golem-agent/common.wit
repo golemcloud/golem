@@ -295,5 +295,8 @@ interface common {
     invalid-type(string),
     invalid-agent-id(string),
     custom-error(typed-schema-value),
+    /// The invocation ended early because a cancel request reached it
+    /// (`invocation-context.cancel-requested`).
+    cancelled,
   }
 }

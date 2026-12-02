@@ -631,7 +631,7 @@ impl Display for WorkerExecutorError {
                 "Stale oplog cursor: the cursor to index {next_oplog_index} of the oplog of \
                  {agent_id} comes from the pages of another query"
             ),
-            Self::InvocationCancelled => write!(f, "Invocation was cancelled before execution"),
+            Self::InvocationCancelled => write!(f, "Invocation was cancelled"),
             Self::CannotCancelRunningInvocation => {
                 write!(f, "The invocation is running and cannot be cancelled yet")
             }

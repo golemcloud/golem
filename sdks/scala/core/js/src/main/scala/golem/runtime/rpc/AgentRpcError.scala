@@ -40,7 +40,10 @@ object AgentRpcError {
    */
   final case class Conflict(detail: String) extends AgentRpcError { val message = s"conflict: $detail" }
 
-  /** The awaited invocation was cancelled before it started. */
+  /**
+   * The awaited invocation was cancelled: withdrawn before it started, or
+   * ended early because a cancel request reached it.
+   */
   final case class Cancelled(detail: String) extends AgentRpcError { val message = s"cancelled: $detail" }
 
   /**
@@ -68,6 +71,7 @@ object AgentRpcError {
           case "invalid-method"   => InvalidMethod(String.valueOf(value))
           case "invalid-type"     => InvalidType(String.valueOf(value))
           case "invalid-agent-id" => InvalidAgentId(String.valueOf(value))
+          case "cancelled"        => Cancelled("the invocation was cancelled")
           case "custom-error"     =>
             Custom(
               SchemaWire.typedSchemaValueFromWit(SchemaWireInterop.typedFromJs(value.asInstanceOf[JsTypedSchemaValue]))

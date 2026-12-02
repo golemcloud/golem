@@ -4598,7 +4598,7 @@ impl InvocationHooks for TestWorkerCtx {
         full_function_name: &str,
         error: AgentError,
         recorded_at: ResultRecordedAt,
-    ) -> Result<(), WorkerExecutorError> {
+    ) -> Result<AgentError, WorkerExecutorError> {
         self.durable_ctx
             .record_agent_method_failure(full_function_name, error, recorded_at)
             .await

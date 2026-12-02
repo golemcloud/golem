@@ -34,7 +34,8 @@ export type RemoteAgentError<Value = TypedSchemaValue> =
   | { readonly tag: 'invalid-method'; readonly details: string }
   | { readonly tag: 'invalid-type'; readonly details: string }
   | { readonly tag: 'invalid-agent-id'; readonly details: string }
-  | { readonly tag: 'custom-error'; readonly value: Value };
+  | { readonly tag: 'custom-error'; readonly value: Value }
+  | { readonly tag: 'cancelled' };
 
 export type RemoteCallErrorCause<Value = TypedSchemaValue> =
   | { readonly tag: 'protocol-error'; readonly details: string }
@@ -457,6 +458,8 @@ function isRemoteAgentError(error: unknown): error is RemoteAgentError {
       return typeof tagged.details === 'string';
     case 'custom-error':
       return typeof tagged.value === 'object' && tagged.value !== null;
+    case 'cancelled':
+      return true;
     default:
       return false;
   }
@@ -474,14 +477,20 @@ function mapRemoteAgentError<Value>(
       return { tag: error.tag, details: error.val };
     case 'custom-error':
       return { tag: error.tag, value: decode(error.val) };
+    case 'cancelled':
+      return { tag: error.tag };
   }
 }
 
 function formatRemoteCallErrorCause(cause: RemoteCallErrorCause<unknown>): string {
   if (cause.tag !== 'remote-agent-error') return `${cause.tag}: ${cause.details}`;
-  return cause.error.tag === 'custom-error'
-    ? 'remote-agent-error: custom-error'
-    : `remote-agent-error: ${cause.error.tag}: ${cause.error.details}`;
+  switch (cause.error.tag) {
+    case 'custom-error':
+    case 'cancelled':
+      return `remote-agent-error: ${cause.error.tag}`;
+    default:
+      return `remote-agent-error: ${cause.error.tag}: ${cause.error.details}`;
+  }
 }
 
 function mapRpcError<T>(context: string, operation: () => T): T {

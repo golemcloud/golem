@@ -510,10 +510,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         );
         drop(map);
         self.external_invocation_origins.write().await.remove(key);
-        self.publish_completion(
-            key,
-            Err(WorkerExecutorError::InvocationFailed { error, stderr }),
-        );
+        self.publish_completion(key, Err(method_failure_error(error, stderr)));
     }
     pub(in crate::worker) fn publish_completion(
         &self,
@@ -699,7 +696,10 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         } else {
             invocation_keys_failed_on_giving_up(&status, Some(key), false)
         };
-        self.fail_invocations(&status, keys_to_fail, trap_type)
+        let (own, others): (Vec<_>, Vec<_>) =
+            keys_to_fail.into_iter().partition(|failed| failed == key);
+        self.fail_invocations(&status, own, trap_type).await;
+        self.fail_invocations(&status, others, &stopped_invocation_trap(key, trap_type))
             .await;
     }
 
@@ -1048,14 +1048,14 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             // The invocation loop withdraws a queued duplicate of a key that already has a result.
             // When that result has left the recent results, the fold records the withdrawal
             // instead, so an older result in the index outranks it.
-            let position = if position.end == InvocationEnd::Cancelled
+            let position = if position.end == InvocationEnd::Withdrawn
                 && !status.invocation_results.is_exact_complete()
             {
                 match self
                     .resolve_old_invocation_result_index(&status, key)
                     .await?
                 {
-                    Some(older) if older.end != InvocationEnd::Cancelled => older,
+                    Some(older) if older.end != InvocationEnd::Withdrawn => older,
                     _ => position.clone(),
                 }
             } else {
@@ -1296,7 +1296,7 @@ pub(in crate::worker) fn lookup_result_from_cached_result(
         } => LookupResult::Complete(Ok(values)),
         InvocationResult::Cached {
             result: Err(FailedInvocationResult::Method { error, stderr }),
-        } => LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed { error, stderr })),
+        } => LookupResult::Complete(Err(method_failure_error(error, stderr))),
         InvocationResult::Cached {
             result:
                 Err(FailedInvocationResult::Trap {
@@ -1355,6 +1355,18 @@ pub(in crate::worker) fn lookup_result_from_cached_result(
                 }),
             ..
         } => LookupResult::Complete(Err(WorkerExecutorError::invalid_request(details))),
+        InvocationResult::Cached {
+            result:
+                Err(FailedInvocationResult::Trap {
+                    trap_type:
+                        TrapType::Error {
+                            error: AgentError::Cancelled,
+                            ..
+                        },
+                    ..
+                }),
+            ..
+        } => LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled)),
         InvocationResult::Cached {
             result:
                 Err(FailedInvocationResult::Trap {
@@ -1513,6 +1525,30 @@ impl HydratedInvocationResultCache {
         self.values.clear();
         self.insertion_order.clear();
         self.unprojected_completions.clear();
+    }
+}
+
+/// The trap of an invocation that the failure `trap_type` of the invocation `key` stops. Only the
+/// invocation that a cancel request reached ends cancelled; the others, such as methods queued
+/// behind a cancelled constructor, fail.
+fn stopped_invocation_trap(key: &InvocationId, trap_type: &TrapType) -> TrapType {
+    let mut stopped = trap_type.clone();
+    if let TrapType::Error { error, .. } = &mut stopped
+        && *error == AgentError::Cancelled
+    {
+        *error = AgentError::InternalError(format!(
+            "The agent failed because its invocation {key} was cancelled"
+        ));
+    }
+    stopped
+}
+
+/// The error a waiter receives for a recorded method failure. A method that ended because of a
+/// cancel request reads as cancelled.
+fn method_failure_error(error: AgentError, stderr: String) -> WorkerExecutorError {
+    match error {
+        AgentError::Cancelled => WorkerExecutorError::InvocationCancelled,
+        error => WorkerExecutorError::InvocationFailed { error, stderr },
     }
 }
 

@@ -353,5 +353,12 @@ declare module 'golem:agent/common@2.0.0' {
   {
     tag: 'custom-error'
     val: TypedSchemaValue
+  } |
+  /**
+   * The invocation ended early because a cancel request reached it
+   * (`invocation-context.cancel-requested`).
+   */
+  {
+    tag: 'cancelled'
   };
 }

@@ -302,7 +302,7 @@ pub enum InvocationEnd {
     /// `AgentInvocationFailed`, `Exited`, or the rejection `Error` of a request.
     Failed,
     /// `CancelPendingInvocation`: the invocation was withdrawn before it started.
-    Cancelled,
+    Withdrawn,
     /// A retry marker `Error` of the running invocation. It stays its result only when the
     /// retries are exhausted.
     Retrying,
@@ -311,6 +311,10 @@ pub enum InvocationEnd {
     /// the give-up entry: an `Error` that names no invocation and has an exhausted retry state, or
     /// `Exited`. The recorded result stays at `terminal`.
     BackgroundFailed { failure: OplogIndex },
+    /// The invocation ended because a cancel request reached it: an `AgentInvocationFailed` of a
+    /// method, or the failure of the constructor, with `AgentError::Cancelled`. A give-up during
+    /// the background work of the invocation leaves it cancelled.
+    Cancelled,
 }
 
 /// Where an invocation result lies in the oplog, and what lists the invocation without reading

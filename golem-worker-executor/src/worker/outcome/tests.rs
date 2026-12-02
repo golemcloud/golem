@@ -408,6 +408,7 @@ fn only_a_completed_initialization_below_the_start_is_answered_from_the_status()
     [
         InvocationEnd::Failed,
         InvocationEnd::Retrying,
+        InvocationEnd::Withdrawn,
         InvocationEnd::Cancelled,
     ]
     .into_iter()
@@ -534,6 +535,86 @@ async fn the_initialization_walk_reads_from_the_retained_start() {
             .unwrap(),
         None
     );
+}
+
+/// A method or constructor that ended because of a cancel request reads as cancelled; any other
+/// recorded failure, including the one for a `cancelled` without a request, reads as failed.
+#[test]
+fn a_cancelled_result_reaches_its_waiters_as_cancelled() {
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let status = AgentStatusRecord::default();
+    let method = |error| InvocationResult::Cached {
+        result: Err(FailedInvocationResult::Method {
+            error,
+            stderr: String::new(),
+        }),
+    };
+    let constructor = |error| InvocationResult::Cached {
+        result: Err(FailedInvocationResult::Trap {
+            trap_type: TrapType::Error {
+                error,
+                retry_from: OplogIndex::INITIAL,
+                semantic_trap_retry_override: None,
+                provenance: crate::model::FailureProvenance::TargetReturned,
+            },
+            stderr: String::new(),
+        }),
+    };
+    for result in [
+        method(AgentError::Cancelled),
+        constructor(AgentError::Cancelled),
+    ] {
+        assert!(matches!(
+            lookup_result_from_cached_result(&status, &key, result),
+            LookupResult::Complete(Err(WorkerExecutorError::InvocationCancelled))
+        ));
+    }
+    let other = AgentError::InternalError("cancelled without a request".to_string());
+    for result in [method(other.clone()), constructor(other.clone())] {
+        assert!(matches!(
+            lookup_result_from_cached_result(&status, &key, result),
+            LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed { error, .. }))
+                if error == other
+        ));
+    }
+}
+
+/// A cancelled constructor fails the agent, which stops the methods queued behind it: they fail,
+/// and only the constructor reads cancelled. Other failures stop them with the same trap.
+#[test]
+fn a_cancelled_failure_fails_the_invocations_it_stops() {
+    let key = InvocationId(uuid::Uuid::new_v4());
+    let status = AgentStatusRecord::default();
+    let trap = |error| TrapType::Error {
+        error,
+        retry_from: OplogIndex::INITIAL,
+        semantic_trap_retry_override: None,
+        provenance: crate::model::FailureProvenance::TargetReturned,
+    };
+    let lookup = |trap_type| {
+        lookup_result_from_cached_result(
+            &status,
+            &key,
+            InvocationResult::Cached {
+                result: Err(FailedInvocationResult::Trap {
+                    trap_type,
+                    stderr: String::new(),
+                }),
+            },
+        )
+    };
+    assert!(matches!(
+        lookup(stopped_invocation_trap(&key, &trap(AgentError::Cancelled))),
+        LookupResult::Complete(Err(WorkerExecutorError::InvocationFailed {
+            error: AgentError::InternalError(_),
+            ..
+        }))
+    ));
+    let other = AgentError::PermanentError("boom".to_string());
+    assert!(matches!(
+        stopped_invocation_trap(&key, &trap(other.clone())),
+        TrapType::Error { error, .. } if error == other
+    ));
 }
 
 #[test]
@@ -1528,7 +1609,7 @@ async fn evicted_withdrawal(
             .invocation_results
             .position(&key)
             .map(|position| (position.terminal, position.end)),
-        Some((withdrawal, InvocationEnd::Cancelled)),
+        Some((withdrawal, InvocationEnd::Withdrawn)),
         "the fold records the withdrawal of the evicted key"
     );
     (resident, older, withdrawal)

@@ -198,7 +198,10 @@ declare module 'golem:agent/host@2.0.0' {
     tag: 'conflict'
     val: string
   } |
-  /** The awaited invocation was cancelled before it started */
+  /**
+   * The awaited invocation was cancelled: withdrawn before it started, or ended early
+   * because a cancel request reached it
+   */
   {
     tag: 'cancelled'
     val: string

@@ -94,11 +94,7 @@ object Guest {
     if (err == null) customError("null")
     else {
       val dyn       = err.asInstanceOf[js.Dynamic]
-      val hasTagVal =
-        try !js.isUndefined(dyn.selectDynamic("tag")) && !js.isUndefined(dyn.selectDynamic("val"))
-        catch { case _: Throwable => false }
-
-      if (hasTagVal) dyn.asInstanceOf[JsAgentError]
+      if (isJsAgentError(err)) dyn.asInstanceOf[JsAgentError]
       else
         err match {
           case s: String =>
@@ -116,7 +112,8 @@ object Guest {
   private def isJsAgentError(err: Any): Boolean =
     try {
       val dyn = err.asInstanceOf[js.Dynamic]
-      !js.isUndefined(dyn.selectDynamic("tag")) && !js.isUndefined(dyn.selectDynamic("val"))
+      val tag = dyn.selectDynamic("tag")
+      !js.isUndefined(tag) && (tag.asInstanceOf[Any] == "cancelled" || !js.isUndefined(dyn.selectDynamic("val")))
     } catch { case _: Throwable => false }
 
   private def normalizeMethodName(methodName: String): String =

@@ -3895,11 +3895,13 @@ fn invoke_result_from_agent_error<Ctx: WorkerCtx>(
             .durable_ctx_mut()
             .settle_schema_producers(Ok(()));
     }
-    Ok(InvokeResult::from_agent_error(
-        kind,
-        consumed_fuel,
-        agent_error,
-    ))
+    let mut result = InvokeResult::from_agent_error(kind, consumed_fuel, agent_error);
+    // A constructor's failure is recorded by the fatal path, which does not replay, so it is
+    // decided here. A method's failure is decided where it is recorded.
+    if let InvokeResult::Failed { error, .. } = &mut result {
+        *error = store.data().durable_ctx().returned_failure(error.clone());
+    }
+    Ok(result)
 }
 
 /// Decodes the optional value returned by `invoke` into the schema-native
@@ -4140,7 +4142,10 @@ impl InvokeResult {
         consumed_fuel: u64,
         error: golem_common::model::agent::AgentError,
     ) -> Self {
-        let error = OplogAgentError::InternalError(error.to_string());
+        let error = match error {
+            golem_common::model::agent::AgentError::Cancelled => OplogAgentError::Cancelled,
+            error => OplogAgentError::InternalError(error.to_string()),
+        };
         if kind == golem_common::model::agent::AgentInvocationKind::AgentMethod {
             Self::MethodFailed {
                 consumed_fuel,

@@ -524,12 +524,13 @@ pub trait InvocationHooks {
     ) -> impl Future<Output = InvocationFailureDecision> + Send;
 
     /// Validates a replayed method failure or commits its live terminal without failing the agent.
+    /// Returns the error the live terminal records, which can differ from `error`.
     fn record_agent_method_failure(
         &mut self,
         full_function_name: &str,
         error: AgentError,
         recorded_at: ResultRecordedAt,
-    ) -> impl Future<Output = Result<(), WorkerExecutorError>> + Send;
+    ) -> impl Future<Output = Result<AgentError, WorkerExecutorError>> + Send;
 
     /// Called when an agent invocation succeeds, with the typed result directly.
     ///

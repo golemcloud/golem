@@ -4079,6 +4079,52 @@ async fn invocation_local_terminal_survives_the_final_host_call_and_replay_targe
     assert!(read_invocation_finished(&rs).await.unwrap().is_some());
 }
 
+/// The registry of cancel requests no longer holds an ended invocation, so a replayed guest
+/// `cancelled` matches either recorded form: the cancelled end, or the failure the live run
+/// recorded because no request existed. No other recorded error matches it.
+#[test]
+fn a_replayed_cancelled_matches_either_recorded_form() {
+    let anchor = OplogIndex::from_u64(2);
+    let terminal = OplogIndex::from_u64(5);
+    let failed = |error| {
+        (
+            terminal,
+            OplogEntry::agent_invocation_failed(
+                None,
+                replayed_invocation_id(),
+                error,
+                anchor,
+                false,
+            ),
+        )
+    };
+    let unrequested = crate::durable_host::invocation::unrequested_cancel_failure();
+    for recorded in [AgentError::Cancelled, unrequested.clone()] {
+        assert_eq!(
+            ReplayState::agent_method_failure(
+                failed(recorded),
+                anchor,
+                &AgentError::Cancelled,
+                None
+            )
+            .unwrap(),
+            terminal
+        );
+    }
+    for (recorded, returned) in [
+        (
+            AgentError::InternalError("other".to_string()),
+            AgentError::Cancelled,
+        ),
+        (AgentError::Cancelled, unrequested.clone()),
+        (unrequested, AgentError::InternalError("other".to_string())),
+    ] {
+        assert!(
+            ReplayState::agent_method_failure(failed(recorded), anchor, &returned, None).is_err()
+        );
+    }
+}
+
 #[test]
 async fn invocation_local_terminal_rejects_a_different_identity_outcome_anchor_payload_or_parent() {
     let anchor = OplogIndex::from_u64(2);

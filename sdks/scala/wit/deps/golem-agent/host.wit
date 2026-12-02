@@ -44,7 +44,8 @@ interface host {
       /// A keyed create found an agent that already has the key, or the agent at the ID
       /// that a key derives has another key
       conflict(string),
-      /// The awaited invocation was cancelled before it started
+      /// The awaited invocation was cancelled: withdrawn before it started, or ended early
+      /// because a cancel request reached it
       cancelled(string),
       /// A cancellation found the invocation already running
       cannot-cancel-running(string)
@@ -104,7 +105,7 @@ interface host {
       completed,
       /// Finished with a failure
       failed,
-      /// Withdrawn before it started
+      /// Withdrawn before it started, or ended early because a cancel request reached it
       cancelled,
       /// Recorded its result, then its agent failed during the invocation's background work
       background-failed,

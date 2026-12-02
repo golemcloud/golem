@@ -137,7 +137,7 @@ fn a_terminal_standalone_startup_failure_ends_only_its_unanswered_invocation() {
         }
         for (end, expected) in [
             (InvocationEnd::Completed, InvocationState::Completed),
-            (InvocationEnd::Cancelled, InvocationState::Cancelled),
+            (InvocationEnd::Withdrawn, InvocationState::Cancelled),
         ] {
             let entries = merge_invocations(
                 &status,
@@ -356,7 +356,7 @@ fn invocations_are_ordered_by_their_last_change_then_by_id() {
     };
     let results = HashMap::from([
         (high, result(7, InvocationEnd::Completed)),
-        (cancelled, result(8, InvocationEnd::Cancelled)),
+        (cancelled, result(8, InvocationEnd::Withdrawn)),
     ]);
 
     // `low` and `high` share index 7 only in this synthetic status; the larger ID comes first.
@@ -376,12 +376,12 @@ fn invocations_are_ordered_by_their_last_change_then_by_id() {
 fn a_withdrawn_duplicate_of_an_older_cancellation_keeps_that_cancellation() {
     let cancelled = key(1);
     let mut results = HashMap::new();
-    let original = result(3, InvocationEnd::Cancelled);
+    let original = result(3, InvocationEnd::Withdrawn);
     super::keep_latest(&mut results, cancelled, original.clone());
     let duplicate_withdrawal = InvocationResultPosition {
         terminal: index(9),
         request: Some(index(8)),
-        end: InvocationEnd::Cancelled,
+        end: InvocationEnd::Withdrawn,
         operation: method("m"),
         accepted_at: Some(Timestamp::from(80)),
         changed_at: Timestamp::from(90),

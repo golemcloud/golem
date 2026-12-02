@@ -721,6 +721,20 @@ mod permission_denied_roundtrip {
 }
 
 #[cfg(test)]
+mod cancelled_roundtrip {
+    use test_r::test;
+
+    use crate::model::oplog::AgentError;
+
+    #[test]
+    fn agent_error_cancelled_protobuf_roundtrip() {
+        let proto: golem_api_grpc::proto::golem::worker::AgentError = AgentError::Cancelled.into();
+        let roundtrip: AgentError = proto.try_into().unwrap();
+        assert_eq!(roundtrip, AgentError::Cancelled);
+    }
+}
+
+#[cfg(test)]
 mod queued_card_event_proto_tests {
     use golem_api_grpc::proto::golem::worker::card_holder::Holder;
     use golem_api_grpc::proto::golem::worker::raw_queued_card_event::Event;

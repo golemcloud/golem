@@ -3505,6 +3505,7 @@ fn fixed_texts_cover_every_textless_variant() {
         "Ephemeral fuel exhausted",
         "Ephemeral agent cannot suspend",
         "Read-only agent method attempted a side effect",
+        "Cancelled on request",
     ]
     .into_iter()
     .map(String::from)

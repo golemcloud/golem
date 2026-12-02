@@ -2984,10 +2984,8 @@ fn only_an_exhausted_invocation_give_up_of_the_primary_store_fails_a_settling_re
     }
 }
 
-#[test]
-fn a_constructor_give_up_while_it_settles_is_its_background_failure() {
-    let key = InvocationId(Uuid::new_v4());
-    let mut started = started_invocation(&key);
+fn started_constructor(key: &InvocationId) -> OplogEntry {
+    let mut started = started_invocation(key);
     if let OplogEntry::AgentInvocationStarted {
         operation, payload, ..
     } = &mut started
@@ -3000,6 +2998,13 @@ fn a_constructor_give_up_while_it_settles_is_its_background_failure() {
             },
         ));
     }
+    started
+}
+
+#[test]
+fn a_constructor_give_up_while_it_settles_is_its_background_failure() {
+    let key = InvocationId(Uuid::new_v4());
+    let started = started_constructor(&key);
     assert_eq!(
         fold_ends(
             &mut InvocationRequests::default(),
@@ -3015,6 +3020,93 @@ fn a_constructor_give_up_while_it_settles_is_its_background_failure() {
             (key, background_failed(3), OplogIndex::from_u64(2)),
         ]
     );
+}
+
+fn failed_awaiting(key: &InvocationId, error: AgentError) -> OplogEntry {
+    OplogEntry::agent_invocation_failed(None, *key, error, OplogIndex::from_u64(1), true)
+}
+
+/// Only a method failure with `AgentError::Cancelled` ends cancelled, and a give-up during its
+/// background work leaves it cancelled, while a failure with any other error stays failed.
+#[test]
+fn a_cancelled_method_failure_ends_cancelled_and_survives_a_give_up() {
+    let index = OplogIndex::from_u64;
+    for (error, end) in [
+        (AgentError::Cancelled, InvocationEnd::Cancelled),
+        (
+            AgentError::InternalError("cancelled without a request".to_string()),
+            InvocationEnd::Failed,
+        ),
+    ] {
+        let key = InvocationId(Uuid::new_v4());
+        let mut requests = InvocationRequests::default();
+        assert_eq!(
+            fold_ends(
+                &mut requests,
+                1,
+                vec![started_invocation(&key), failed_awaiting(&key, error)]
+            ),
+            vec![(key, end, index(2))]
+        );
+        assert_eq!(
+            fold_ends(
+                &mut requests,
+                3,
+                vec![background_error(RetryPolicyState::Terminal)]
+            ),
+            vec![]
+        );
+        assert!(requests.running.get(&key).is_some_and(|running| matches!(
+            running.phase(),
+            RunningPhase::Settling { result, given_up: true } if result.end == end
+        )));
+    }
+}
+
+/// The failure of a constructor that ended because of a cancel request reads cancelled, and ends
+/// its invocation; any other constructor failure, and a `Cancelled` error that names a method,
+/// leaves it retrying.
+#[test]
+fn a_cancelled_constructor_failure_ends_cancelled() {
+    let index = OplogIndex::from_u64;
+    for (start, error, end, ended) in [
+        (
+            started_constructor as fn(&InvocationId) -> OplogEntry,
+            AgentError::Cancelled,
+            InvocationEnd::Cancelled,
+            true,
+        ),
+        (
+            started_constructor,
+            AgentError::InternalError("constructor failed".to_string()),
+            InvocationEnd::Retrying,
+            false,
+        ),
+        (
+            started_invocation,
+            AgentError::Cancelled,
+            InvocationEnd::Retrying,
+            false,
+        ),
+    ] {
+        let key = InvocationId(Uuid::new_v4());
+        let mut requests = InvocationRequests::default();
+        let failure = OplogEntry::error(
+            None,
+            OplogErrorKind::Invocation,
+            Some(key),
+            error,
+            OplogIndex::INITIAL,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            fold_ends(&mut requests, 1, vec![start(&key), failure]),
+            vec![(key, end, index(2))]
+        );
+        assert_eq!(requests.running.is_executing(&key), !ended);
+    }
 }
 
 /// A give-up folded on top of a stored status finds the result of the invocation that settles
@@ -6599,7 +6691,7 @@ impl TestCaseBuilder {
                     InvocationResultPosition {
                         terminal: status.oplog_idx,
                         request: request.as_ref().map(|pending| pending.oplog_index),
-                        end: InvocationEnd::Cancelled,
+                        end: InvocationEnd::Withdrawn,
                         operation: request
                             .as_ref()
                             .and_then(|pending| pending.operation.clone()),
@@ -11793,7 +11885,7 @@ fn every_result_entry_gives_its_end() {
             pending_invocation_entry(&cancelled),
             OplogEntry::cancel_pending_invocation(cancelled),
         ]),
-        vec![(cancelled, InvocationEnd::Cancelled)]
+        vec![(cancelled, InvocationEnd::Withdrawn)]
     );
     assert_eq!(
         ends(vec![

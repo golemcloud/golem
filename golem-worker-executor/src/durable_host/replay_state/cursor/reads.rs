@@ -1558,8 +1558,11 @@ impl ReplayState {
     }
 
     /// The index of `terminal`, an invocation terminal the cursor consumed, when it is the
-    /// `AgentInvocationFailed` that records `error` for the invocation started at `anchor` with
-    /// the entity parent `parent`. Any other entry is a divergence.
+    /// `AgentInvocationFailed` that records `error`, the guest's returned error, for the
+    /// invocation started at `anchor` with the entity parent `parent`. A returned `cancelled`
+    /// also matches the failure recorded for it when no cancel request existed
+    /// ([`records_returned_failure`](crate::durable_host::invocation::records_returned_failure)).
+    /// Any other entry is a divergence.
     pub fn agent_method_failure(
         terminal: (OplogIndex, OplogEntry),
         anchor: OplogIndex,
@@ -1576,7 +1579,7 @@ impl ReplayState {
                     ..
                 },
             ) if start_index == anchor
-                && &recorded == error
+                && crate::durable_host::invocation::records_returned_failure(&recorded, error)
                 && entity_parent_start_index == parent =>
             {
                 Ok(index)

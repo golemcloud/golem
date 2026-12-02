@@ -701,7 +701,7 @@ impl WorkerService for DefaultWorkerService {
                         &status.deleted_regions,
                         &entries,
                         |key, position| {
-                            if !(position.end == InvocationEnd::Cancelled
+                            if !(position.end == InvocationEnd::Withdrawn
                                 && mappings.contains_key(key))
                             {
                                 mappings.insert(*key, position);
@@ -713,7 +713,7 @@ impl WorkerService for DefaultWorkerService {
                     // A withdrawal never replaces a result that an earlier chunk indexed.
                     let withdrawals: Vec<InvocationId> = mappings
                         .iter()
-                        .filter(|(_, position)| position.end == InvocationEnd::Cancelled)
+                        .filter(|(_, position)| position.end == InvocationEnd::Withdrawn)
                         .map(|(key, _)| *key)
                         .collect();
                     for key in withdrawals {
