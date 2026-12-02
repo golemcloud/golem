@@ -144,6 +144,7 @@ mod chunk_f_policy_acceptance;
 mod chunk_m_stream_deltas;
 mod dropped_waits;
 mod durable_entity_blob;
+mod env_overlay;
 mod file_locks;
 mod gol40_k1_audit_acceptance;
 mod held_http_crash_recovery;
@@ -27244,6 +27245,7 @@ async fn start_external_tool_command(
                     stderr: false,
                     fresh_owner: false,
                     expected_deployment_revision: None,
+                    env_overlay: Default::default(),
                 }),
                 request_key: Some(
                     golem_common::model::InvocationRequestKey::external(

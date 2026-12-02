@@ -445,6 +445,7 @@ impl InvocationSession {
                     stderr: false,
                     fresh_owner: false,
                     expected_deployment_revision: None,
+                    env_overlay: Default::default(),
                 }),
                 idempotency_key: Some(IdempotencyKey::fresh().into()),
                 auth_ctx: Some(AuthCtx::System.into()),

@@ -462,6 +462,7 @@ impl<U: Send + 'static, Ctx: WorkerCtx> HostUnderlyingToolWithStore<U> for ToolC
             EntityCallMode::Asynchronous,
             None,
             caller,
+            None,
         )
         .await;
         let state = match dispatch {

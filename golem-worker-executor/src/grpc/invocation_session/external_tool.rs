@@ -98,6 +98,10 @@ where
             &tool.tool_name,
             &tool.command_path,
         );
+        let env_overlay: golem_common::model::entity::EnvOverlay =
+            tool.env_overlay.clone().into_iter().collect();
+        golem_common::model::entity::validate_env_overlay(&env_overlay)
+            .map_err(WorkerExecutorError::invalid_request)?;
         let mode = request.mode();
         let standalone_identity = standalone_invocation_identity(request, tool, agent_id)?;
         let standalone = standalone_identity.is_some();
@@ -504,6 +508,7 @@ where
                 invocation_context: context.clone(),
                 caller: caller.clone(),
                 scope_card,
+                env_overlay,
             };
             worker.schedule_invocation(invocation, at).await?;
             response.agent_fingerprint = Some(worker.get_initial_worker_metadata().fingerprint);
@@ -575,6 +580,7 @@ where
                 context,
                 caller,
                 scope_card,
+                env_overlay,
             )
             .await?;
         if !streaming
