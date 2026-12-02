@@ -29,14 +29,18 @@ use golem_common::model::component::ComponentRevision;
 use golem_common::model::environment::EnvironmentId;
 use golem_common::model::invocation_context::TraceId;
 use golem_common::model::lucene::Query;
+use golem_common::model::oplog::host_functions::GolemRpcWasmRpcInvokeAndAwaitResult;
 use golem_common::model::oplog::public_oplog_entry::{
-    AgentInvocationStartedParams, CreateParams, StartParams,
+    AgentInvocationSettledParams, AgentInvocationStartedParams, CreateParams, StartParams,
 };
 use golem_common::model::oplog::{
-    AgentMethodInvocationParameters, DurableInvocationId, OplogScan, PublicDurableFunctionType,
+    AgentMethodInvocationParameters, DurableInvocationId, HostRequest, HostRequestGolemRpcInvoke,
+    OplogScan, PublicDurableFunctionType,
 };
-use golem_common::model::{InvocationId, OplogIndex, Timestamp};
-use golem_common::schema::{IntoTypedSchemaValue, SchemaValue};
+use golem_common::model::{
+    IdempotencyKey, InvocationId, InvocationRequestKey, OplogIndex, Timestamp,
+};
+use golem_common::schema::{IntoTypedSchemaValue, SchemaValue, TypedSchemaValue};
 use golem_schema::Empty;
 use test_r::test;
 
@@ -147,20 +151,91 @@ impl Oplog {
         ))
     }
 
-    /// A host call that is not an agent call, numbered under `anchor`.
-    fn host_call(&mut self, anchor: u64, request: &str) -> u64 {
+    fn settled(&mut self, invocation_id: Uuid) -> u64 {
+        self.push(PublicOplogEntry::AgentInvocationSettled(
+            AgentInvocationSettledParams {
+                timestamp: Timestamp::from(0),
+                invocation_id: InvocationId(invocation_id),
+                consumed_fuel: 0,
+            },
+        ))
+    }
+
+    fn start(&mut self, function_name: &str, owner: Owner, request: TypedSchemaValue) -> u64 {
+        let (invocation_id, observational_owner) = match owner {
+            Owner::Anchor(anchor) => (
+                Some(DurableInvocationId::new(OplogIndex::from_u64(anchor), 0)),
+                None,
+            ),
+            Owner::Observed(owner) => (None, Some(OplogIndex::from_u64(owner))),
+        };
         self.push(PublicOplogEntry::Start(StartParams {
             timestamp: Timestamp::from(0),
             parent_start_index: None,
-            function_name: "golem::api::fork-agent".to_string(),
-            invocation_id: Some(DurableInvocationId::new(OplogIndex::from_u64(anchor), 0)),
-            observational_owner: None,
-            request: Some(request.to_string().into_typed_schema_value().unwrap()),
+            function_name: function_name.to_string(),
+            invocation_id,
+            observational_owner,
+            request: Some(request),
             durable_function_type: PublicDurableFunctionType::WriteRemote(Empty {}),
             span_started: None,
             denial: None,
         }))
     }
+
+    /// A host call that is not an agent call, such as the `Start` of a custom durable operation.
+    fn host_call(&mut self, owner: Owner, request: &str) -> u64 {
+        self.start(
+            "golem::api::fork-agent",
+            owner,
+            request.to_string().into_typed_schema_value().unwrap(),
+        )
+    }
+
+    /// An awaited call of `method_name` on `callee` with the request key `key`.
+    fn awaited_call(&mut self, owner: Owner, callee: AgentId, method_name: &str, key: u128) -> u64 {
+        let request = HostRequest::GolemRpcInvoke(HostRequestGolemRpcInvoke {
+            remote_agent_id: callee,
+            request_key: request_key(key),
+            method_name: method_name.to_string(),
+            input: SchemaValue::Tuple { elements: vec![] },
+            logical_streaming_origin: None,
+            remote_agent_type: None,
+            remote_agent_parameters: None,
+            scope_card: None,
+        });
+        self.start(
+            GolemRpcWasmRpcInvokeAndAwaitResult::FQFN,
+            owner,
+            request.into_typed_schema_value().unwrap(),
+        )
+    }
+}
+
+/// What a `Start` is numbered under.
+#[derive(Clone, Copy)]
+enum Owner {
+    /// The `invocation_id` of the `Start` has this anchor.
+    Anchor(u64),
+    /// The `Start` is a physical call of the custom durable operation that started at this index.
+    Observed(u64),
+}
+
+fn request_key(key: u128) -> InvocationRequestKey {
+    InvocationRequestKey::Internal(IdempotencyKey::from_uuid(Uuid::from_u128(key)))
+}
+
+/// The invocation ID that `callee` records when it accepts an awaited call with `key`.
+fn awaited_id(callee: AgentId, method_name: &str, key: u128) -> OwnedInvocationId {
+    request_key(key).finalize(callee, AgentFingerprint(fingerprint(callee)), method_name)
+}
+
+/// The oplog of `callee` after it ran the awaited call with `key` to the end.
+fn callee_oplog(callee: AgentId, method_name: &str, key: u128) -> Oplog {
+    let invocation = awaited_id(callee, method_name, key).uuid();
+    let mut oplog = Oplog::new(callee);
+    oplog.started(invocation, method_name);
+    oplog.settled(invocation);
+    oplog
 }
 
 /// A worker service in memory that answers the oplog reads of a walk.
@@ -430,7 +505,7 @@ async fn an_agent_whose_early_entries_expired_is_read() {
     let invocation = Uuid::from_u128(0x10);
     let mut oplog = Oplog::new(root_agent);
     for _ in 0..3 {
-        oplog.host_call(1, "earlier work");
+        oplog.host_call(Owner::Anchor(1), "earlier work");
     }
     let started = oplog.started(invocation, "run");
     oplog.retained_start = started;
@@ -446,4 +521,51 @@ async fn an_agent_whose_early_entries_expired_is_read() {
     assert_eq!(tree.root.state, CallTreeNodeState::Read);
     assert_eq!(tree.root.start_index, Some(started));
     assert_eq!(tree.root.operation.as_deref(), Some("run"));
+}
+
+#[test]
+async fn the_calls_of_a_custom_durable_operation_are_children_of_the_invocation() {
+    let root_agent = agent(1);
+    let billing = agent(2);
+    let receipt = agent(3);
+    let invocation = Uuid::from_u128(0x10);
+    let mut oplog = Oplog::new(root_agent);
+    let started = oplog.started(invocation, "run");
+    let operation = oplog.host_call(Owner::Anchor(started), "custom operation");
+    oplog.awaited_call(Owner::Observed(operation), billing, "charge", 0x20);
+    let nested = oplog.host_call(Owner::Observed(operation), "nested custom operation");
+    oplog.awaited_call(Owner::Observed(nested), receipt, "send", 0x21);
+    oplog.settled(invocation);
+    let server = FakeServer::new([
+        (root_agent, oplog),
+        (billing, callee_oplog(billing, "charge", 0x20)),
+        (receipt, callee_oplog(receipt, "send", 0x21)),
+    ]);
+
+    let tree = server
+        .trace(
+            &OwnedInvocationId::new(root_agent, InvocationId(invocation)),
+            10,
+        )
+        .await;
+
+    let children: Vec<_> = tree
+        .root
+        .children
+        .iter()
+        .map(|child| (child.invocation_id.clone(), child.state))
+        .collect();
+    assert_eq!(
+        children,
+        vec![
+            (
+                Some(awaited_id(billing, "charge", 0x20).to_string()),
+                CallTreeNodeState::Read
+            ),
+            (
+                Some(awaited_id(receipt, "send", 0x21).to_string()),
+                CallTreeNodeState::Read
+            ),
+        ]
+    );
 }

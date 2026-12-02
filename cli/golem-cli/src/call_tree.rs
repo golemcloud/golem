@@ -320,9 +320,13 @@ impl<C: WorkerClient> CallTreeWalk<'_, C> {
                 let entry_index = entry.oplog_index.as_u64();
                 match &entry.entry {
                     PublicOplogEntry::Start(start) => {
+                        // A physical call of a custom durable operation has no invocation ID; its
+                        // observational owner is the `Start` of the operation.
                         let Some(parent) = start
                             .invocation_id
-                            .and_then(|id| anchors.get(&id.anchor.as_u64()).copied())
+                            .map(|id| id.anchor)
+                            .or(start.observational_owner)
+                            .and_then(|owner| anchors.get(&owner.as_u64()).copied())
                         else {
                             continue;
                         };
