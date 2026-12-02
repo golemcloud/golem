@@ -1224,9 +1224,9 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
         }
         let allowed = match invocation {
             AgentInvocation::ProcessOplogEntries { .. } => kind == OwnerKind::OplogProcessor,
-            AgentInvocation::AgentInitialization { .. } | AgentInvocation::AgentMethod { .. } => {
-                kind == OwnerKind::ComponentAgent
-            }
+            AgentInvocation::AgentInitialization { .. }
+            | AgentInvocation::AgentMethod { .. }
+            | AgentInvocation::WebhookDelivery { .. } => kind == OwnerKind::ComponentAgent,
             AgentInvocation::ExternalTool { .. } => kind != OwnerKind::OplogProcessor,
             AgentInvocation::ManualUpdate { .. }
             | AgentInvocation::LoadSnapshot { .. }

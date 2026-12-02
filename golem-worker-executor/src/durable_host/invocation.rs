@@ -1272,7 +1272,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
                 .state
                 .oplog
                 .add_pair(
-                    OplogEntry::cancel_pending_invocation(*idempotency_key),
+                    OplogEntry::cancel_pending_invocation(*idempotency_key, None),
                     Box::new({
                         let error = error.clone();
                         let retry_policy_state = retry_policy_state.clone();
@@ -1339,7 +1339,7 @@ impl<Ctx: WorkerCtx> InvocationHooks for DurableWorkerCtx<Ctx> {
             TrapType::Exit => Some(OplogEntry::exited()),
             TrapType::Error { .. } if rejection_persisted => None,
             TrapType::Error { .. } if rejection => {
-                failed_invocation.map(OplogEntry::cancel_pending_invocation)
+                failed_invocation.map(|id| OplogEntry::cancel_pending_invocation(id, None))
             }
             TrapType::Error {
                 error, retry_from, ..

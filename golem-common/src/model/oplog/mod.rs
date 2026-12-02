@@ -180,6 +180,11 @@ impl OplogEntry {
                 ..
             } => EntityAttribution::of_store(*entity_parent_start_index),
             OplogEntry::SecretStandInCreated { .. }
+            | OplogEntry::WebhookCreated { .. }
+            | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::WebhookClosed { .. }
+            | OplogEntry::PromiseCompleted { .. }
+            | OplogEntry::WebhookGate { .. }
             | OplogEntry::Create { .. }
             | OplogEntry::Start { .. }
             | OplogEntry::End { .. }
@@ -299,6 +304,11 @@ impl OplogEntry {
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::SecretStandInCreated { .. }
+            | OplogEntry::WebhookCreated { .. }
+            | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::WebhookClosed { .. }
+            | OplogEntry::PromiseCompleted { .. }
+            | OplogEntry::WebhookGate { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::SetRetryPolicy { .. }
             | OplogEntry::RemoveRetryPolicy { .. }
@@ -369,7 +379,12 @@ impl OplogScopeProjection {
                 parent_start_index: Some(parent_start_index),
                 ..
             } => self.starts.contains(parent_start_index),
-            OplogEntry::SecretStandInCreated { .. } => false,
+            OplogEntry::SecretStandInCreated { .. }
+            | OplogEntry::WebhookCreated { .. }
+            | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::WebhookClosed { .. }
+            | OplogEntry::PromiseCompleted { .. }
+            | OplogEntry::WebhookGate { .. } => false,
             OplogEntry::Error { .. }
             | OplogEntry::AgentInvocationFailed { .. }
             | OplogEntry::CreateResource { .. }

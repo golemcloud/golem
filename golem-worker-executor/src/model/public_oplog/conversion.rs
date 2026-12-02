@@ -992,10 +992,12 @@ impl PublicOplogEntryOps for PublicOplogEntry {
             OplogEntry::CancelPendingInvocation {
                 timestamp,
                 invocation_id,
+                removal_reason,
             } => Ok(PublicOplogEntry::CancelPendingInvocation(
                 CancelPendingInvocationParams {
                     timestamp,
                     invocation_id,
+                    removal_reason,
                 },
             )),
             OplogEntry::BeginRemoteTransaction {
@@ -1344,6 +1346,72 @@ impl PublicOplogEntryOps for PublicOplogEntry {
                     secret: format!("‹secret {}›", mapping.path.join(".")),
                 }),
             ),
+            OplogEntry::WebhookCreated {
+                timestamp,
+                number,
+                kind,
+                options,
+                creation_card,
+            } => Ok(PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+                timestamp,
+                number,
+                kind,
+                options: *options,
+                creation_card_id: creation_card.map(|card| card.card_id()),
+            })),
+            OplogEntry::PromiseCreated {
+                timestamp,
+                number,
+                schema,
+                creating_invocation_id,
+                creation_card,
+            } => {
+                let schema = oplog_service
+                    .download_payload(owned_agent_id, agent_mode, schema)
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
+                Ok(PublicOplogEntry::PromiseCreated(PromiseCreatedParams {
+                    timestamp,
+                    number,
+                    schema,
+                    creating_invocation_id,
+                    creation_card_id: creation_card.map(|card| card.card_id()),
+                }))
+            }
+            OplogEntry::WebhookClosed { timestamp, number } => {
+                Ok(PublicOplogEntry::WebhookClosed(WebhookClosedParams {
+                    timestamp,
+                    number,
+                }))
+            }
+            OplogEntry::PromiseCompleted {
+                timestamp,
+                number,
+                value,
+            } => {
+                let value = oplog_service
+                    .download_payload(owned_agent_id, agent_mode, value)
+                    .await
+                    .map_err(|error| {
+                        PublicEntryError::unreadable(owned_agent_id, oplog_index, error)
+                    })?;
+                Ok(PublicOplogEntry::PromiseCompleted(PromiseCompletedParams {
+                    timestamp,
+                    number,
+                    value,
+                }))
+            }
+            OplogEntry::WebhookGate {
+                timestamp,
+                number,
+                open,
+            } => Ok(PublicOplogEntry::WebhookGate(WebhookGateParams {
+                timestamp,
+                number,
+                open,
+            })),
             OplogEntry::CardDerived {
                 timestamp,
                 card,

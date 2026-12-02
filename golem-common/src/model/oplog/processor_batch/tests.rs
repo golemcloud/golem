@@ -382,7 +382,8 @@ fn caller_of(payload: &StoredAgentInvocationPayload) -> &Caller {
         | StoredAgentInvocationPayload::ExternalTool { caller, .. }
         | StoredAgentInvocationPayload::LoadSnapshot { caller, .. }
         | StoredAgentInvocationPayload::SaveSnapshot { caller }
-        | StoredAgentInvocationPayload::ProcessOplogEntries { caller, .. } => caller,
+        | StoredAgentInvocationPayload::ProcessOplogEntries { caller, .. }
+        | StoredAgentInvocationPayload::WebhookDelivery { caller, .. } => caller,
     }
 }
 
@@ -467,6 +468,18 @@ fn every_kind_of_invocation_loses_the_users_claims() {
             metadata: guest_metadata(),
             first_entry_index: OplogIndex::INITIAL,
             entries: vec![started(serialized_inline(method_payload(sample_caller())))],
+            caller: sample_caller(),
+        },
+        StoredAgentInvocationPayload::WebhookDelivery {
+            accepted_at: Timestamp::now_utc().rounded(),
+            request: Box::new(crate::base_model::webhook::WebhookRequest {
+                method: "POST".to_string(),
+                headers: vec![crate::base_model::webhook::WebhookHeader {
+                    name: "content-type".to_string(),
+                    value: b"application/json".to_vec(),
+                }],
+                body: b"{}".to_vec(),
+            }),
             caller: sample_caller(),
         },
     ];

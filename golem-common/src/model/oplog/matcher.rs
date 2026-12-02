@@ -367,6 +367,15 @@ impl PublicOplogEntry {
                                     query,
                                 )
                         }
+                        PublicAgentInvocation::WebhookDelivery(inv_params) => {
+                            Self::string_match("webhook-delivery", &[], query_path, query)
+                                || Self::string_match(
+                                    &inv_params.invocation_id.to_string(),
+                                    &[],
+                                    query_path,
+                                    query,
+                                )
+                        }
                         PublicAgentInvocation::ManualUpdate(inv_params) => {
                             Self::string_match(
                                 &inv_params.target_revision.to_string(),
@@ -482,6 +491,15 @@ impl PublicOplogEntry {
                         }
                         PublicAgentInvocation::ProcessOplogEntries(params) => {
                             Self::string_match("process-oplog-entries", &[], query_path, query)
+                                || Self::string_match(
+                                    &params.invocation_id.to_string(),
+                                    &[],
+                                    query_path,
+                                    query,
+                                )
+                        }
+                        PublicAgentInvocation::WebhookDelivery(params) => {
+                            Self::string_match("webhook-delivery", &[], query_path, query)
                                 || Self::string_match(
                                     &params.invocation_id.to_string(),
                                     &[],
@@ -625,6 +643,37 @@ impl PublicOplogEntry {
                         query_path,
                         query,
                     )
+            }
+            PublicOplogEntry::WebhookCreated(params) => {
+                Self::string_match("webhookcreated", &[], query_path, query)
+                    || Self::string_match("webhook-created", &[], query_path, query)
+                    || Self::string_match(&params.number.to_string(), &[], query_path, query)
+            }
+            PublicOplogEntry::PromiseCreated(params) => {
+                Self::string_match("promisecreated", &[], query_path, query)
+                    || Self::string_match("promise-created", &[], query_path, query)
+                    || Self::string_match(&params.number.to_string(), &[], query_path, query)
+                    || Self::string_match(
+                        &params.creating_invocation_id.to_string(),
+                        &[],
+                        query_path,
+                        query,
+                    )
+            }
+            PublicOplogEntry::WebhookClosed(params) => {
+                Self::string_match("webhookclosed", &[], query_path, query)
+                    || Self::string_match("webhook-closed", &[], query_path, query)
+                    || Self::string_match(&params.number.to_string(), &[], query_path, query)
+            }
+            PublicOplogEntry::PromiseCompleted(params) => {
+                Self::string_match("promisecompleted", &[], query_path, query)
+                    || Self::string_match("promise-completed", &[], query_path, query)
+                    || Self::string_match(&params.number.to_string(), &[], query_path, query)
+            }
+            PublicOplogEntry::WebhookGate(params) => {
+                Self::string_match("webhookgate", &[], query_path, query)
+                    || Self::string_match("webhook-gate", &[], query_path, query)
+                    || Self::string_match(&params.number.to_string(), &[], query_path, query)
             }
             PublicOplogEntry::OplogProcessorCheckpoint(_params) => {
                 Self::string_match("oplogprocessorcheckpoint", &[], query_path, query)

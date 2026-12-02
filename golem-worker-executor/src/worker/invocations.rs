@@ -500,7 +500,8 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
             | golem_common::model::AgentInvocationPayload::ExternalTool { caller, .. }
             | golem_common::model::AgentInvocationPayload::LoadSnapshot { caller, .. }
             | golem_common::model::AgentInvocationPayload::SaveSnapshot { caller, .. }
-            | golem_common::model::AgentInvocationPayload::ProcessOplogEntries { caller, .. } => {
+            | golem_common::model::AgentInvocationPayload::ProcessOplogEntries { caller, .. }
+            | golem_common::model::AgentInvocationPayload::WebhookDelivery { caller, .. } => {
                 Some(caller)
             }
             golem_common::model::AgentInvocationPayload::ManualUpdate { .. } => None,

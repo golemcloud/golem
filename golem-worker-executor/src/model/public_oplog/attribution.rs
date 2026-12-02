@@ -279,6 +279,11 @@ impl<'a> PublicOplogAttributionResolver<'a> {
             | OplogEntry::Snapshot { .. }
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::SecretStandInCreated { .. }
+            | OplogEntry::WebhookCreated { .. }
+            | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::WebhookClosed { .. }
+            | OplogEntry::PromiseCompleted { .. }
+            | OplogEntry::WebhookGate { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. } => None,
         };
 

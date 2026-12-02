@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use desert_rust::{
@@ -940,6 +940,63 @@ pub struct UsableAutomaticSnapshot {
 
 /// Contains status information about a worker according to a given oplog index.
 ///
+/// Whether a webhook accepts requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum WebhookState {
+    Open,
+    /// A one-shot webhook that accepted its request.
+    Used,
+    Closed,
+}
+
+/// A webhook of the owner, folded from its oplog.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct WebhookRecord {
+    pub kind: crate::model::webhook::WebhookKind,
+    pub options: crate::model::webhook::WebhookOptions,
+    pub state: WebhookState,
+    /// The accepted requests whose delivery has not buffered them.
+    pub pending_count: u64,
+    /// The bytes of those requests ([`crate::model::webhook::WebhookRequest::size_bytes`]).
+    pub pending_bytes: u64,
+    /// While the gate is closed, the next delivery of the webhook stays pending.
+    pub gate_open: bool,
+    /// The queued requests that Golem removed because they outlived the age bound.
+    pub removed_by_age: u64,
+    /// The requests that Golem removed after their reruns exhausted the retry policy.
+    pub removed_after_failure: u64,
+}
+
+/// Whether a promise still accepts a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+pub enum PromiseState {
+    Open,
+    Sent,
+}
+
+/// A promise of the owner, folded from its oplog.
+#[derive(Clone, Debug, PartialEq, BinaryCodec)]
+#[desert(evolution())]
+pub struct PromiseRecord {
+    /// The `PromiseCreated` entry, which holds the schema of the value.
+    pub schema_entry: OplogIndex,
+    pub state: PromiseState,
+    /// The `PromiseCompleted` entry of the first send.
+    pub value_entry: Option<OplogIndex>,
+    /// The invocation that created the promise. The promise belongs to the owner and stays
+    /// open after this invocation ends.
+    pub creating_invocation_id: InvocationId,
+}
+
+/// A webhook delivery whose request counts against the queued bounds of its webhook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, BinaryCodec)]
+#[desert(evolution())]
+pub struct QueuedWebhookDelivery {
+    pub webhook_number: u64,
+    pub request_bytes: u64,
+}
+
 /// This status is just cached information, all fields must be computable by the oplog alone.
 /// By having an associated oplog_idx, the cached information can be used together with the
 /// tail of the oplog to determine the actual status of the worker.
@@ -985,6 +1042,15 @@ pub struct AgentStatusRecord {
     >,
     /// The invocations that started and have not settled.
     pub running: RunningInvocations,
+    /// The owner's webhooks, by number.
+    pub webhooks: BTreeMap<u64, WebhookRecord>,
+    /// The owner's promises, by number.
+    pub promises: BTreeMap<u64, PromiseRecord>,
+    /// The webhook deliveries whose request is still queued or not yet buffered, by invocation.
+    pub webhook_deliveries: BTreeMap<InvocationId, QueuedWebhookDelivery>,
+    /// The number of the next webhook or promise of the owner. `None` once the owner has used
+    /// the number `u64::MAX`: no number is ever given to a second webhook or promise.
+    pub next_webhook_or_promise_number: Option<u64>,
     /// The last invocation cancelled again while it was neither pending nor running. A rejection
     /// `Error` that follows it in a later fold does not replace its earlier cancellation.
     pub withdrawn_again: Option<InvocationId>,
@@ -1067,6 +1133,10 @@ impl Default for AgentStatusRecord {
             never_live: false,
             pending_durable_stream_cancellations: HashMap::new(),
             running: RunningInvocations::default(),
+            webhooks: BTreeMap::new(),
+            promises: BTreeMap::new(),
+            webhook_deliveries: BTreeMap::new(),
+            next_webhook_or_promise_number: Some(0),
             withdrawn_again: None,
             component_revision: ComponentRevision::INITIAL,
             component_size: 0,

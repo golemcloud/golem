@@ -360,6 +360,7 @@ before (value) {}
     CancelPendingInvocation { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         invocation_id: uuid::Uuid::from(params.invocation_id).into(),
+        removal_reason: params.removal_reason.map(Into::into),
     } }
     BeginRemoteTransaction { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
@@ -558,6 +559,42 @@ before (value) {}
     SecretStandInCreated { record (params) {
         timestamp: timestamp_from_datetime(params.timestamp),
         mapping: serde_json::from_slice(&params.mapping).map_err(|error| error.to_string())?,
+    } }
+    WebhookCreated { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        kind: params.kind.into(),
+        options: Box::new(params.options.into()),
+        creation_card: params
+        .creation_card
+        .map(|card| serde_json::from_slice(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    PromiseCreated { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        schema: oplog_payload_from_wit(params.schema),
+        creating_invocation_id: uuid::Uuid::from(params.creating_invocation_id).into(),
+        creation_card: params
+        .creation_card
+        .map(|card| serde_json::from_slice(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    WebhookClosed { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+    } }
+    PromiseCompleted { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        value: oplog_payload_from_wit(params.value),
+    } }
+    WebhookGate { record (params) {
+        timestamp: timestamp_from_datetime(params.timestamp),
+        number: params.number,
+        open: params.open,
     } }
 });
 
@@ -827,6 +864,7 @@ before (value) {}
     CancelPendingInvocation { record () => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
+        removal_reason: removal_reason.map(Into::into),
     } }
     BeginRemoteTransaction { record () => RawBeginRemoteTransactionParameters {
         timestamp: timestamp.into(),
@@ -1024,5 +1062,39 @@ before (value) {}
     SecretStandInCreated { record () => RawSecretStandInCreatedParameters {
         timestamp: timestamp.into(),
         mapping: serde_json::to_vec(&mapping).map_err(|error| error.to_string())?,
+    } }
+    WebhookCreated { record () => RawWebhookCreatedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        kind: kind.into(),
+        options: (*options).into(),
+        creation_card: creation_card
+        .map(|card| serde_json::to_vec(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    PromiseCreated { record () => RawPromiseCreatedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        schema: oplog_payload_to_wit(schema)?,
+        creating_invocation_id: creating_invocation_id.0.into(),
+        creation_card: creation_card
+        .map(|card| serde_json::to_vec(&card))
+        .transpose()
+        .map_err(|err| err.to_string())?,
+    } }
+    WebhookClosed { record () => WebhookClosedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+    } }
+    PromiseCompleted { record () => RawPromiseCompletedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        value: oplog_payload_to_wit(value)?,
+    } }
+    WebhookGate { record () => WebhookGateParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        open: open,
     } }
 });

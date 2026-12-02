@@ -265,6 +265,178 @@ fn update_status_with_new_entries(
         .unwrap()
 }
 
+fn promise_value(value: u64) -> golem_common::schema::TypedSchemaValue {
+    golem_common::schema::TypedSchemaValue::new(
+        golem_common::schema::SchemaGraph::anonymous(golem_common::schema::SchemaType::u64()),
+        SchemaValue::U64(value),
+    )
+}
+
+#[test]
+fn webhook_and_promise_records_survive_a_serialized_checkpoint() {
+    use golem_common::base_model::webhook::{WebhookKind, WebhookOptions};
+    use golem_common::model::agent::{PromiseState, WebhookState};
+
+    let creator = InvocationId(Uuid::from_u128(11));
+    let card = Box::new(golem_common::model::card::StoredCard::from(test_card(
+        golem_common::model::card::CardId::new(),
+    )));
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::webhook_created(
+            3,
+            WebhookKind::OneShot,
+            Box::new(WebhookOptions {
+                methods: vec!["POST".into()],
+                max_body_bytes: 1024,
+                buffered_count: 1,
+            }),
+            Some(card.clone()),
+        ),
+        OplogEntry::promise_created(
+            4,
+            OplogPayload::Inline(Box::new(golem_common::schema::SchemaGraph::empty())),
+            creator,
+            Some(card),
+        ),
+        OplogEntry::agent_invocation_settled(creator, 0),
+        OplogEntry::webhook_gate(3, false),
+        OplogEntry::promise_completed(4, OplogPayload::Inline(Box::new(promise_value(17)))),
+        OplogEntry::promise_completed(4, OplogPayload::Inline(Box::new(promise_value(29)))),
+        OplogEntry::webhook_closed(3),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+    let fold = |baseline, entries| {
+        update_status_with_new_entries(
+            AgentMode::Durable,
+            baseline,
+            entries,
+            &RetryConfig::default(),
+        )
+        .unwrap()
+    };
+    let whole = fold(AgentStatusRecord::default(), entries.clone());
+    assert_eq!(whole.webhooks[&3].state, WebhookState::Closed);
+    assert!(!whole.webhooks[&3].gate_open);
+    assert_eq!(whole.promises[&4].state, PromiseState::Sent);
+    assert_eq!(whole.promises[&4].creating_invocation_id, creator);
+    assert_eq!(whole.promises[&4].schema_entry, OplogIndex::from_u64(2));
+    assert_eq!(
+        whole.promises[&4].value_entry,
+        Some(OplogIndex::from_u64(5))
+    );
+    assert_eq!(whole.next_webhook_or_promise_number, Some(5));
+
+    for at in 1..=7 {
+        let (prefix, tail) = entries
+            .clone()
+            .into_iter()
+            .partition(|(index, _)| *index <= OplogIndex::from_u64(at));
+        let baseline = fold(AgentStatusRecord::default(), prefix);
+        if at >= 3 && at < 5 {
+            assert_eq!(baseline.promises[&4].state, PromiseState::Open);
+            assert_eq!(baseline.promises[&4].creating_invocation_id, creator);
+        }
+        let baseline: AgentStatusRecord = golem_common::serialization::decode(
+            &golem_common::serialization::serialize(&baseline).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fold(baseline, tail), whole, "checkpoint at {at}");
+    }
+}
+
+fn webhook_delivery_entry(key: InvocationId, webhook_number: u64, body: &[u8]) -> OplogEntry {
+    let request = golem_common::base_model::webhook::WebhookRequest {
+        method: "POST".to_string(),
+        headers: Vec::new(),
+        body: body.to_vec(),
+    };
+    OplogEntry::pending_agent_invocation(
+        None,
+        key,
+        Box::new(InvocationRequestOperation::WebhookDelivery {
+            webhook_number,
+            request_bytes: request.size_bytes(),
+        }),
+        OplogPayload::Inline(Box::new(StoredAgentInvocationPayload::WebhookDelivery {
+            accepted_at: Timestamp::from(1_000),
+            request: Box::new(request),
+            caller: Caller::anonymous(),
+        })),
+        TraceId::generate(),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[test]
+fn webhook_records_count_pending_deliveries_and_removals_per_webhook() {
+    use golem_common::base_model::webhook::{
+        PendingInvocationRemovalReason, WebhookKind, WebhookOptions,
+    };
+    use golem_common::model::agent::WebhookState;
+
+    let options = || {
+        Box::new(WebhookOptions {
+            methods: vec!["POST".into()],
+            max_body_bytes: 1024,
+            buffered_count: 8,
+        })
+    };
+    let key = |n: u128| InvocationId(Uuid::from_u128(n));
+    let entries: BTreeMap<_, _> = [
+        OplogEntry::webhook_created(0, WebhookKind::OneShot, options(), None),
+        OplogEntry::webhook_created(1, WebhookKind::Multishot, options(), None),
+        webhook_delivery_entry(key(1), 0, b"one"),
+        webhook_delivery_entry(key(2), 1, b"ab"),
+        webhook_delivery_entry(key(3), 1, b"abcdefg"),
+        webhook_delivery_entry(key(4), 1, b"abcdefghijklm"),
+        webhook_delivery_entry(key(5), 1, b"abcdefghijklmnopqrstuvwxy"),
+        OplogEntry::cancel_pending_invocation(key(2), None),
+        OplogEntry::cancel_pending_invocation(key(3), Some(PendingInvocationRemovalReason::Age)),
+        OplogEntry::cancel_pending_invocation(key(3), Some(PendingInvocationRemovalReason::Age)),
+        OplogEntry::cancel_pending_invocation(
+            key(4),
+            Some(PendingInvocationRemovalReason::Failed),
+        ),
+        OplogEntry::webhook_closed(1),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(entry, index)| (OplogIndex::from_u64(index), entry))
+    .collect();
+
+    let status = update_status_with_new_entries(
+        AgentMode::Durable,
+        AgentStatusRecord::default(),
+        entries,
+        &RetryConfig::default(),
+    )
+    .unwrap();
+
+    let one_shot = &status.webhooks[&0];
+    assert_eq!(one_shot.state, WebhookState::Used);
+    assert_eq!(one_shot.pending_count, 1);
+    assert_eq!(
+        one_shot.pending_bytes,
+        7,
+        "the one-shot webhook keeps its accepted request"
+    );
+    let multishot = &status.webhooks[&1];
+    assert_eq!(multishot.state, WebhookState::Closed);
+    assert_eq!(multishot.pending_count, 1, "only the last delivery is left");
+    assert_eq!(multishot.pending_bytes, 29);
+    assert_eq!(multishot.removed_by_age, 1, "a repeated removal counts once");
+    assert_eq!(multishot.removed_after_failure, 1);
+    assert_eq!(
+        status.webhook_deliveries.keys().copied().collect::<Vec<_>>(),
+        vec![key(1), key(5)]
+    );
+    assert_eq!(status.next_webhook_or_promise_number, Some(2));
+}
+
 /// The region fold of `entries` from `baseline` and its pending updates.
 fn fold_regions(
     baseline: &AgentStatusRecord,
@@ -3054,7 +3226,7 @@ fn rejection_error_is_attributed_to_the_cancelled_invocation_while_another_runs(
         let (results, current) = fold_results(vec![
             pending_invocation_entry(&denied),
             started_invocation(&running),
-            OplogEntry::cancel_pending_invocation(denied),
+            OplogEntry::cancel_pending_invocation(denied, None),
             OplogEntry::log(
                 None,
                 golem_common::model::oplog::LogLevel::Stderr,
@@ -3090,7 +3262,7 @@ fn invalid_request_rejection_before_start_is_a_failure_and_not_a_cancellation() 
     // a result first. The error that follows it must replace it.
     let (results, current) = fold_results(vec![
         pending_invocation_entry(&rejected),
-        OplogEntry::cancel_pending_invocation(rejected),
+        OplogEntry::cancel_pending_invocation(rejected, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -3121,7 +3293,7 @@ fn invocation_results_point_at_their_request_entry() {
         pending_invocation_entry(&queued),
         pending_invocation_entry(&cancelled),
         finished_invocation(&running),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         started_invocation(&queued),
         OplogEntry::exited(),
     ]);
@@ -6385,7 +6557,7 @@ impl TestCaseBuilder {
     }
 
     pub fn cancel_pending_invocation(self, idempotency_key: InvocationId) -> Self {
-        let entry = OplogEntry::cancel_pending_invocation(idempotency_key).rounded();
+        let entry = OplogEntry::cancel_pending_invocation(idempotency_key, None).rounded();
         self.add_at(entry, move |mut status, timestamp| {
             let request = status
                 .pending_invocations
@@ -11226,8 +11398,8 @@ fn rejection_after_a_user_cancellation_stays_cancelled_when_the_fold_splits_the_
     let cancelled = InvocationId(Uuid::new_v4());
     let entries = vec![
         pending_invocation_entry(&cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -11272,8 +11444,8 @@ fn rejection_after_a_user_cancellation_keeps_the_cancellation_as_the_result() {
     // then failed: the rejection pair follows the committed cancellation.
     let (results, _current) = fold_results(vec![
         pending_invocation_entry(&cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -11303,7 +11475,7 @@ fn withdrawing_a_queued_duplicate_keeps_the_finished_result() {
         started_invocation(&key),
         finished_invocation(&key),
         pending_invocation_entry(&key),
-        OplogEntry::cancel_pending_invocation(key),
+        OplogEntry::cancel_pending_invocation(key, None),
     ]
     .into_iter()
     .enumerate()
@@ -11331,8 +11503,8 @@ fn a_split_status_fold_keeps_the_user_cancellation_over_a_late_rejection() {
     let cancelled = InvocationId(Uuid::new_v4());
     let entries: BTreeMap<OplogIndex, OplogEntry> = [
         pending_invocation_entry(&cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -11521,7 +11693,7 @@ fn every_result_entry_gives_its_end() {
     assert_eq!(
         ends(vec![
             pending_invocation_entry(&cancelled),
-            OplogEntry::cancel_pending_invocation(cancelled),
+            OplogEntry::cancel_pending_invocation(cancelled, None),
         ]),
         vec![(cancelled, InvocationEnd::Cancelled)]
     );
@@ -11552,7 +11724,7 @@ fn every_result_entry_gives_its_end() {
     // A rejection after its cancellation is a failure that keeps the cancelled request.
     let (results, _) = fold_positions(&[
         pending_invocation_entry(&cancelled),
-        OplogEntry::cancel_pending_invocation(cancelled),
+        OplogEntry::cancel_pending_invocation(cancelled, None),
         OplogEntry::error(
             None,
             OplogErrorKind::Invocation,
@@ -11647,7 +11819,7 @@ fn an_external_payload_keeps_the_operation_of_its_entry() {
             (OplogIndex::from_u64(1), external),
             (
                 OplogIndex::from_u64(2),
-                OplogEntry::cancel_pending_invocation(key),
+                OplogEntry::cancel_pending_invocation(key, None),
             ),
         ]),
         &RetryConfig::default(),
@@ -11866,7 +12038,7 @@ fn cancelled_standalone_retention_survives_every_checkpoint_cut() {
     if let OplogEntry::PendingAgentInvocation { timestamp, .. } = &mut pending {
         *timestamp = Timestamp::from(1_000u64);
     }
-    let mut cancelled = OplogEntry::cancel_pending_invocation(key);
+    let mut cancelled = OplogEntry::cancel_pending_invocation(key, None);
     if let OplogEntry::CancelPendingInvocation { timestamp, .. } = &mut cancelled {
         *timestamp = Timestamp::from(5_000u64);
     }
@@ -12220,6 +12392,7 @@ mod status_baseline {
                     OplogEntry::CancelPendingInvocation {
                         timestamp,
                         invocation_id: key,
+                        removal_reason: None,
                     }
                 }
                 None => OplogEntry::Interrupted { timestamp },

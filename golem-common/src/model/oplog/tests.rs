@@ -20,9 +20,12 @@ use crate::base_model::caller::{
     PublicUserPrincipal, UserPrincipal,
 };
 use crate::base_model::component::PluginInstallationId;
+use crate::base_model::webhook::{
+    PendingInvocationRemovalReason, WebhookHeader, WebhookKind, WebhookOptions, WebhookRequest,
+};
 use crate::model::card::{
     AccountCardHolder, AgentCardHolder, ApplicationCardHolder, Card, CardHolder, CardId,
-    InvocationWalletPin, PublicInvocationWalletPin, WalletVersionToken,
+    InvocationWalletPin, PublicInvocationWalletPin, StoredCard, WalletVersionToken,
 };
 use crate::model::component::ComponentRevision;
 use crate::model::component::PluginPriority;
@@ -40,10 +43,11 @@ use crate::model::oplog::public_oplog_entry::{
     CreateParams, CreateResourceParams, DeactivatePluginParams, DropResourceParams, EndParams,
     ErrorParams, ExitedParams, FailedUpdateParams, FilesystemOrderingPointParams, GrowMemoryParams,
     InterruptedParams, LogParams, PendingAgentInvocationParams, PendingUpdateParams,
-    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, RemoveRetryPolicyParams,
-    RestartParams, ResumedParams, RevertParams, RolledBackRemoteTransactionParams,
-    SetRetryPolicyParams, SnapshotConfirmedParams, SnapshotParams, SpanClosedParams, StartParams,
-    SuccessfulUpdateParams, SuspendParams,
+    PreCommitRemoteTransactionParams, PreRollbackRemoteTransactionParams, PromiseCompletedParams,
+    PromiseCreatedParams, RemoveRetryPolicyParams, RestartParams, ResumedParams, RevertParams,
+    RolledBackRemoteTransactionParams, SetRetryPolicyParams, SnapshotConfirmedParams,
+    SnapshotParams, SpanClosedParams, StartParams, SuccessfulUpdateParams, SuspendParams,
+    WebhookClosedParams, WebhookCreatedParams, WebhookGateParams,
 };
 use crate::model::oplog::{
     AgentInitializationParameters, AgentInvocationOutputParameters,
@@ -2388,6 +2392,160 @@ fn pending_invocation_deadline_raw_and_public_roundtrips() {
     }
 }
 
+fn sample_webhook_request() -> WebhookRequest {
+    WebhookRequest {
+        method: "POST".to_string(),
+        headers: vec![WebhookHeader {
+            name: "x-signature".to_string(),
+            value: vec![0, 159, 255],
+        }],
+        body: b"{\"ok\":true}".to_vec(),
+    }
+}
+
+#[test]
+fn webhook_and_promise_entries_raw_and_public_roundtrips() {
+    let timestamp = Timestamp::from(1_000);
+    let card: StoredCard = test_card(CardId::new()).into();
+    let schema = SchemaGraph::anonymous(SchemaType::string());
+    let value = typed(
+        SchemaType::string(),
+        SchemaValue::String("done".to_string()),
+    );
+    let creator: crate::model::InvocationId = Uuid::from_u128(0x77).into();
+    let options = WebhookOptions {
+        methods: vec!["POST".to_string(), "PUT".to_string()],
+        max_body_bytes: 65_536,
+        buffered_count: 16,
+    };
+    let raw_entries = vec![
+        OplogEntry::WebhookCreated {
+            timestamp,
+            number: 0,
+            kind: WebhookKind::OneShot,
+            options: Box::new(options.clone()),
+            creation_card: Some(Box::new(card.clone())),
+        },
+        OplogEntry::WebhookCreated {
+            timestamp,
+            number: 1,
+            kind: WebhookKind::Multishot,
+            options: Box::new(options.clone()),
+            creation_card: None,
+        },
+        OplogEntry::PromiseCreated {
+            timestamp,
+            number: 2,
+            schema: OplogPayload::SerializedInline {
+                bytes: crate::serialization::serialize(&schema).unwrap(),
+                cached: None,
+            },
+            creating_invocation_id: creator,
+            creation_card: Some(Box::new(card)),
+        },
+        OplogEntry::WebhookClosed {
+            timestamp,
+            number: 1,
+        },
+        OplogEntry::PromiseCompleted {
+            timestamp,
+            number: 2,
+            value: OplogPayload::SerializedInline {
+                bytes: crate::serialization::serialize(&value).unwrap(),
+                cached: None,
+            },
+        },
+        OplogEntry::WebhookGate {
+            timestamp,
+            number: 1,
+            open: false,
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id: creator,
+            removal_reason: Some(PendingInvocationRemovalReason::Failed),
+        },
+        OplogEntry::CancelPendingInvocation {
+            timestamp,
+            invocation_id: creator,
+            removal_reason: None,
+        },
+    ];
+    for entry in raw_entries {
+        let proto: golem_api_grpc::proto::golem::worker::RawOplogEntry =
+            entry.clone().try_into().unwrap();
+        assert_eq!(OplogEntry::try_from(proto).unwrap(), entry);
+        let bytes = crate::serialization::serialize(&entry).unwrap();
+        assert_eq!(
+            crate::serialization::deserialize::<OplogEntry>(&bytes).unwrap(),
+            entry
+        );
+    }
+
+    let public_entries = vec![
+        PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+            timestamp,
+            number: 0,
+            kind: WebhookKind::OneShot,
+            options: options.clone(),
+            creation_card_id: Some(CardId::new()),
+        }),
+        PublicOplogEntry::WebhookCreated(WebhookCreatedParams {
+            timestamp,
+            number: 1,
+            kind: WebhookKind::Multishot,
+            options,
+            creation_card_id: None,
+        }),
+        PublicOplogEntry::PromiseCreated(PromiseCreatedParams {
+            timestamp,
+            number: 2,
+            schema,
+            creating_invocation_id: creator,
+            creation_card_id: None,
+        }),
+        PublicOplogEntry::WebhookClosed(WebhookClosedParams {
+            timestamp,
+            number: 1,
+        }),
+        PublicOplogEntry::PromiseCompleted(PromiseCompletedParams {
+            timestamp,
+            number: 2,
+            value,
+        }),
+        PublicOplogEntry::WebhookGate(WebhookGateParams {
+            timestamp,
+            number: 1,
+            open: true,
+        }),
+        PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
+            timestamp,
+            invocation_id: creator,
+            removal_reason: Some(PendingInvocationRemovalReason::Age),
+        }),
+        PublicOplogEntry::PendingAgentInvocation(PendingAgentInvocationParams {
+            timestamp,
+            not_before: None,
+            invocation: PublicAgentInvocation::WebhookDelivery(
+                crate::model::oplog::WebhookDeliveryParameters {
+                    invocation_id: Uuid::from_u128(0x78).into(),
+                    webhook_number: 1,
+                    accepted_at: Timestamp::from(900),
+                    request: sample_webhook_request(),
+                    caller: public_sample_caller(),
+                },
+            ),
+        }),
+    ];
+    for entry in public_entries {
+        let proto: golem_api_grpc::proto::golem::worker::OplogEntry =
+            entry.clone().try_into().unwrap();
+        assert_eq!(PublicOplogEntry::try_from(proto).unwrap(), entry);
+        let decoded: PublicOplogEntry = serde_json::from_str(&entry.to_json_string()).unwrap();
+        assert_eq!(decoded, entry);
+    }
+}
+
 #[test]
 fn request_entries_keep_their_operation_outside_the_payload() {
     use crate::model::InvocationRequestOperation as Op;
@@ -2418,6 +2576,12 @@ fn request_entries_keep_their_operation_outside_the_payload() {
             caller: caller.clone(),
         },
         AgentInvocationPayload::SaveSnapshot {
+            caller: caller.clone(),
+        },
+        AgentInvocationPayload::WebhookDelivery {
+            webhook_number: 3,
+            accepted_at: Timestamp::from(900),
+            request: Box::new(sample_webhook_request()),
             caller: caller.clone(),
         },
     ];
@@ -2719,6 +2883,7 @@ fn cancel_pending_invocation_serialization_poem_serde_equivalence() {
     let entry = PublicOplogEntry::CancelPendingInvocation(CancelPendingInvocationParams {
         timestamp: Timestamp::now_utc().rounded(),
         invocation_id: Uuid::from_u128(0x0123456789abcdef_fedcba9876543215).into(),
+        removal_reason: Some(PendingInvocationRemovalReason::Age),
     });
     let serialized = entry.to_json_string();
     let deserialized: PublicOplogEntry = serde_json::from_str(&serialized).unwrap();

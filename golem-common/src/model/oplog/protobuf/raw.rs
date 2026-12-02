@@ -198,6 +198,15 @@ impl From<crate::model::InvocationRequestOperation>
             Op::LoadSnapshot => Operation::LoadSnapshot(()),
             Op::SaveSnapshot => Operation::SaveSnapshot(()),
             Op::ProcessOplogEntries => Operation::ProcessOplogEntries(()),
+            Op::WebhookDelivery {
+                webhook_number,
+                request_bytes,
+            } => Operation::WebhookDelivery(
+                golem_api_grpc::proto::golem::worker::RawWebhookDeliveryOperation {
+                    webhook_number,
+                    request_bytes,
+                },
+            ),
         };
         Self {
             operation: Some(operation),
@@ -227,6 +236,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawInvocationRequestOperation
             Operation::LoadSnapshot(()) => Self::LoadSnapshot,
             Operation::SaveSnapshot(()) => Self::SaveSnapshot,
             Operation::ProcessOplogEntries(()) => Self::ProcessOplogEntries,
+            Operation::WebhookDelivery(delivery) => Self::WebhookDelivery {
+                webhook_number: delivery.webhook_number,
+                request_bytes: delivery.request_bytes,
+            },
         })
     }
 }
@@ -256,6 +269,30 @@ fn oplog_payload_to_proto<T: desert_rust::BinaryCodec + std::fmt::Debug + Clone 
                 md5_hash,
             })),
         }),
+    }
+}
+
+pub(crate) fn removal_reason_to_proto(
+    reason: crate::model::webhook::PendingInvocationRemovalReason,
+) -> golem_api_grpc::proto::golem::worker::PendingInvocationRemovalReason {
+    use crate::model::webhook::PendingInvocationRemovalReason as Reason;
+    use golem_api_grpc::proto::golem::worker::PendingInvocationRemovalReason as Proto;
+    match reason {
+        Reason::Age => Proto::Age,
+        Reason::Failed => Proto::Failed,
+    }
+}
+
+pub(crate) fn removal_reason_from_proto(
+    reason: i32,
+) -> Result<crate::model::webhook::PendingInvocationRemovalReason, String> {
+    use crate::model::webhook::PendingInvocationRemovalReason as Reason;
+    use golem_api_grpc::proto::golem::worker::PendingInvocationRemovalReason as Proto;
+    match Proto::try_from(reason)
+        .map_err(|error| format!("Invalid pending invocation removal reason: {error}"))?
+    {
+        Proto::Age => Ok(Reason::Age),
+        Proto::Failed => Ok(Reason::Failed),
     }
 }
 
@@ -856,11 +893,14 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     end: dropped_region.end.into(),
                 }),
             }),
-            OplogEntry::CancelPendingInvocation { invocation_id, .. } => {
-                Entry::CancelPendingInvocation(RawCancelPendingInvocationParameters {
-                    invocation_id: Some(invocation_id.into()),
-                })
-            }
+            OplogEntry::CancelPendingInvocation {
+                invocation_id,
+                removal_reason,
+                ..
+            } => Entry::CancelPendingInvocation(RawCancelPendingInvocationParameters {
+                invocation_id: Some(invocation_id.into()),
+                removal_reason: removal_reason.map(|reason| removal_reason_to_proto(reason) as i32),
+            }),
             OplogEntry::BeginRemoteTransaction {
                 transaction_id,
                 original_begin_index,
@@ -1005,6 +1045,50 @@ impl TryFrom<OplogEntry> for golem_api_grpc::proto::golem::worker::RawOplogEntry
                     timestamp: Some(timestamp.into()),
                     mapping: crate::serialization::serialize(&mapping)?,
                 },
+            ),
+            OplogEntry::WebhookCreated {
+                number,
+                kind,
+                options,
+                creation_card,
+                ..
+            } => Entry::WebhookCreated(
+                golem_api_grpc::proto::golem::worker::RawWebhookCreatedParameters {
+                    number,
+                    kind: crate::serialization::serialize(&kind)?,
+                    options: crate::serialization::serialize(&options)?,
+                    creation_card: creation_card
+                        .map(|card| crate::serialization::serialize(&card))
+                        .transpose()?,
+                },
+            ),
+            OplogEntry::PromiseCreated {
+                number,
+                schema,
+                creating_invocation_id,
+                creation_card,
+                ..
+            } => Entry::PromiseCreated(
+                golem_api_grpc::proto::golem::worker::RawPromiseCreatedParameters {
+                    number,
+                    schema: Some(oplog_payload_to_proto(schema)?),
+                    creating_invocation_id: Some(creating_invocation_id.into()),
+                    creation_card: creation_card
+                        .map(|card| crate::serialization::serialize(&card))
+                        .transpose()?,
+                },
+            ),
+            OplogEntry::WebhookClosed { number, .. } => Entry::WebhookClosed(
+                golem_api_grpc::proto::golem::worker::RawWebhookNumberParameters { number },
+            ),
+            OplogEntry::PromiseCompleted { number, value, .. } => Entry::PromiseCompleted(
+                golem_api_grpc::proto::golem::worker::RawPromiseCompletedParameters {
+                    number,
+                    value: Some(oplog_payload_to_proto(value)?),
+                },
+            ),
+            OplogEntry::WebhookGate { number, open, .. } => Entry::WebhookGate(
+                golem_api_grpc::proto::golem::worker::RawWebhookGateParameters { number, open },
             ),
             OplogEntry::CardDerived {
                 timestamp,
@@ -1617,6 +1701,10 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 Ok(OplogEntry::CancelPendingInvocation {
                     timestamp,
                     invocation_id,
+                    removal_reason: p
+                        .removal_reason
+                        .map(removal_reason_from_proto)
+                        .transpose()?,
                 })
             }
             Entry::BeginRemoteTransaction(p) => {
@@ -1750,6 +1838,49 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::RawOplogEntry> for OplogEntry
                 timestamp: p.timestamp.map(Into::into).unwrap_or(timestamp),
                 mapping: crate::serialization::decode(&p.mapping)
                     .map_err(|_| "Invalid secret stand-in mapping".to_string())?,
+            }),
+            Entry::WebhookCreated(p) => Ok(OplogEntry::WebhookCreated {
+                timestamp,
+                number: p.number,
+                kind: crate::serialization::decode(&p.kind)
+                    .map_err(|_| "Invalid webhook kind".to_string())?,
+                options: crate::serialization::decode(&p.options)
+                    .map_err(|_| "Invalid webhook options".to_string())?,
+                creation_card: p
+                    .creation_card
+                    .map(|card| {
+                        deserialize_stored_card(&card, "webhook creation card").map(Box::new)
+                    })
+                    .transpose()?,
+            }),
+            Entry::PromiseCreated(p) => Ok(OplogEntry::PromiseCreated {
+                timestamp,
+                number: p.number,
+                schema: oplog_payload_from_proto(p.schema.ok_or("Missing schema")?)?,
+                creating_invocation_id: p
+                    .creating_invocation_id
+                    .ok_or("Missing creating_invocation_id")?
+                    .into(),
+                creation_card: p
+                    .creation_card
+                    .map(|card| {
+                        deserialize_stored_card(&card, "promise creation card").map(Box::new)
+                    })
+                    .transpose()?,
+            }),
+            Entry::WebhookClosed(p) => Ok(OplogEntry::WebhookClosed {
+                timestamp,
+                number: p.number,
+            }),
+            Entry::PromiseCompleted(p) => Ok(OplogEntry::PromiseCompleted {
+                timestamp,
+                number: p.number,
+                value: oplog_payload_from_proto(p.value.ok_or("Missing value")?)?,
+            }),
+            Entry::WebhookGate(p) => Ok(OplogEntry::WebhookGate {
+                timestamp,
+                number: p.number,
+                open: p.open,
             }),
             Entry::CardDerived(p) => Ok(OplogEntry::CardDerived {
                 timestamp: p.timestamp.map(Into::into).unwrap_or(timestamp),

@@ -1012,6 +1012,7 @@ impl<Ctx: WorkerCtx> DefaultWorkerFork<Ctx> {
                 .add(OplogEntry::CancelPendingInvocation {
                     timestamp: now,
                     invocation_id: idempotency_key,
+                    removal_reason: None,
                 })
                 .await?;
         }

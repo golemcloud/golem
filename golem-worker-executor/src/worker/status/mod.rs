@@ -257,6 +257,8 @@ fn update_status_with_precomputed_regions(
     let deleted_regions = &deleted;
     let skipped_regions = &skipped;
     let requests = InvocationRequests::of_status(&last_known);
+    let webhooks_and_promises =
+        fields::WebhookAndPromiseFields::of_status(&last_known).fold(&new_entries);
     let mut terminal_failure_at = last_known.terminal_failure_at;
     let mut terminal_failure_index = last_known.terminal_failure_index;
     let (invocation_results, requests, running_after) = calculate_invocation_results(
@@ -470,6 +472,10 @@ fn update_status_with_precomputed_regions(
         never_live,
         pending_durable_stream_cancellations,
         running: requests.running,
+        webhooks: webhooks_and_promises.webhooks,
+        promises: webhooks_and_promises.promises,
+        webhook_deliveries: webhooks_and_promises.webhook_deliveries,
+        next_webhook_or_promise_number: webhooks_and_promises.next_number,
         withdrawn_again: requests.withdrawn_again,
         component_revision,
         component_size,

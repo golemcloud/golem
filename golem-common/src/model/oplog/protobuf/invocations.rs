@@ -309,6 +309,32 @@ impl TryFrom<golem_api_grpc::proto::golem::worker::PublicAgentInvocation>
                     caller: caller_from_protobuf(process.caller)?,
                 }),
             ),
+            Invocation::WebhookDelivery(delivery) => Ok(PublicAgentInvocation::WebhookDelivery(
+                crate::model::oplog::WebhookDeliveryParameters {
+                    invocation_id: delivery
+                        .invocation_id
+                        .ok_or("Missing invocation_id field")?
+                        .into(),
+                    webhook_number: delivery.webhook_number,
+                    accepted_at: delivery
+                        .accepted_at
+                        .ok_or("Missing accepted_at field")?
+                        .into(),
+                    request: crate::model::webhook::WebhookRequest {
+                        method: delivery.method,
+                        headers: delivery
+                            .headers
+                            .into_iter()
+                            .map(|header| crate::model::webhook::WebhookHeader {
+                                name: header.name,
+                                value: header.value,
+                            })
+                            .collect(),
+                        body: delivery.body,
+                    },
+                    caller: caller_from_protobuf(delivery.caller)?,
+                },
+            )),
             Invocation::ManualUpdate(manual) => Ok(PublicAgentInvocation::ManualUpdate(
                 ManualUpdateParameters {
                     target_revision: manual.target_revision.try_into()?,
@@ -453,6 +479,27 @@ impl TryFrom<PublicAgentInvocation>
                 golem_api_grpc::proto::golem::worker::ProcessOplogEntriesInvocationParameters {
                     invocation_id: Some(process.invocation_id.into()),
                     caller: Some(process.caller.into()),
+                },
+            ),
+            PublicAgentInvocation::WebhookDelivery(delivery) => Invocation::WebhookDelivery(
+                golem_api_grpc::proto::golem::worker::PublicWebhookDeliveryInvocation {
+                    invocation_id: Some(delivery.invocation_id.into()),
+                    webhook_number: delivery.webhook_number,
+                    accepted_at: Some(delivery.accepted_at.into()),
+                    method: delivery.request.method,
+                    headers: delivery
+                        .request
+                        .headers
+                        .into_iter()
+                        .map(
+                            |header| golem_api_grpc::proto::golem::worker::WebhookHeader {
+                                name: header.name,
+                                value: header.value,
+                            },
+                        )
+                        .collect(),
+                    body: delivery.request.body,
+                    caller: Some(delivery.caller.into()),
                 },
             ),
             PublicAgentInvocation::ManualUpdate(manual) => Invocation::ManualUpdate(

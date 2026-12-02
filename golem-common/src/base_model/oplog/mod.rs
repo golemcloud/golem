@@ -28,13 +28,14 @@ use crate::base_model::durable_stream::{
 };
 use crate::base_model::environment::EnvironmentId;
 use crate::base_model::regions::OplogRegion;
+use crate::base_model::webhook::{PendingInvocationRemovalReason, WebhookKind, WebhookOptions};
 use crate::base_model::{AgentId, InvocationId, OplogIndex, Timestamp, TransactionId};
 use crate::model::account::AccountId;
 #[cfg(feature = "full")]
 use crate::model::card::{CardHolder, InvocationWalletPin, StoredCard};
 use crate::model::card::{CardId, PublicCardHolder, PublicInvocationWalletPin};
 use crate::oplog_entry;
-use crate::schema::TypedSchemaValue;
+use crate::schema::{SchemaGraph, TypedSchemaValue};
 pub use public_types::*;
 pub use replay_divergence::*;
 use serde::{Deserialize, Serialize};
@@ -576,16 +577,19 @@ oplog_entry! {
             dropped_region: OplogRegion,
         }
     },
-    /// Removes a pending invocation from the invocation queue
+    /// Removes a pending invocation from the invocation queue. A removal reason is present only
+    /// when Golem removed a webhook delivery; an ordinary cancellation or rejection has none.
     CancelPendingInvocation {
         hint: true
         wit_raw_type: "cancel-pending-invocation-parameters"
         wit_public_type: "cancel-pending-invocation-parameters"
         raw {
             invocation_id: InvocationId,
+            removal_reason: Option<PendingInvocationRemovalReason>,
         }
         public {
             invocation_id: InvocationId,
+            removal_reason: Option<PendingInvocationRemovalReason>,
         }
     },
     /// Marks the beginning of a remote transaction
@@ -1161,6 +1165,87 @@ oplog_entry! {
         }
         public {
             secret: String,
+        }
+    },
+    /// Creates the webhook `number` of the owner. The webhook is open until a `WebhookClosed`
+    /// entry closes it, and a one-shot webhook is used by its first accepted request.
+    WebhookCreated {
+        hint: true
+        wit_raw_type: "raw-webhook-created-parameters"
+        wit_public_type: "webhook-created-parameters"
+        raw {
+            number: u64,
+            kind: WebhookKind,
+            options: Box<WebhookOptions>,
+            /// The card that gives its creator `send` on the webhook.
+            creation_card: Option<Box<StoredCard>>,
+        }
+        public {
+            number: u64,
+            kind: WebhookKind,
+            options: WebhookOptions,
+            creation_card_id: Option<CardId>,
+        }
+    },
+    /// Creates the promise `number` of the owner, with the schema of its value. The promise
+    /// belongs to the owner; the invocation that created it is recorded for information only.
+    PromiseCreated {
+        hint: true
+        wit_raw_type: "raw-promise-created-parameters"
+        wit_public_type: "promise-created-parameters"
+        raw {
+            number: u64,
+            schema: payload::OplogPayload<SchemaGraph>,
+            creating_invocation_id: InvocationId,
+            /// The card that gives its creator `send` on the promise.
+            creation_card: Option<Box<StoredCard>>,
+        }
+        public {
+            number: u64,
+            schema: SchemaGraph,
+            creating_invocation_id: InvocationId,
+            creation_card_id: Option<CardId>,
+        }
+    },
+    /// Closes the webhook `number`: it accepts no more requests.
+    WebhookClosed {
+        hint: true
+        wit_raw_type: "webhook-closed-parameters"
+        wit_public_type: "webhook-closed-parameters"
+        raw {
+            number: u64,
+        }
+        public {
+            number: u64,
+        }
+    },
+    /// The value sent to the promise `number`. Only the first send to a promise is accepted.
+    PromiseCompleted {
+        hint: true
+        wit_raw_type: "raw-promise-completed-parameters"
+        wit_public_type: "promise-completed-parameters"
+        raw {
+            number: u64,
+            value: payload::OplogPayload<TypedSchemaValue>,
+        }
+        public {
+            number: u64,
+            value: TypedSchemaValue,
+        }
+    },
+    /// Opens or closes the gate of the webhook `number`. While the gate is closed, the next
+    /// delivery of the webhook stays pending.
+    WebhookGate {
+        hint: true
+        wit_raw_type: "webhook-gate-parameters"
+        wit_public_type: "webhook-gate-parameters"
+        raw {
+            number: u64,
+            open: bool,
+        }
+        public {
+            number: u64,
+            open: bool,
         }
     }
 }

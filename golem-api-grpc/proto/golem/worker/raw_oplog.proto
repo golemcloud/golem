@@ -86,12 +86,49 @@ message RawOplogEntry {
     RawMemorySizeReconciledParameters memory_size_reconciled = 71;
     RawFilesystemOrderingPointParameters filesystem_ordering_point = 74;
     RawSecretStandInCreatedParameters secret_stand_in_created = 75;
+    RawWebhookCreatedParameters webhook_created = 76;
+    RawPromiseCreatedParameters promise_created = 77;
+    RawWebhookNumberParameters webhook_closed = 78;
+    RawPromiseCompletedParameters promise_completed = 79;
+    RawWebhookGateParameters webhook_gate = 80;
   }
 }
 
 message RawSecretStandInCreatedParameters {
   google.protobuf.Timestamp timestamp = 1;
   bytes mapping = 2;
+}
+
+message RawWebhookCreatedParameters {
+  uint64 number = 1;
+  // The serialized `WebhookKind`.
+  bytes kind = 2;
+  // The serialized `WebhookOptions`.
+  bytes options = 3;
+  // The serialized creation card, if any.
+  optional bytes creation_card = 4;
+}
+
+message RawPromiseCreatedParameters {
+  uint64 number = 1;
+  RawOplogPayload schema = 2;
+  golem.common.UUID creating_invocation_id = 3;
+  // The serialized creation card, if any.
+  optional bytes creation_card = 4;
+}
+
+message RawWebhookNumberParameters {
+  uint64 number = 1;
+}
+
+message RawPromiseCompletedParameters {
+  uint64 number = 1;
+  RawOplogPayload value = 2;
+}
+
+message RawWebhookGateParameters {
+  uint64 number = 1;
+  bool open = 2;
 }
 
 // Empty message used for timestamp-only oplog variants.
@@ -318,7 +355,13 @@ message RawInvocationRequestOperation {
     google.protobuf.Empty load_snapshot = 5;
     google.protobuf.Empty save_snapshot = 6;
     google.protobuf.Empty process_oplog_entries = 7;
+    RawWebhookDeliveryOperation webhook_delivery = 8;
   }
+}
+
+message RawWebhookDeliveryOperation {
+  uint64 webhook_number = 1;
+  uint64 request_bytes = 2;
 }
 
 message RawExternalToolOperation {
@@ -483,6 +526,7 @@ message RawRevertParameters {
 
 message RawCancelPendingInvocationParameters {
   golem.common.UUID invocation_id = 1;
+  optional golem.worker.PendingInvocationRemovalReason removal_reason = 2;
 }
 
 message RawBeginRemoteTransactionParameters {

@@ -118,6 +118,10 @@ pub(super) fn status_core(status: &AgentStatusRecord) -> AgentStatusRecord {
         previous_usable_automatic_snapshot: status.previous_usable_automatic_snapshot.clone(),
         agent_mode: status.agent_mode,
         export_fork_admissions: status.export_fork_admissions.clone(),
+        webhooks: status.webhooks.clone(),
+        promises: status.promises.clone(),
+        webhook_deliveries: status.webhook_deliveries.clone(),
+        next_webhook_or_promise_number: status.next_webhook_or_promise_number,
     }
 }
 

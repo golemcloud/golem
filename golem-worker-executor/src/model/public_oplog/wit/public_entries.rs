@@ -283,6 +283,7 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
     CancelPendingInvocation { record CancelPendingInvocationParams => CancelPendingInvocationParameters {
         timestamp: timestamp.into(),
         invocation_id: invocation_id.0.into(),
+        removal_reason: removal_reason.map(Into::into),
     } }
     BeginRemoteTransaction { record BeginRemoteTransactionParams => BeginRemoteTransactionParameters {
         timestamp: timestamp.into(),
@@ -458,6 +459,34 @@ before (value) { let mut value = value; value.redact_host_managed_values_for_ext
         timestamp: timestamp.into(),
         secret: secret,
     } }
+    WebhookCreated { record WebhookCreatedParams => WebhookCreatedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        kind: kind.into(),
+        options: options.into(),
+        creation_card_id: creation_card_id.map(card_id_to_wit),
+    } }
+    PromiseCreated { record PromiseCreatedParams => PromiseCreatedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        schema: encode_graph(&schema).map_err(|error| error.to_string())?,
+        creating_invocation_id: creating_invocation_id.0.into(),
+        creation_card_id: creation_card_id.map(card_id_to_wit),
+    } }
+    WebhookClosed { record WebhookClosedParams => WebhookClosedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+    } }
+    PromiseCompleted { record PromiseCompletedParams => PromiseCompletedParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        value: encode_public_typed_schema_value(value)?,
+    } }
+    WebhookGate { record WebhookGateParams => WebhookGateParameters {
+        timestamp: timestamp.into(),
+        number: number,
+        open: open,
+    } }
 });
 
 /// The WIT form of a public caller. The WIT user record has no claims, so a guest never gets them,
@@ -606,6 +635,15 @@ impl TryFrom<PublicAgentInvocation> for oplog::AgentInvocation {
                 target_revision: target_revision.into(),
                 requester: public_caller_to_wit(requester),
             }),
+            PublicAgentInvocation::WebhookDelivery(params) => {
+                Self::WebhookDelivery(oplog::WebhookDeliveryParameters {
+                    invocation_id: params.invocation_id.0.into(),
+                    webhook_number: params.webhook_number,
+                    accepted_at: params.accepted_at.into(),
+                    request: params.request.into(),
+                    caller: public_caller_to_wit(params.caller),
+                })
+            }
         })
     }
 }

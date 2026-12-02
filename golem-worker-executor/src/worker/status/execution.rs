@@ -213,6 +213,11 @@ pub(super) fn calculate_latest_worker_status(
             OplogEntry::SnapshotConfirmed { .. } => {}
             OplogEntry::SpanClosed { .. } => {}
             OplogEntry::SecretStandInCreated { .. } => {}
+            OplogEntry::WebhookCreated { .. } => {}
+            OplogEntry::PromiseCreated { .. } => {}
+            OplogEntry::WebhookClosed { .. } => {}
+            OplogEntry::PromiseCompleted { .. } => {}
+            OplogEntry::WebhookGate { .. } => {}
             OplogEntry::OplogProcessorCheckpoint { .. } => {}
             OplogEntry::CardEventQueued { .. } => {}
             OplogEntry::CardInstalled { .. } => {}

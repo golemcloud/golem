@@ -3,7 +3,7 @@ package golem:api@1.5.0;
 /// Host interface for enumerating and searching for agent oplogs
 interface oplog {
     use wasi:clocks/system-clock@0.3.0.{instant as datetime};
-    use golem:core/types@2.0.0.{account-id, card-id, schema-value-tree, typed-schema-value, tool-rpc-error};
+    use golem:core/types@2.0.0.{account-id, card-id, schema-graph, schema-value-tree, typed-schema-value, tool-rpc-error};
 
     use host.{component-revision, oplog-index, environment-id, uuid, agent-id};
     use wasi:clocks/types@0.3.0.{duration};
@@ -594,6 +594,29 @@ interface oplog {
         caller: public-caller,
     }
 
+    /// A header of a request that a webhook accepted
+    record webhook-header {
+        name: string,
+        value: list<u8>,
+    }
+
+    /// A request that a webhook accepted
+    record webhook-request {
+        method: string,
+        headers: list<webhook-header>,
+        body: list<u8>,
+    }
+
+    /// The delivery of a request that a webhook accepted
+    record webhook-delivery-parameters {
+        invocation-id: uuid,
+        webhook-number: u64,
+        accepted-at: datetime,
+        request: webhook-request,
+        /// The provenance of the sender
+        caller: public-caller,
+    }
+
     variant agent-invocation {
         agent-initialization(agent-initialization-parameters),
         agent-method-invocation(agent-method-invocation-parameters),
@@ -602,6 +625,7 @@ interface oplog {
         load-snapshot(load-snapshot-parameters),
         process-oplog-entries(process-oplog-entries-parameters),
         manual-update(manual-update-parameters),
+        webhook-delivery(webhook-delivery-parameters),
     }
 
     variant agent-invocation-result {
@@ -852,9 +876,19 @@ interface oplog {
         dropped-region: oplog-region
     }
 
+    /// Why the owner removed a pending invocation without running it
+    enum pending-invocation-removal-reason {
+        /// The invocation waited longer than its webhook allows
+        age,
+        /// The invocation failed and has no rerun left
+        failed,
+    }
+
     record cancel-pending-invocation-parameters {
         timestamp: datetime,
-        invocation-id: uuid
+        invocation-id: uuid,
+        /// None for an ordinary cancellation or rejection
+        removal-reason: option<pending-invocation-removal-reason>,
     }
 
     record begin-remote-transaction-parameters {
@@ -1115,6 +1149,13 @@ interface oplog {
         command-path: list<string>,
     }
 
+    /// The webhook delivery that a request runs
+    record raw-webhook-delivery-operation {
+        webhook-number: u64,
+        /// The size of the request, for the pending accounting of the webhook
+        request-bytes: u64,
+    }
+
     /// What an accepted request runs. The request entries store it next to the payload, which
     /// does not repeat it.
     variant raw-invocation-request-operation {
@@ -1125,6 +1166,7 @@ interface oplog {
         load-snapshot,
         save-snapshot,
         process-oplog-entries,
+        webhook-delivery(raw-webhook-delivery-operation),
     }
 
     record raw-agent-invocation-started-parameters {
@@ -1313,6 +1355,78 @@ interface oplog {
         secret: string,
     }
 
+    enum webhook-kind {
+        /// Accepts one request
+        one-shot,
+        /// Accepts requests until it is closed
+        multishot,
+    }
+
+    record webhook-options {
+        /// The HTTP methods that the webhook accepts
+        methods: list<string>,
+        max-body-bytes: u64,
+        /// How many accepted requests the webhook keeps pending
+        buffered-count: u64,
+    }
+
+    record raw-webhook-created-parameters {
+        timestamp: datetime,
+        number: u64,
+        kind: webhook-kind,
+        options: webhook-options,
+        /// The serialized card that gives the creator `send` on the webhook
+        creation-card: option<list<u8>>,
+    }
+
+    record webhook-created-parameters {
+        timestamp: datetime,
+        number: u64,
+        kind: webhook-kind,
+        options: webhook-options,
+        creation-card-id: option<card-id>,
+    }
+
+    record raw-promise-created-parameters {
+        timestamp: datetime,
+        number: u64,
+        schema: oplog-payload,
+        creating-invocation-id: uuid,
+        /// The serialized card that gives the creator `send` on the promise
+        creation-card: option<list<u8>>,
+    }
+
+    record promise-created-parameters {
+        timestamp: datetime,
+        number: u64,
+        schema: schema-graph,
+        creating-invocation-id: uuid,
+        creation-card-id: option<card-id>,
+    }
+
+    record webhook-closed-parameters {
+        timestamp: datetime,
+        number: u64,
+    }
+
+    record raw-promise-completed-parameters {
+        timestamp: datetime,
+        number: u64,
+        value: oplog-payload,
+    }
+
+    record promise-completed-parameters {
+        timestamp: datetime,
+        number: u64,
+        value: typed-schema-value,
+    }
+
+    record webhook-gate-parameters {
+        timestamp: datetime,
+        number: u64,
+        open: bool,
+    }
+
     variant oplog-entry {
         /// The initial agent oplog entry
         create(raw-create-parameters),
@@ -1425,7 +1539,17 @@ interface oplog {
         span-closed(raw-span-closed-parameters),
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
         filesystem-ordering-point(raw-filesystem-ordering-point-parameters),
-        secret-stand-in-created(raw-secret-stand-in-created-parameters)
+        secret-stand-in-created(raw-secret-stand-in-created-parameters),
+        /// The owner created a webhook
+        webhook-created(raw-webhook-created-parameters),
+        /// The owner created a promise
+        promise-created(raw-promise-created-parameters),
+        /// The owner closed a webhook
+        webhook-closed(webhook-closed-parameters),
+        /// A sender completed a promise of the owner
+        promise-completed(raw-promise-completed-parameters),
+        /// The owner opened or closed the gate of a webhook
+        webhook-gate(webhook-gate-parameters)
     }
 
     variant public-oplog-entry {
@@ -1540,7 +1664,17 @@ interface oplog {
         span-closed(span-closed-parameters),
         /// An ordering point of a filesystem operation took place at this point in the recorded execution
         filesystem-ordering-point(filesystem-ordering-point-parameters),
-        secret-stand-in-created(secret-stand-in-created-parameters)
+        secret-stand-in-created(secret-stand-in-created-parameters),
+        /// The owner created a webhook
+        webhook-created(webhook-created-parameters),
+        /// The owner created a promise
+        promise-created(promise-created-parameters),
+        /// The owner closed a webhook
+        webhook-closed(webhook-closed-parameters),
+        /// A sender completed a promise of the owner
+        promise-completed(promise-completed-parameters),
+        /// The owner opened or closed the gate of a webhook
+        webhook-gate(webhook-gate-parameters)
     }
 
     /// Enriches raw oplog entries into public oplog entries by resolving oplog payloads

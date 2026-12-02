@@ -86,7 +86,76 @@ message OplogEntry {
     MemorySizeReconciledParameters MemorySizeReconciled = 72;
     FilesystemOrderingPointParameters FilesystemOrderingPoint = 75;
     SecretStandInCreatedParameters SecretStandInCreated = 76;
+    WebhookCreatedParameters WebhookCreated = 77;
+    PromiseCreatedParameters PromiseCreated = 78;
+    WebhookNumberParameters WebhookClosed = 79;
+    PromiseCompletedParameters PromiseCompleted = 80;
+    WebhookGateParameters WebhookGate = 81;
   }
+}
+
+enum WebhookKind {
+  WEBHOOK_KIND_ONE_SHOT = 0;
+  WEBHOOK_KIND_MULTISHOT = 1;
+}
+
+message WebhookOptions {
+  repeated string methods = 1;
+  uint64 max_body_bytes = 2;
+  uint64 buffered_count = 3;
+}
+
+message WebhookCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 number = 2;
+  WebhookKind kind = 3;
+  WebhookOptions options = 4;
+  optional golem.common.UUID creation_card_id = 5;
+}
+
+message PromiseCreatedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 number = 2;
+  golem.schema.SchemaGraph schema = 3;
+  golem.common.UUID creating_invocation_id = 4;
+  optional golem.common.UUID creation_card_id = 5;
+}
+
+message WebhookNumberParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 number = 2;
+}
+
+message PromiseCompletedParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 number = 2;
+  golem.schema.TypedSchemaValue value = 3;
+}
+
+message WebhookGateParameters {
+  google.protobuf.Timestamp timestamp = 1;
+  uint64 number = 2;
+  bool open = 3;
+}
+
+enum PendingInvocationRemovalReason {
+  PENDING_INVOCATION_REMOVAL_REASON_AGE = 0;
+  PENDING_INVOCATION_REMOVAL_REASON_FAILED = 1;
+}
+
+message WebhookHeader {
+  string name = 1;
+  bytes value = 2;
+}
+
+message PublicWebhookDeliveryInvocation {
+  golem.common.UUID invocation_id = 1;
+  uint64 webhook_number = 2;
+  google.protobuf.Timestamp accepted_at = 3;
+  string method = 4;
+  repeated WebhookHeader headers = 5;
+  bytes body = 6;
+  golem.component.PublicCaller caller = 7;
 }
 
 message SecretStandInCreatedParameters {
@@ -379,6 +448,7 @@ message PublicAgentInvocation {
     ManualUpdateInvocationParameters manual_update = 6;
     PublicExternalToolInvocation external_tool = 7;
     SaveSnapshotInvocationParameters save_snapshot = 8;
+    PublicWebhookDeliveryInvocation webhook_delivery = 9;
   }
 }
 
@@ -846,6 +916,7 @@ message RevertParameters {
 message CancelInvocationParameters {
   google.protobuf.Timestamp timestamp = 1;
   golem.common.UUID invocation_id = 2;
+  optional PendingInvocationRemovalReason removal_reason = 3;
 }
 
 enum OplogLogLevel {

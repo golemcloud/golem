@@ -1248,13 +1248,16 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                 .iter()
                 .any(|pending| pending.has_idempotency_key(&initialization_key))
         {
-            self.add_to_oplog(OplogEntry::cancel_pending_invocation(initialization_key))
-                .await?;
+            self.add_to_oplog(OplogEntry::cancel_pending_invocation(
+                initialization_key,
+                None,
+            ))
+            .await?;
             withdrawn.push(initialization_key);
         }
         self.add_and_commit_oplog_internal(
             instance_guard,
-            OplogEntry::cancel_pending_invocation(idempotency_key),
+            OplogEntry::cancel_pending_invocation(idempotency_key, None),
             Some(WorkerCommand::WorkAvailable),
         )
         .await?;
@@ -1587,7 +1590,7 @@ impl<Ctx: WorkerCtx> Worker<Ctx> {
                             .is_some_and(|session| session.prepared.is_some())
                     {
                         entries.push(DurableStreamOplogRecord::InlineEntry(
-                            OplogEntry::cancel_pending_invocation(*key),
+                            OplogEntry::cancel_pending_invocation(*key, None),
                         ));
                         cut_cancelled.push(*key);
                     }

@@ -290,6 +290,11 @@ where
             | OplogEntry::SnapshotConfirmed { .. }
             | OplogEntry::SpanClosed { .. }
             | OplogEntry::SecretStandInCreated { .. }
+            | OplogEntry::WebhookCreated { .. }
+            | OplogEntry::PromiseCreated { .. }
+            | OplogEntry::WebhookClosed { .. }
+            | OplogEntry::PromiseCompleted { .. }
+            | OplogEntry::WebhookGate { .. }
             | OplogEntry::OplogProcessorCheckpoint { .. }
             | OplogEntry::SetRetryPolicy { .. }
             | OplogEntry::RemoveRetryPolicy { .. }
