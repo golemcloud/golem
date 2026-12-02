@@ -1177,7 +1177,7 @@ async fn an_agent_whose_shard_leaves_while_it_is_being_created_is_given_up_once_
     });
     within(
         Duration::from_secs(20),
-        "creation never reached the initialization enqueue",
+        "creation to reach the initialization enqueue",
         gate.entered(),
     )
     .await?;
@@ -1268,7 +1268,7 @@ async fn a_constructor_that_waits_through_a_shard_reassignment_runs_as_the_creat
     });
     within(
         Duration::from_secs(20),
-        "creation never reached the initialization enqueue",
+        "creation to reach the initialization enqueue",
         gate.entered(),
     )
     .await?;

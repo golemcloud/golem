@@ -15,7 +15,6 @@
 use crate::Tracing;
 use golem_common::model::AgentStatus;
 use golem_common::model::oplog::{OplogIndex, PublicOplogEntry};
-use golem_common::schema::SchemaValue;
 use golem_common::{agent_key, data_value};
 use golem_test_framework::dsl::TestDsl;
 use golem_test_framework::local_http::LocalHttpServer;
@@ -253,23 +252,11 @@ async fn retry_policy_survives_restart(
             data_value!(),
         )
         .await?;
-    let names = result.into_return_value().unwrap();
-    match &names {
-        SchemaValue::List { elements: items } => {
-            let name_strings: Vec<&str> = items
-                .iter()
-                .filter_map(|v| match v {
-                    SchemaValue::String(s) => Some(s.as_str()),
-                    _ => None,
-                })
-                .collect();
-            assert!(
-                name_strings.contains(&"persistent"),
-                "Expected 'persistent' in policy names, got {name_strings:?}"
-            );
-        }
-        other => panic!("Expected List return value, got {other:?}"),
-    }
+    let names = result.into_typed::<Vec<String>>()?;
+    assert!(
+        names.iter().any(|name| name == "persistent"),
+        "Expected 'persistent' in policy names, got {names:?}"
+    );
 
     executor.check_oplog_is_queryable(&agent_id).await?;
 
@@ -353,31 +340,19 @@ async fn list_retry_policy_names_returns_all(
             data_value!(),
         )
         .await?;
-    let names = result.into_return_value().unwrap();
-    match &names {
-        SchemaValue::List { elements: items } => {
-            let name_strings: Vec<&str> = items
-                .iter()
-                .filter_map(|v| match v {
-                    SchemaValue::String(s) => Some(s.as_str()),
-                    _ => None,
-                })
-                .collect();
-            assert!(
-                name_strings.contains(&"zebra"),
-                "Expected 'zebra' in {name_strings:?}"
-            );
-            assert!(
-                name_strings.contains(&"alpha"),
-                "Expected 'alpha' in {name_strings:?}"
-            );
-            assert!(
-                name_strings.contains(&"middle"),
-                "Expected 'middle' in {name_strings:?}"
-            );
-        }
-        other => panic!("Expected List return value, got {other:?}"),
-    }
+    let names = result.into_typed::<Vec<String>>()?;
+    assert!(
+        names.iter().any(|name| name == "zebra"),
+        "Expected 'zebra' in {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "alpha"),
+        "Expected 'alpha' in {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "middle"),
+        "Expected 'middle' in {names:?}"
+    );
 
     executor.check_oplog_is_queryable(&agent_id).await?;
 

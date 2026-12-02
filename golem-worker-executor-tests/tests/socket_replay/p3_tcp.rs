@@ -15,7 +15,7 @@
 //! Preview 3 TCP sockets across a crash and a replay.
 
 use super::*;
-use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::{spin_until, within};
 use pretty_assertions::assert_eq;
 use test_r::{inherit_test_dep, test, timeout};
 
@@ -194,18 +194,16 @@ async fn p3_tcp_bind_and_configured_options_replay_without_native_bind(
     }
     session.restart_executor().await?;
     // Occupy the recorded endpoint before reconstruction. Replaying bind must not touch it.
-    let _occupied = within(WAIT, "kind", async {
-        loop {
-            match TcpListener::bind(address).await {
-                Ok(listener) => break Ok::<_, std::io::Error>(listener),
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                    tokio::task::yield_now().await
-                }
-                Err(error) => break Err(error),
+    let _occupied = spin_until(WAIT, "the recorded endpoint to be free", || async {
+        match TcpListener::bind(address).await {
+            Ok(listener) => Ok(Ok(listener)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                Ok(Err("the address is in use".to_string()))
             }
+            Err(error) => Err(error.into()),
         }
     })
-    .await??;
+    .await?;
     let after: Result<(String, Vec<u64>), String> = session
         .call("p3_tcp_bound_state", data_value!("a".to_string()))
         .await?;
@@ -351,7 +349,7 @@ async fn p3_tcp_receive_in_flight_at_a_crash_completes_with_connection_broken(
         })
     };
     // The waiting read has its own chunk Start once the guest asked for more bytes.
-    within(WAIT, "the read never started to wait", async {
+    within(WAIT, "the read to start waiting", async {
         loop {
             session
                 .executor()
@@ -848,7 +846,7 @@ async fn p3_tcp_send_cancels_a_write_the_peer_holds_back(
 
     let sent: Result<(u64, String, Result<(), String>), String> = within(
         Duration::from_secs(60),
-        "the cancelled write waited for the peer",
+        "the cancelled write, which must not wait for the peer",
         session.call(
             "p3_tcp_send_until_held_back",
             data_value!("a".to_string(), 65536u32, 500u64),
@@ -863,7 +861,7 @@ async fn p3_tcp_send_cancels_a_write_the_peer_holds_back(
     let mut received = Vec::new();
     within(
         Duration::from_secs(30),
-        "read to end",
+        "the read to end",
         peer.read_to_end(&mut received),
     )
     .await??;

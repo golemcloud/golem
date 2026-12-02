@@ -162,7 +162,7 @@ impl Agents {
     ) -> anyhow::Result<String> {
         within(
             RESULT_WAIT,
-            "the result of add_after_http did not arrive",
+            "the result of add_after_http",
             executor.invoke_and_await_agent_with_key(
                 &self.component,
                 &self.worker,
@@ -429,16 +429,13 @@ fn finished_of(
     oplog: &[PublicOplogEntryWithIndex],
     invocation: &InvocationId,
 ) -> Option<OplogIndex> {
-    oplog
-        .iter()
-        .find(|entry| {
-            matches!(
-                &entry.entry,
-                PublicOplogEntry::AgentInvocationFinished(params)
-                    if params.invocation_id == *invocation
-            )
-        })
-        .map(|entry| entry.oplog_index)
+    oplog.first_index_of(|entry| {
+        matches!(
+            entry,
+            PublicOplogEntry::AgentInvocationFinished(params)
+                if params.invocation_id == *invocation
+        )
+    })
 }
 
 /// The indexes of every `AgentInvocationSettled` of `invocation`.
@@ -1732,7 +1729,7 @@ async fn a_method_that_deadlocks_before_its_return_fails(
 
     let result = within(
         Duration::from_secs(120),
-        "the deadlocked method neither failed nor returned",
+        "the deadlocked method to fail or return",
         executor.invoke_and_await_agent(
             &agents.component,
             &agents.worker,
@@ -1944,7 +1941,7 @@ async fn a_dropped_call_replays_before_the_result(
 
     let result = within(
         RESULT_WAIT,
-        "the result of drop_unfinished_wait did not arrive",
+        "the result of drop_unfinished_wait",
         executor.invoke_and_await_agent(
             &agents.component,
             &agents.worker,

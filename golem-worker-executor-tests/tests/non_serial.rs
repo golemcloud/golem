@@ -24,12 +24,10 @@ use golem_api_grpc::proto::golem::worker::{
 use golem_common::model::AgentStatus;
 use golem_common::model::InterruptKind;
 use golem_common::model::account::AccountId;
-use golem_common::model::agent::ParsedAgentKey;
-use golem_common::model::component::ComponentDto;
 use golem_common::model::durable_stream::StreamTerminal;
 use golem_common::model::oplog::{OplogIndex, PublicAgentInvocation, PublicOplogEntry};
 use golem_common::model::{IdempotencyKey, OwnedAgentId, PromiseId};
-use golem_common::schema::{FromSchema, SchemaValue, TypedSchemaValue};
+use golem_common::schema::{SchemaValue, TypedSchemaValue};
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::assert_worker_error;
@@ -65,19 +63,6 @@ inherit_test_dep!(
 );
 inherit_test_dep!(Tracing);
 
-async fn invoke<T: FromSchema>(
-    executor: &(impl TestDsl + Sync),
-    component: &ComponentDto,
-    agent: &ParsedAgentKey,
-    method: &str,
-    params: TypedSchemaValue,
-) -> anyhow::Result<T> {
-    executor
-        .invoke_and_await_agent(component, agent, method, params)
-        .await?
-        .into_typed::<T>()
-}
-
 /// The agent type reports `serial = false`. An invocation and the background work spawned by an
 /// earlier invocation update the same agent value, and a real restart replays that value with
 /// the additions in the order they ran.
@@ -109,51 +94,49 @@ async fn a_non_serial_agent_shares_its_value_with_its_background_work(
 
     let agent = agent_key!("SharedTally", context.redis_prefix());
     executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
-    let total: u64 = invoke(
-        &executor,
-        &component,
-        &agent,
-        "add_when_released",
-        data_value!(Option::<PromiseId>::None, 3u64),
-    )
-    .await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "add_when_released",
+            data_value!(Option::<PromiseId>::None, 3u64),
+        )
+        .await?;
     assert_eq!(total, 3);
-    let returned: String = invoke(
-        &executor,
-        &component,
-        &agent,
-        "add_in_background",
-        data_value!(release.clone(), 4u64),
-    )
-    .await?;
+    let returned: String = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "add_in_background",
+            data_value!(release.clone(), 4u64),
+        )
+        .await?;
     assert_eq!(returned, "returned");
 
     executor
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
-    let total: u64 = invoke(
-        &executor,
-        &component,
-        &agent,
-        "add_when_released",
-        data_value!(Option::<PromiseId>::None, 5u64),
-    )
-    .await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "add_when_released",
+            data_value!(Option::<PromiseId>::None, 5u64),
+        )
+        .await?;
     assert_eq!(total, 12);
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(total, 12);
     assert_eq!(additions, vec![3, 4, 5]);
 
@@ -295,7 +278,11 @@ async fn a_call_during_the_constructor_starts_after_its_result(
         let executor = executor.clone();
         let component = component.clone();
         let agent = agent.clone();
-        async move { invoke::<bool>(&executor, &component, &agent, "constructed", data_value!()).await }
+        async move {
+            executor
+                .invoke_and_await_typed::<bool>(&component, &agent, "constructed", data_value!())
+                .await
+        }
     });
     poll_until(
         Duration::from_secs(30),
@@ -342,7 +329,11 @@ async fn a_call_during_the_constructor_starts_after_its_result(
     check_order(&executor).await?;
 
     let executor = executor.restart(Teardown::Drop).await?;
-    assert!(invoke::<bool>(&executor, &component, &agent, "constructed", data_value!()).await?);
+    assert!(
+        executor
+            .invoke_and_await_typed::<bool>(&component, &agent, "constructed", data_value!())
+            .await?
+    );
     check_order(&executor).await?;
 
     drop(executor);
@@ -372,7 +363,9 @@ async fn a_call_during_a_manual_update_snapshot_load_starts_after_the_load(
         .await?;
     let agent = agent_key!("SharedUpdateTest");
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let total: u64 = invoke(&executor, &component, &agent, "add", data_value!(5u64)).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "add", data_value!(5u64))
+        .await?;
     assert_eq!(total, 5);
     let updated = executor
         .update_component(&component.id, "it_agent_update_v3_release")
@@ -402,7 +395,11 @@ async fn a_call_during_a_manual_update_snapshot_load_starts_after_the_load(
         let executor = executor.clone();
         let component = component.clone();
         let agent = agent.clone();
-        async move { invoke::<u64>(&executor, &component, &agent, "total", data_value!()).await }
+        async move {
+            executor
+                .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+                .await
+        }
     });
     poll_until(
         Duration::from_secs(30),
@@ -447,11 +444,17 @@ async fn a_call_during_a_manual_update_snapshot_load_starts_after_the_load(
         Ok(())
     };
     check_order(&executor).await?;
-    assert!(invoke::<bool>(&executor, &component, &agent, "loaded", data_value!()).await?);
+    assert!(
+        executor
+            .invoke_and_await_typed::<bool>(&component, &agent, "loaded", data_value!())
+            .await?
+    );
 
     let executor = executor.restart(Teardown::Drop).await?;
     assert_eq!(
-        invoke::<u64>(&executor, &component, &agent, "total", data_value!()).await?,
+        executor
+            .invoke_and_await_typed::<u64>(&component, &agent, "total", data_value!())
+            .await?,
         5
     );
     check_order(&executor).await?;
@@ -481,14 +484,9 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let account_a = AccountId::new();
     let account_b = AccountId::new();
@@ -529,7 +527,7 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
     // B must not wait for A: A's promise is completed only after B returned.
     let second = within(
         SETTLE_TIMEOUT,
-        "the second invocation waited for the first",
+        "the second invocation, which must not wait for the first",
         executor.invoke_and_await_agent_as_caller(
             &component,
             &agent,
@@ -573,9 +571,12 @@ async fn a_second_invocation_runs_and_returns_while_the_first_waits(
     );
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(total, 3);
     assert_eq!(additions, vec![2, 1]);
 
@@ -606,14 +607,9 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let first = tokio::spawn({
         let executor = executor.clone();
@@ -621,14 +617,14 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
         let agent = agent.clone();
         let release = release.clone();
         async move {
-            invoke::<u64>(
-                &executor,
-                &component,
-                &agent,
-                "spin_then_wait",
-                data_value!(SPINS, release),
-            )
-            .await
+            executor
+                .invoke_and_await_typed::<u64>(
+                    &component,
+                    &agent,
+                    "spin_then_wait",
+                    data_value!(SPINS, release),
+                )
+                .await
         }
     });
     poll_until(
@@ -650,7 +646,9 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
     )
     .await?;
 
-    let seen: u64 = invoke(&executor, &component, &agent, "add_spins", data_value!()).await?;
+    let seen: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "add_spins", data_value!())
+        .await?;
     assert_eq!(seen, SPINS, "B started before A blocked");
     assert!(!first.is_finished(), "the first invocation did not wait");
     executor
@@ -659,8 +657,9 @@ async fn a_new_invocation_starts_where_the_guest_blocks(
     assert_eq!(first.await??, SPINS);
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![SPINS]);
 
     drop(executor);
@@ -690,16 +689,18 @@ async fn agent_level_work_runs_after_the_last_invocation_settled(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let left: String = invoke(
-        &executor,
-        &component,
-        &agent,
-        "leave_waiter",
-        data_value!(300u64, 5u64),
-    )
-    .await?;
+    let left: String = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "leave_waiter",
+            data_value!(300u64, 5u64),
+        )
+        .await?;
     assert_eq!(left, "returned");
-    let woken: u64 = invoke(&executor, &component, &agent, "wake_waiters", data_value!()).await?;
+    let woken: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "wake_waiters", data_value!())
+        .await?;
     assert_eq!(woken, 1);
 
     poll_until(
@@ -727,11 +728,15 @@ async fn agent_level_work_runs_after_the_last_invocation_settled(
         },
     )
     .await?;
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
     assert_eq!(total, 5);
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
     assert_eq!(total, 5, "the restarted agent replays the woken work once");
 
     drop(executor);
@@ -762,14 +767,9 @@ async fn overlapping_filesystem_effects_replay_in_their_recorded_order(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
         let executor = executor.clone();
@@ -882,14 +882,9 @@ async fn overlapping_filesystem_effects_replay_in_their_recorded_order(
     );
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let replayed: Vec<u64> = invoke(
-        &executor,
-        &component,
-        &agent,
-        "directory_counts",
-        data_value!(),
-    )
-    .await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "directory_counts", data_value!())
+        .await?;
     assert_eq!(
         replayed, counts,
         "replay applies the effects in the recorded order"
@@ -933,14 +928,9 @@ async fn a_synchronous_listing_beside_async_effects_replays_after_a_restart(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
         let executor = executor.clone();
@@ -1012,14 +1002,9 @@ async fn a_synchronous_listing_beside_async_effects_replays_after_a_restart(
     );
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let replayed: Vec<u64> = invoke(
-        &executor,
-        &component,
-        &agent,
-        "directory_counts",
-        data_value!(),
-    )
-    .await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "directory_counts", data_value!())
+        .await?;
     assert_eq!(
         replayed, counts,
         "replay reaches the end with the same counts"
@@ -1054,14 +1039,9 @@ async fn preview2_stream_reads_beside_async_effects_replay_after_a_restart(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
         let executor = executor.clone();
@@ -1156,8 +1136,9 @@ async fn preview2_stream_reads_beside_async_effects_replay_after_a_restart(
         .count();
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let replayed: Vec<u64> =
-        invoke(&executor, &component, &agent, "file_lengths", data_value!()).await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "file_lengths", data_value!())
+        .await?;
     assert_eq!(replayed, lengths, "replay reads the same lengths");
     let replayed_points = executor
         .get_oplog(&agent_id, OplogIndex::INITIAL)
@@ -1198,14 +1179,9 @@ async fn preview3_stream_reads_and_writes_replay_in_their_recorded_order(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let spawn_invocation = |method: &'static str, params: TypedSchemaValue| {
         let executor = executor.clone();
@@ -1319,8 +1295,9 @@ async fn preview3_stream_reads_and_writes_replay_in_their_recorded_order(
         .count();
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let replayed: Vec<u64> =
-        invoke(&executor, &component, &agent, "file_lengths", data_value!()).await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "file_lengths", data_value!())
+        .await?;
     assert_eq!(replayed, lengths, "replay reads the same lengths");
     let replayed_points = executor
         .get_oplog(&agent_id, OplogIndex::INITIAL)
@@ -1362,14 +1339,9 @@ async fn a_recovered_invocation_keeps_writing_through_its_open_file_streams(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let key = IdempotencyKey::fresh();
     let params = || data_value!(release.clone(), "handover".to_string(), HALF);
     executor
@@ -1404,8 +1376,8 @@ async fn a_recovered_invocation_keeps_writing_through_its_open_file_streams(
 
     let total: u64 = within(
         SETTLE_TIMEOUT,
-        "a new invocation waited for the recovered writer",
-        invoke(&executor, &component, &agent, "total", data_value!()),
+        "a new invocation, which must not wait for the recovered writer",
+        executor.invoke_and_await_typed(&component, &agent, "total", data_value!()),
     )
     .await??;
     assert_eq!(total, 0);
@@ -1447,7 +1419,9 @@ async fn a_recovered_invocation_keeps_writing_through_its_open_file_streams(
         .await?
         .into_typed::<Vec<u64>>()?;
     assert_eq!(replayed, sizes);
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
     assert_eq!(total, 0);
     let ordering_points = |oplog: &[golem_common::model::oplog::PublicOplogEntryWithIndex]| {
         oplog
@@ -1491,14 +1465,9 @@ async fn a_recovered_invocation_keeps_waiting_while_a_new_one_runs(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let first_key = IdempotencyKey::fresh();
     executor
@@ -1531,9 +1500,8 @@ async fn a_recovered_invocation_keeps_waiting_while_a_new_one_runs(
     // B must not wait for the recovered A: A's promise is completed only after B returned.
     let second: String = within(
         SETTLE_TIMEOUT,
-        "the second invocation waited for the recovered first one",
-        invoke(
-            &executor,
+        "the second invocation, which must not wait for the recovered first one",
+        executor.invoke_and_await_typed(
             &component,
             &agent,
             "observe_when_released",
@@ -1570,9 +1538,12 @@ async fn a_recovered_invocation_keeps_waiting_while_a_new_one_runs(
     );
     assert_eq!(first.split_once(' ').expect("id and caller").0, a_id);
     assert_eq!(second.split_once(' ').expect("id and caller").0, b_id);
-    let total: u64 = invoke(&executor, &component, &agent, "total", data_value!()).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let total: u64 = executor
+        .invoke_and_await_typed(&component, &agent, "total", data_value!())
+        .await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(total, 3);
     assert_eq!(additions, vec![2, 1]);
 
@@ -1628,22 +1599,12 @@ async fn a_third_invocation_waits_for_a_free_running_slot(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release_a: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
-    let release_b: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release_a: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let release_b: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
 
     let (key_a, key_b, key_c) = (
         IdempotencyKey::fresh(),
@@ -1701,8 +1662,9 @@ async fn a_third_invocation_waits_for_a_free_running_slot(
         a_finished < c_started && b_started < c_started && c_started < b_finished,
         "C starts after A ended and while B waits: A finished {a_finished}, B {b_started}..{b_finished}, C started {c_started}"
     );
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![1, 4, 2]);
 
     drop(executor);
@@ -1728,22 +1690,12 @@ async fn two_recovered_invocations_finish_once_each(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release_a: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
-    let release_b: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release_a: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let release_b: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let (key_a, key_b) = (IdempotencyKey::fresh(), IdempotencyKey::fresh());
     for (key, release, amount) in [(&key_a, &release_a, 1u64), (&key_b, &release_b, 2u64)] {
         executor
@@ -1776,16 +1728,18 @@ async fn two_recovered_invocations_finish_once_each(
             .await?;
     }
 
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![2, 1]);
     assert_each_invocation_finished_once(&executor, &agent_id).await?;
 
     // A second restart replays the interleaved history: the same additions in the same order,
     // and no invocation finishes again.
     let executor = executor.restart(Teardown::Drop).await?;
-    let replayed: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let replayed: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(replayed, additions);
     assert_each_invocation_finished_once(&executor, &agent_id).await?;
 
@@ -1840,14 +1794,9 @@ async fn retry_policy_changes_of_overlapping_invocations_survive_a_restart(
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
     let mut releases = Vec::new();
     for _ in 0..4 {
-        let release: PromiseId = invoke(
-            &executor,
-            &component,
-            &agent,
-            "create_release",
-            data_value!(),
-        )
-        .await?;
+        let release: PromiseId = executor
+            .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+            .await?;
         releases.push(release);
     }
     let changes = [
@@ -1901,8 +1850,9 @@ async fn retry_policy_changes_of_overlapping_invocations_survive_a_restart(
     release_and_await(&executor, 3).await?;
     release_and_await(&executor, 2).await?;
 
-    let names: Vec<String> =
-        invoke(&executor, &component, &agent, "policy_names", data_value!()).await?;
+    let names: Vec<String> = executor
+        .invoke_and_await_typed(&component, &agent, "policy_names", data_value!())
+        .await?;
     assert_eq!(
         names
             .into_iter()
@@ -2020,30 +1970,20 @@ async fn serial_flip_survives_a_restart(
         SerialFlip::ToSerial => agent_key!("OverlapFlipBackTest"),
     };
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release_a: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
-    let release_b: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
-    let _: u64 = invoke(
-        &executor,
-        &component,
-        &agent,
-        "add_when_released",
-        data_value!(None::<PromiseId>, 1u64),
-    )
-    .await?;
+    let release_a: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let release_b: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
+    let _: u64 = executor
+        .invoke_and_await_typed(
+            &component,
+            &agent,
+            "add_when_released",
+            data_value!(None::<PromiseId>, 1u64),
+        )
+        .await?;
     executor
         .wait_for_snapshot_after(&agent_id, OplogIndex::INITIAL, Duration::from_secs(30))
         .await?;
@@ -2104,8 +2044,9 @@ async fn serial_flip_survives_a_restart(
             .await?;
     }
 
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     let invocations = method_invocations(&executor, &agent_id, "add_when_released").await?;
     let [
         _,
@@ -2153,14 +2094,9 @@ async fn a_serial_agent_starts_the_next_invocation_after_the_first_ends(
         .await?;
     let agent = agent_key!("Tally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let (key_a, key_b) = (IdempotencyKey::fresh(), IdempotencyKey::fresh());
     executor
         .invoke_agent_with_key(
@@ -2263,7 +2199,7 @@ async fn two_invocations_on_long_timers_suspend_and_both_resume(
         .await?;
     within(
         Duration::from_secs(5),
-        "the suspended agent did not unload",
+        "the suspended agent to unload",
         async {
             while executor.worker_is_loaded(&agent_id).await {
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -2278,8 +2214,8 @@ async fn two_invocations_on_long_timers_suspend_and_both_resume(
 
     let total: u64 = within(
         Duration::from_secs(10),
-        "a call to the suspended agent waited for the timers",
-        invoke(&executor, &component, &agent, "total", data_value!()),
+        "a call to the suspended agent, which must not wait for the timers",
+        executor.invoke_and_await_typed(&component, &agent, "total", data_value!()),
     )
     .await??;
     assert_eq!(total, 0);
@@ -2306,8 +2242,9 @@ async fn two_invocations_on_long_timers_suspend_and_both_resume(
         .into_typed()?;
     assert_eq!((a, b), (1, 3));
     assert!(started.elapsed() >= Duration::from_secs(20));
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &agent, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &agent, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![1, 2]);
 
     drop(executor);
@@ -2334,14 +2271,9 @@ async fn a_trap_in_one_invocation_stops_every_running_invocation(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let a = tokio::spawn({
         let executor = executor.clone();
         let component = component.clone();
@@ -2433,14 +2365,9 @@ async fn an_interrupt_stops_every_running_invocation(
         .await?;
     let agent = agent_key!("SharedTally", context.redis_prefix());
     let agent_id = executor.start_agent(&component.id, agent.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &agent,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &agent, "create_release", data_value!())
+        .await?;
     let waiters = [1u64, 2u64].map(|amount| {
         let executor = executor.clone();
         let component = component.clone();
@@ -2513,7 +2440,7 @@ async fn an_interrupt_stops_invocations_that_wait_on_in_guest_state(
 
     within(
         Duration::from_secs(20),
-        "the interrupt did not complete",
+        "the interrupt to complete",
         executor.interrupt(&agent_id),
     )
     .await??;
@@ -2634,7 +2561,7 @@ async fn an_active_invocation_keeps_the_agent_from_suspending(
             data_value!(server.url.clone(), 2u64),
         )
         .await?;
-    within(SETTLE_TIMEOUT, "B's request did not arrive", received).await?;
+    within(SETTLE_TIMEOUT, "B's request", received).await?;
 
     // A alone on its timer may suspend the agent before B starts; count only later suspensions.
     let suspensions = || async {
@@ -2733,7 +2660,7 @@ async fn a_sibling_runs_while_an_invocation_waits_out_a_retry_backoff(
             data_value!(server.url.clone(), 2u64),
         )
         .await?;
-    within(SETTLE_TIMEOUT, "B's first request did not arrive", async {
+    within(SETTLE_TIMEOUT, "B's first request", async {
         while server.connections.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2742,9 +2669,8 @@ async fn a_sibling_runs_while_an_invocation_waits_out_a_retry_backoff(
 
     let a: u64 = within(
         Duration::from_secs(3),
-        "A waited for B's retry backoff",
-        invoke(
-            &executor,
+        "A, which must not wait for B's retry backoff",
+        executor.invoke_and_await_typed(
             &component,
             &agent,
             "add_when_released",
@@ -2834,14 +2760,9 @@ async fn a_stream_input_invocation_waits_while_a_sibling_runs_and_returns(
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
     let caller = agent_key!("SharedTallyStreamCaller", tally_name.clone());
-    let input_release: PromiseId = invoke(
-        &executor,
-        &component,
-        &caller,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let input_release: PromiseId = executor
+        .invoke_and_await_typed(&component, &caller, "create_release", data_value!())
+        .await?;
 
     let streaming = tokio::spawn({
         let executor = executor.clone();
@@ -2850,14 +2771,14 @@ async fn a_stream_input_invocation_waits_while_a_sibling_runs_and_returns(
         let input_release = input_release.clone();
         let tally_name = tally_name.clone();
         async move {
-            invoke::<u64>(
-                &executor,
-                &component,
-                &caller,
-                "add_stream",
-                data_value!(tally_name, 1u64, input_release, vec![2u64, 3u64]),
-            )
-            .await
+            executor
+                .invoke_and_await_typed::<u64>(
+                    &component,
+                    &caller,
+                    "add_stream",
+                    data_value!(tally_name, 1u64, input_release, vec![2u64, 3u64]),
+                )
+                .await
         }
     });
     wait_for_started(&executor, &tally_id, "add_stream", 1).await?;
@@ -2866,9 +2787,8 @@ async fn a_stream_input_invocation_waits_while_a_sibling_runs_and_returns(
     // returned.
     let total: u64 = within(
         SETTLE_TIMEOUT,
-        "the sibling waited for the stream method",
-        invoke(
-            &executor,
+        "the sibling, which must not wait for the stream method",
+        executor.invoke_and_await_typed(
             &component,
             &tally,
             "add_when_released",
@@ -2890,8 +2810,9 @@ async fn a_stream_input_invocation_waits_while_a_sibling_runs_and_returns(
     assert_runs_inside(&streams[0], &siblings[0]);
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![10, 6]);
 
     drop(executor);
@@ -2919,14 +2840,9 @@ async fn two_stream_result_invocations_overlap_and_finish_in_either_order(
     let tally_name = context.redis_prefix();
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &tally,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &tally, "create_release", data_value!())
+        .await?;
     let caller_a = agent_key!("SharedTallyStreamCaller", format!("{tally_name}-a"));
     let caller_b = agent_key!("SharedTallyStreamCaller", format!("{tally_name}-b"));
 
@@ -2936,23 +2852,22 @@ async fn two_stream_result_invocations_overlap_and_finish_in_either_order(
         let release = release.clone();
         let tally_name = tally_name.clone();
         async move {
-            invoke::<Vec<u64>>(
-                &executor,
-                &component,
-                &caller_a,
-                "collect_count",
-                data_value!(tally_name, Some(release), 2u64),
-            )
-            .await
+            executor
+                .invoke_and_await_typed::<Vec<u64>>(
+                    &component,
+                    &caller_a,
+                    "collect_count",
+                    data_value!(tally_name, Some(release), 2u64),
+                )
+                .await
         }
     });
     wait_for_started(&executor, &tally_id, "count_to", 1).await?;
 
     let second: Vec<u64> = within(
         SETTLE_TIMEOUT,
-        "the second stream method waited for the first",
-        invoke(
-            &executor,
+        "the second stream method, which must not wait for the first",
+        executor.invoke_and_await_typed(
             &component,
             &caller_b,
             "collect_count",
@@ -2973,8 +2888,9 @@ async fn two_stream_result_invocations_overlap_and_finish_in_either_order(
     assert_runs_inside(&invocations[0], &invocations[1]);
 
     let executor = executor.restart(Teardown::Drop).await?;
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![3, 2]);
 
     drop(executor);
@@ -3004,14 +2920,9 @@ async fn a_recovered_stream_input_invocation_keeps_waiting_while_a_sibling_runs(
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
     let caller = agent_key!("SharedTallyStreamCaller", tally_name.clone());
-    let input_release: PromiseId = invoke(
-        &executor,
-        &component,
-        &caller,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let input_release: PromiseId = executor
+        .invoke_and_await_typed(&component, &caller, "create_release", data_value!())
+        .await?;
     let key = IdempotencyKey::fresh();
     let params = || {
         data_value!(
@@ -3030,9 +2941,8 @@ async fn a_recovered_stream_input_invocation_keeps_waiting_while_a_sibling_runs(
 
     let total: u64 = within(
         SETTLE_TIMEOUT,
-        "the sibling waited for the recovered stream method",
-        invoke(
-            &executor,
+        "the sibling, which must not wait for the recovered stream method",
+        executor.invoke_and_await_typed(
             &component,
             &tally,
             "add_when_released",
@@ -3055,8 +2965,9 @@ async fn a_recovered_stream_input_invocation_keeps_waiting_while_a_sibling_runs(
     let siblings = method_invocations(&executor, &tally_id, "add_when_released").await?;
     assert_eq!((streams.len(), siblings.len()), (1, 1));
     assert_runs_inside(&streams[0], &siblings[0]);
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![10, 6]);
 
     drop(executor);
@@ -3095,14 +3006,9 @@ async fn a_stream_input_wait_and_a_promise_wait_suspend_the_agent(
     let tally_name = context.redis_prefix();
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &tally,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &tally, "create_release", data_value!())
+        .await?;
 
     let caller = crate::agent::keyed_agent_id(
         component.environment_id,
@@ -3130,14 +3036,14 @@ async fn a_stream_input_wait_and_a_promise_wait_suspend_the_agent(
         let tally = tally.clone();
         let release = release.clone();
         async move {
-            invoke::<u64>(
-                &executor,
-                &component,
-                &tally,
-                "add_when_released",
-                data_value!(Some(release), 10u64),
-            )
-            .await
+            executor
+                .invoke_and_await_typed::<u64>(
+                    &component,
+                    &tally,
+                    "add_when_released",
+                    data_value!(Some(release), 10u64),
+                )
+                .await
         }
     });
     wait_for_started(&executor, &tally_id, "add_when_released", 1).await?;
@@ -3220,8 +3126,9 @@ async fn a_stream_input_wait_and_a_promise_wait_suspend_the_agent(
         .complete_promise(&component.environment_id, &release, vec![1])
         .await?;
     assert_eq!(waiting.await??, 16);
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![6, 10]);
 
     drop(executor);
@@ -3250,14 +3157,9 @@ async fn a_recovered_stream_result_invocation_keeps_producing_while_a_sibling_ru
     let tally_name = context.redis_prefix();
     let tally = agent_key!("SharedTally", tally_name.clone());
     let tally_id = executor.start_agent(&component.id, tally.clone()).await?;
-    let release: PromiseId = invoke(
-        &executor,
-        &component,
-        &tally,
-        "create_release",
-        data_value!(),
-    )
-    .await?;
+    let release: PromiseId = executor
+        .invoke_and_await_typed(&component, &tally, "create_release", data_value!())
+        .await?;
     let caller = agent_key!("SharedTallyStreamCaller", tally_name.clone());
     let key = IdempotencyKey::fresh();
     let params = || data_value!(tally_name.clone(), Some(release.clone()), 3u64);
@@ -3270,9 +3172,8 @@ async fn a_recovered_stream_result_invocation_keeps_producing_while_a_sibling_ru
 
     let total: u64 = within(
         SETTLE_TIMEOUT,
-        "the sibling waited for the recovered stream method",
-        invoke(
-            &executor,
+        "the sibling, which must not wait for the recovered stream method",
+        executor.invoke_and_await_typed(
             &component,
             &tally,
             "add_when_released",
@@ -3295,8 +3196,9 @@ async fn a_recovered_stream_result_invocation_keeps_producing_while_a_sibling_ru
     let siblings = method_invocations(&executor, &tally_id, "add_when_released").await?;
     assert_eq!((streams.len(), siblings.len()), (1, 1));
     assert_runs_inside(&streams[0], &siblings[0]);
-    let additions: Vec<u64> =
-        invoke(&executor, &component, &tally, "additions", data_value!()).await?;
+    let additions: Vec<u64> = executor
+        .invoke_and_await_typed(&component, &tally, "additions", data_value!())
+        .await?;
     assert_eq!(additions, vec![10, 3]);
 
     drop(executor);

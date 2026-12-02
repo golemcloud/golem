@@ -24,7 +24,7 @@ use golem_common::model::{AgentStatus, IdempotencyKey, InvocationId, OwnedAgentI
 use golem_common::{agent_key, data_value};
 use golem_service_base::error::worker_executor::WorkerExecutorError;
 use golem_test_framework::dsl::TestDsl;
-use golem_test_framework::dsl::within;
+use golem_test_framework::dsl::{poll_until, within};
 use golem_worker_executor::durable_host::DurableWorkerCtxView;
 use golem_worker_executor::services::HasWorker;
 use golem_worker_executor::services::golem_config::GolemConfig;
@@ -287,19 +287,23 @@ async fn wait_for_memory_growth(
     agent_id: &OwnedAgentId,
     at_least: u64,
 ) -> anyhow::Result<u64> {
-    within(Duration::from_secs(10), "the committed oplog", async {
-        loop {
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        format!("memory growth hints of at least {at_least} bytes"),
+        || async {
             // A lifecycle growth hint can arrive after the invocation's final commit.
             executor.commit_oplog(&agent_id.agent_id).await?;
             let (total, _) =
                 memory_history(&executor.get_oplog(agent_id, OplogIndex::INITIAL).await?);
-            if total >= at_least {
-                return Ok(total);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await?
+            Ok(if total >= at_least {
+                Ok(total)
+            } else {
+                Err(format!("{total} bytes"))
+            })
+        },
+    )
+    .await
 }
 
 async fn settled_memory_history(
@@ -949,7 +953,7 @@ async fn initializer_replay_cutover_counts_each_allocation_once(
     let start =
         tokio::spawn(async move { starter.start_agent(&component_id, starting_agent).await });
     let (prefix, read_one_start) = loop {
-        within(Duration::from_secs(15), "the gate gate", gate.entered()).await?;
+        within(Duration::from_secs(15), "the gate", gate.entered()).await?;
         let entries = executor.get_oplog(&worker_id, OplogIndex::INITIAL).await?;
         let index = gate.start_index();
         if entries.iter().any(|entry| entry.oplog_index == index

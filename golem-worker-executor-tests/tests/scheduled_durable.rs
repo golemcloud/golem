@@ -493,7 +493,7 @@ async fn deleted_scheduled_target_is_not_recreated_by_its_wake(
 
     within(
         Duration::from_secs(60),
-        "the invocation wake was never acknowledged",
+        "the acknowledgement of the invocation wake",
         acknowledged.notified(),
     )
     .await?;

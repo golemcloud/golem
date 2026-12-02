@@ -215,7 +215,7 @@ impl UdpPeer {
         let mut buffer = [0u8; 1024];
         let (len, source) = within(
             WAIT,
-            "the UDP peer received no datagram",
+            "a datagram at the UDP peer",
             self.socket.recv_from(&mut buffer),
         )
         .await??;

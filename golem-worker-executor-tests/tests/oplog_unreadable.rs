@@ -1074,7 +1074,7 @@ async fn an_ephemeral_constructor_completes_while_its_archive_write_is_pending(
     );
     let (created, ()) = within(
         SETTLE_TIMEOUT,
-        "creation did not finish with its archive write held",
+        "creation to finish with its archive write held",
         async { tokio::join!(creation, fault.write_blocked.notified()) },
     )
     .await?;
@@ -1796,7 +1796,7 @@ async fn a_queued_invocation_whose_entry_does_not_decode_fails_the_agent(
 
     let queued_result = within(
         Duration::from_secs(60),
-        "the queued invocation must fail, not stay pending",
+        "the failure of the queued invocation, which must not stay pending",
         events.wait_for(|event| match event {
             Event::InvocationCompleted {
                 agent_id,
